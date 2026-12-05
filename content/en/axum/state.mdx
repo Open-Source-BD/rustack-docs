@@ -1,0 +1,137 @@
+---
+title: Shared State
+description: Share the database pool, config and services with every handler using State, FromRef sub-states, and safe patterns for mutable in-memory data.
+level: intermediate
+prerequisites:
+  - Extractors
+---
+
+## The pattern
+
+Create one struct with everything handlers need, derive `Clone`, and attach it to the router once:
+
+```rust title="src/state.rs"
+#[derive(Clone)]
+pub struct AppState {
+    pub db: DatabaseConnection, // already a pool, cheap to clone
+    pub config: Config,
+}
+```
+
+```rust
+let app = Router::new()
+    .route("/api/posts", get(list))
+    .with_state(AppState { db, config });
+
+async fn list(State(state): State<AppState>) -> Result<Json<Vec<PostResponse>>, AppError> {
+    let posts = post::Entity::find().all(&state.db).await?;
+    Ok(Json(posts.into_iter().map(Into::into).collect()))
+}
+```
+
+Axum clones the state **for every request**, so every field must be cheap to clone:
+
+| Field type | Cheap to clone? |
+| --- | --- |
+| `DatabaseConnection` | ✅ (internally reference-counted pool) |
+| `Arc<T>` | ✅ (just increments a counter) |
+| Small `Copy` types, `&'static str` | ✅ |
+| `String`, `Vec<T>`, `HashMap` | ⚠️ copies the data, so wrap in `Arc` |
+
+```rust
+#[derive(Clone)]
+struct AppState {
+    db: sea_orm::DatabaseConnection,
+    config: Arc<Config>,   // Arc: shared, read-only, cheap to clone
+    mailer: Mailer,
+}
+```
+
+<Callout type="note" title="Compared with NestJS DI">
+NestJS resolves dependencies through a container at runtime. Axum's state is plain, explicit Rust: you build it in `main`, and the compiler verifies that every handler's `State<T>` matches what the router provides. No decorators, no reflection, no runtime "provider not found" errors.
+</Callout>
+
+## Sub-states with FromRef
+
+A handler that only needs the mailer shouldn't depend on the whole `AppState`. Implement `FromRef` to extract a part of it:
+
+```rust
+#[derive(Clone)]
+struct Mailer;
+
+impl FromRef<AppState> for Mailer {
+    fn from_ref(state: &AppState) -> Self {
+        state.mailer.clone()
+    }
+}
+
+// This handler can be reused in any app whose state provides a Mailer.
+async fn send_mail(State(mailer): State<Mailer>) -> &'static str {
+    "sent"
+}
+```
+
+You can also `#[derive(FromRef)]` on the state struct to generate an impl for every field (requires the `macros` feature).
+
+## Mutable shared data
+
+State is shared between requests running **concurrently on different threads**, so mutation needs synchronization.
+
+### Counters: atomics
+
+```rust
+#[derive(Clone, Default)]
+struct Counter {
+    hits: Arc<std::sync::atomic::AtomicU64>,
+}
+
+async fn hit(State(c): State<Counter>) -> String {
+    let n = c.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    n.to_string()
+}
+```
+
+### Maps and caches: a lock
+
+```rust
+#[derive(Clone, Default)]
+struct Cache {
+    inner: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
+}
+
+async fn cache_get(
+    State(cache): State<Cache>,
+    Path(key): Path<String>,
+) -> Result<String, StatusCode> {
+    cache.inner.read().await.get(&key).cloned().ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn cache_put(
+    State(cache): State<Cache>,
+    Path(key): Path<String>,
+    body: String,
+) -> StatusCode {
+    cache.inner.write().await.insert(key, body);
+    StatusCode::NO_CONTENT
+}
+```
+
+| Lock | When |
+| --- | --- |
+| `std::sync::Mutex` / `RwLock` | Short critical sections with **no `.await` inside**. Fastest. |
+| `tokio::sync::Mutex` / `RwLock` | You must hold the lock across an `.await` |
+| A dedicated crate (`moka`, `dashmap`) | Real caches with eviction/TTL, or heavy contention |
+
+<Callout type="warning" title="In-memory state doesn't scale horizontally">
+Anything stored in `AppState` lives in one process. With two instances behind a load balancer, each has its own copy. Put sessions, rate-limit counters and shared caches in PostgreSQL or Redis once you run more than one instance.
+</Callout>
+
+## State vs Extension
+
+Axum also has `Extension<T>`, which stores values in the request's extensions. Prefer `State`:
+
+| | `State<T>` | `Extension<T>` |
+| --- | --- | --- |
+| Type-checked at compile time | ✅ | ❌ (missing → 500 at runtime) |
+| Set by | `Router::with_state` | a layer, or middleware per request |
+| Good for | App-wide dependencies | Per-request data added by middleware (e.g. a request id) |

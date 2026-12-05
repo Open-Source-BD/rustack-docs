@@ -1,0 +1,222 @@
+---
+title: অ্যাডভান্সড কুয়েরি
+description: SeaORM 2.0-এ partial model, tuple ও aggregate, transaction ও row lock, cursor পেজিনেশন, বড় ফলাফল streaming, আর নিরাপদ raw SQL।
+level: advanced
+prerequisites:
+  - CRUD অপারেশন
+  - রিলেশন
+---
+
+## Partial model \{#partial-models}
+
+শুধু দরকারি কলামগুলো select করুন। নেটওয়ার্কে কম ডাটা যায়, আর ভুল করে কলাম ফাঁস হওয়ার সুযোগ থাকে না:
+
+```rust
+use sea_orm::DerivePartialModel;
+
+#[derive(Debug, DerivePartialModel)]
+#[sea_orm(entity = "article::Entity")]
+struct ArticleCard {
+    id: i32,
+    title: String,
+}
+
+// SELECT "id", "title" FROM "articles"
+let cards: Vec<ArticleCard> = article::Entity::find()
+    .into_partial_model()
+    .all(db)
+    .await?;
+```
+
+একটি partial model `#[sea_orm(nested)]` দিয়ে একটি সম্পর্কিত model-ও রাখতে পারে, `.left_join(other::Entity)`-এর সাথে মিলিয়ে।
+
+## Tuple \{#tuples}
+
+এককালীন projection-এর জন্য:
+
+```rust
+let rows: Vec<(i32, String)> = article::Entity::find()
+    .select_only()
+    .column(article::Column::Id)
+    .column(article::Column::Title)
+    .into_tuple()
+    .all(db)
+    .await?;
+```
+
+<Callout type="note" title="COLUMN বনাম Column">
+**Expression**-এ (`filter`, `order_by`, `col_expr`) টাইপড `COLUMN` constant ব্যবহার করুন। যে API কলাম **identifier** নেয়, যেমন `.column()`, `.group_by()` আর `.cursor_by()`, সেখানে `Column` enum (`article::Column::Id`) ব্যবহার করুন।
+</Callout>
+
+## Aggregate ও GROUP BY
+
+```rust
+use sea_orm::FromQueryResult;
+
+#[derive(Debug, FromQueryResult)]
+struct StatusCount {
+    status: String,
+    total: i64,
+}
+
+// SELECT status, COUNT(id) AS total FROM articles GROUP BY status
+let counts: Vec<StatusCount> = article::Entity::find()
+    .select_only()
+    .column(article::Column::Status)
+    .column_as(article::COLUMN.id.count(), "total")
+    .group_by(article::Column::Status)
+    .into_model::<StatusCount>()
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="posts-per-author" />
+
+## Transaction \{#transactions}
+
+একাধিক লেখা যখন একসাথে সফল বা একসাথে ব্যর্থ হতে হবে, তখন transaction ব্যবহার করুন।
+
+### begin / commit
+
+```rust
+use sea_orm::TransactionTrait;
+
+let txn = db.begin().await?;
+
+let order = order::ActiveModel { /* ... */ }.insert(&txn).await?;
+inventory::Entity::update_many()
+    .col_expr(inventory::COLUMN.stock, Expr::col(inventory::COLUMN.stock).sub(1))
+    .filter(inventory::COLUMN.product_id.eq(product_id))
+    .exec(&txn)
+    .await?;
+
+txn.commit().await?; // if we return early with `?`, txn is dropped → ROLLBACK
+```
+
+<PlaygroundLink example="transaction" />
+
+প্রতিটি query মেথড `&DatabaseConnection` বা `&DatabaseTransaction` দুটোই নেয়, তাই একই কোড transaction-এর ভেতরে ও বাইরে কাজ করে। দুটোই সাপোর্ট করতে helper ফাংশনে `db: &impl ConnectionTrait` নিন।
+
+### Closure স্টাইল
+
+```rust
+use sea_orm::{TransactionError, TransactionTrait};
+
+let result: Result<i32, TransactionError<DbErr>> = db
+    .transaction::<_, i32, DbErr>(|txn| {
+        Box::pin(async move {
+            let tag = tag::ActiveModel { name: Set("x".into()), ..Default::default() }
+                .insert(txn)
+                .await?;
+            Ok(tag.id) // Ok → COMMIT, Err → ROLLBACK
+        })
+    })
+    .await;
+```
+
+### Row lock
+
+দুটি request যেন একই row একসাথে পরিবর্তন করতে না পারে (যেমন wallet ব্যালান্স):
+
+```rust
+let txn = db.begin().await?;
+// SELECT … FOR UPDATE: other transactions wait until we commit
+let wallet = wallet::Entity::find_by_id(id).lock_exclusive().one(&txn).await?;
+// ...check balance, update...
+txn.commit().await?;
+```
+
+`lock_shared()` দেয় `FOR SHARE`। Lock করা transaction ছোট রাখুন।
+
+<Callout type="warning" title="ধীর কাজের সময় transaction খোলা রাখবেন না">
+Transaction শেষ না হওয়া পর্যন্ত একটি pool কানেকশন (আর হয়তো lock) ধরে রাখে। এর ভেতরে কখনো external API কল বা ভারী CPU কাজ করবেন না। আগে fetch/compute করুন, তারপর লেখার জন্য transaction খুলুন।
+</Callout>
+
+## Cursor পেজিনেশন \{#cursor-pagination}
+
+Offset পেজিনেশন (`LIMIT 20 OFFSET 100000`) Postgres-কে ১ লাখ row পড়ে ফেলে দিতে বাধ্য করে। Cursor (keyset) পেজিনেশন index ব্যবহার করে সরাসরি সঠিক জায়গায় চলে যায়:
+
+```rust
+use sea_orm::CursorTrait;
+
+// WHERE id > 100 ORDER BY id LIMIT 20
+let page = article::Entity::find()
+    .cursor_by(article::Column::Id)
+    .after(100)   // the last id the client saw
+    .first(20)
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="cursor" />
+
+আপনার API response-এ শেষ `id`-টা `next_cursor` হিসেবে রিটার্ন করুন। বিনিময়ে "সরাসরি ৫৭ নম্বর পেজে যাওয়া" যায় না, যেটা feed আর infinite scroll-এর জন্য সমস্যা নয়।
+
+## বড় ফলাফল streaming
+
+`.all()` প্রতিটি row মেমরিতে লোড করে। Export ও batch job-এর জন্য বরং stream করুন:
+
+```rust
+use futures_util::TryStreamExt;
+
+let mut stream = article::Entity::find().stream(db).await?;
+while let Some(row) = stream.try_next().await? {
+    // process one row at a time
+}
+```
+
+## নিরাপদভাবে raw SQL
+
+যে query builder দিয়ে প্রকাশ করা যায় না (CTE, window function, full-text search), সেগুলোর জন্য `raw_sql!` macro ব্যবহার করুন। Interpolate করা ভ্যালু **bound parameter** হয়ে যায়, স্ট্রিং জোড়া নয়:
+
+```rust
+use sea_orm::raw_sql;
+
+let min_views = 10;
+let popular: Vec<article::Model> = article::Entity::find()
+    .from_raw_sql(raw_sql!(
+        Postgres,
+        r#"SELECT * FROM "articles" WHERE "views" > {min_views}"#
+    ))
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="top-post-per-author" />
+
+`{..ids}` `IN (…)`-এর জন্য একটি লিস্ট expand করে।
+
+একটি কাস্টম struct-এ:
+
+```rust
+use sea_orm::{DbBackend, FromQueryResult, Statement};
+
+#[derive(FromQueryResult)]
+struct Total {
+    total: i64,
+}
+
+let stmt = Statement::from_sql_and_values(
+    DbBackend::Postgres,
+    r#"SELECT COUNT(*) AS total FROM "articles" WHERE "views" > $1"#,
+    [10i64.into()],
+);
+let total = Total::find_by_statement(stmt).one(db).await?;
+```
+
+<Callout type="danger" title="ইউজার ইনপুট কখনো format! দিয়ে SQL-এ বসাবেন না">
+`format!("… WHERE name = '{name}'")` একটি SQL injection। সবসময় `raw_sql!` interpolation অথবা ভ্যালু সহ `$1` placeholder ব্যবহার করুন।
+</Callout>
+
+## Concurrency প্যাটার্ন
+
+স্বাধীন query-গুলো একসাথে চালান:
+
+```rust
+let (users, total) = tokio::try_join!(
+    user::Entity::find().limit(10).all(db),
+    user::Entity::find().count(db),
+)?;
+```
+
+প্রতিটি future নিজের pool কানেকশন ধার নেয়, তাই এর জন্য অন্তত দুটি খালি কানেকশন লাগে।

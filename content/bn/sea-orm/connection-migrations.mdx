@@ -1,0 +1,262 @@
+---
+title: কানেকশন ও মাইগ্রেশন
+description: SeaORM connection pool কনফিগার করুন, তারপর sea-orm-migration ও sea-orm-cli দিয়ে আপনার PostgreSQL স্কিমা তৈরি, প্রয়োগ, রোলব্যাক ও আপডেট করুন।
+level: beginner
+prerequisites:
+  - ইনস্টলেশন (চালু PostgreSQL, sea-orm-cli ইনস্টল করা)
+---
+
+## SeaORM ইনস্টল
+
+```toml title="Cargo.toml"
+[dependencies]
+sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
+```
+
+| Feature | অর্থ |
+| --- | --- |
+| `sqlx-postgres` | PostgreSQL ড্রাইভার ব্যবহার (অন্যগুলো: `sqlx-mysql`, `sqlx-sqlite`) |
+| `runtime-tokio-rustls` | Tokio runtime + pure-Rust TLS। OS-এর OpenSSL ব্যবহার করতে চাইলে `runtime-tokio-native-tls` |
+| *(ডিফল্ট)* `macros`, `with-chrono`, `with-json`, `with-uuid`, `with-rust_decimal`, `with-time` | Derive macro ও টাইপ সাপোর্ট, ডিফল্টভাবে চালু |
+
+## কানেক্ট করা
+
+`Database::connect` রিটার্ন করে একটি `DatabaseConnection`, যেটা আসলে একটি **connection pool**। স্টার্টআপে একবার বানিয়ে শেয়ার করুন (দেখুন [শেয়ার্ড স্টেট](/docs/axum/state))।
+
+```rust
+use std::time::Duration;
+use sea_orm::{ConnectOptions, Database};
+
+let mut opt = ConnectOptions::new("postgres://postgres:postgres@localhost:5432/blog");
+opt.max_connections(20)
+    .min_connections(2)
+    .connect_timeout(Duration::from_secs(5))
+    .acquire_timeout(Duration::from_secs(5))   // waiting for a free connection
+    .idle_timeout(Duration::from_secs(600))
+    .max_lifetime(Duration::from_secs(1800))
+    .sqlx_logging(true)                          // log every SQL statement
+    .sqlx_logging_level(tracing::log::LevelFilter::Debug);
+
+let db = Database::connect(opt).await?;
+```
+
+<Callout type="tip" title="কয়টা কানেকশন?">
+শুরুতে `max_connections` আপনার CPU core-এর ২–৪ গুণের কাছাকাছি রাখুন, আর সব অ্যাপ instance মিলিয়ে মোট সংখ্যা PostgreSQL-এর `max_connections`-এর (ডিফল্ট 100) নিচে রাখুন। বেশি কানেকশন মানে বেশি দ্রুত নয়: অনেক query একসাথে প্রতিযোগিতা করলে Postgres ধীর হয়ে যায়। দেখুন [পারফরম্যান্স](/docs/postgres/performance#connection-pooling)।
+</Callout>
+
+`db.ping().await` ডাটাবেস পৌঁছানো যায় কিনা যাচাই করে। টিউটোরিয়ালের `/health` endpoint এটাই ব্যবহার করে।
+
+## দুটি workflow
+
+<Compare>
+<div>
+
+**Schema-first (migration)**: প্রোডাকশনের জন্য সুপারিশকৃত
+
+1. একটি migration লিখুন (স্কিমা পরিবর্তনের Rust কোড)
+2. `sea-orm-cli migrate up` দিয়ে প্রয়োগ করুন
+3. মিলিয়ে entity জেনারেট বা আপডেট করুন
+
+`prisma migrate` বা TypeORM migration-এর মতো। প্রতিটি স্কিমা পরিবর্তন ভার্সন করা ও রিভিউযোগ্য।
+
+</div>
+<div>
+
+**Entity-first (2.0-এ নতুন)**: প্রোটোটাইপের জন্য চমৎকার
+
+1. আপনার entity struct এডিট করুন
+2. `db.get_schema_registry("my_crate::entities::*").sync(db)` কল করুন
+3. SeaORM নেই এমন টেবিল, কলাম, unique key ও foreign key তৈরি করে
+
+`prisma db push` বা TypeORM-এর `synchronize: true`-এর মতো। `entity-registry` ও `schema-sync` feature লাগে।
+
+</div>
+</Compare>
+
+<Callout type="warning" title="প্রোডাকশন ডাটাবেসে schema sync ব্যবহার করবেন না">
+Sync শুধু **যোগ** করে; rename, drop বা ডাটা migrate করে না, আর পরিবর্তনগুলো রিভিউ বা ভার্সন করা হয় না। ইউজাররা যেটার উপর নির্ভর করে, সেখানে migration ব্যবহার করুন।
+</Callout>
+
+## Migration সেটআপ
+
+```bash
+sea-orm-cli migrate init        # creates ./migration
+```
+
+```text
+migration/
+├── Cargo.toml
+├── README.md
+└── src/
+    ├── lib.rs                  # Migrator: the ordered list
+    ├── m20220101_000001_create_table.rs   # example, replace it
+    └── main.rs                 # CLI entry point
+```
+
+Crate-টা আপনার workspace ও অ্যাপের dependency-তে যোগ করুন (দেখুন [প্রজেক্ট স্ট্রাকচার](/docs/project-structure#why-a-separate-migration-crate))।
+
+## Migration লেখা
+
+```bash
+sea-orm-cli migrate generate create_users
+```
+
+এটা `migration/src/mYYYYMMDD_HHMMSS_create_users.rs` তৈরি করে এবং `lib.rs`-এ রেজিস্টার করে। `up` ও `down` পূরণ করুন:
+
+```rust title="migration/src/m20260101_000001_create_users.rs"
+use sea_orm_migration::{prelude::*, schema::*};
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .create_table(
+                Table::create()
+                    .table(Users::Table)
+                    .if_not_exists()
+                    .col(pk_auto(Users::Id))
+                    .col(string_uniq(Users::Email))
+                    .col(string(Users::Name))
+                    .col(string(Users::PasswordHash))
+                    .col(timestamp_with_time_zone_default_now(Users::CreatedAt))
+                    .to_owned(),
+            )
+            .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(Users::Table).to_owned())
+            .await
+    }
+}
+
+#[derive(DeriveIden)]
+pub enum Users {
+    Table,
+    Id,
+    Email,
+    Name,
+    PasswordHash,
+    CreatedAt,
+}
+```
+
+### Schema helper
+
+`sea_orm_migration::schema::*` ছোট, পড়তে সহজ কলাম বিল্ডার দেয়। নামের শেষে `_null` না থাকলে কলাম `NOT NULL`:
+
+| Helper | কলাম |
+| --- | --- |
+| `pk_auto(c)` / `big_pk_auto(c)` | `integer` / `bigint` identity primary key |
+| `pk_uuid(c)` | `uuid` primary key |
+| `string(c)`, `string_null(c)`, `string_uniq(c)` | `varchar` |
+| `string_len(c, 100)` | `varchar(100)` |
+| `text(c)` | `text` |
+| `integer(c)`, `big_integer(c)` | `integer`, `bigint` |
+| `boolean(c)` | `boolean` |
+| `decimal_len(c, 12, 2)` | `numeric(12, 2)` (টাকা-পয়সা) |
+| `json_binary(c)` | `jsonb` |
+| `uuid(c)` | `uuid` |
+| `timestamp_with_time_zone(c)` | `timestamptz` |
+| `timestamp_with_time_zone_default_now(c)` | `timestamptz NOT NULL DEFAULT now()` |
+
+যেকোনোটার সাথে modifier চেইন করুন: `.default(false)`, `.unique_key()`, `.null()`।
+
+<Callout type="note" title="Identity কলাম">
+SeaORM 2-এ PostgreSQL-এর auto-increment key `serial`-এর বদলে `GENERATED BY DEFAULT AS IDENTITY` ব্যবহার করে। এটাই আধুনিক Postgres-এর সুপারিশ। পুরনো আচরণ দরকার হলে `postgres-use-serial-pk` feature চালু করুন।
+</Callout>
+
+## বিদ্যমান টেবিল পরিবর্তন
+
+শেয়ার্ড environment-এ একবার চলে যাওয়া migration কখনো এডিট করবেন না। নতুন একটা যোগ করুন:
+
+```bash
+sea-orm-cli migrate generate add_slug_to_posts
+```
+
+```rust title="migration/src/m20260215_000001_add_slug_to_posts.rs"
+async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+    manager
+        .alter_table(
+            Table::alter()
+                .table(Posts::Table)
+                .add_column(string_null(Posts::Slug))
+                .to_owned(),
+        )
+        .await?;
+    manager
+        .create_index(
+            Index::create()
+                .name("idx_posts_slug")
+                .table(Posts::Table)
+                .col(Posts::Slug)
+                .unique()
+                .to_owned(),
+        )
+        .await
+}
+
+async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+    manager
+        .alter_table(Table::alter().table(Posts::Table).drop_column(Posts::Slug).to_owned())
+        .await
+}
+```
+
+<Callout type="tip" title="ডাটা আছে এমন টেবিলে NOT NULL কলাম যোগ">
+ধাপে ধাপে করুন: কলামটা nullable হিসেবে যোগ করুন, ডাটা পূরণ করুন (একই বা পরের migration-এ), তারপর `NOT NULL`-এ বদলান। টেবিলে row থাকলে default ছাড়া `NOT NULL` কলাম যোগ করা ফেইল করে।
+</Callout>
+
+## Migration চালানো
+
+সব কমান্ড `DATABASE_URL` পড়ে (environment বা `.env` থেকে):
+
+| কমান্ড | কী করে |
+| --- | --- |
+| `sea-orm-cli migrate up` | সব pending migration প্রয়োগ |
+| `sea-orm-cli migrate up -n 1` | শুধু পরেরটা প্রয়োগ |
+| `sea-orm-cli migrate down` | সর্বশেষ প্রয়োগ করা migration রোলব্যাক |
+| `sea-orm-cli migrate status` | প্রয়োগ করা / pending migration-এর তালিকা |
+| `sea-orm-cli migrate fresh` | **সব টেবিল drop**, তারপর সব প্রয়োগ |
+| `sea-orm-cli migrate refresh` | সব রোলব্যাক, তারপর সব প্রয়োগ |
+| `sea-orm-cli migrate reset` | সব রোলব্যাক |
+
+CLI ইনস্টল না থাকলে migration crate সরাসরি চালান: `cargo run -p migration -- up`।
+
+প্রয়োগ করা migration-গুলো `seaql_migrations` টেবিলে রেকর্ড থাকে।
+
+### স্টার্টআপে চালানো
+
+```rust title="src/main.rs"
+use migration::{Migrator, MigratorTrait};
+
+Migrator::up(&db, None).await?;
+```
+
+একটি instance-এর ডিপ্লয়মেন্টে এটা সুবিধাজনক। একসাথে কয়েকটি instance চালু হলে বরং migration আলাদা ডিপ্লয় ধাপ হিসেবে চালান (দেখুন [ডিপ্লয়মেন্ট](/docs/production/deployment))।
+
+<Callout type="note" title="Transaction">
+PostgreSQL-এ প্রতিটি migration ডিফল্টভাবে একটি transaction-এর ভেতরে চলে, তাই কোনো migration ফেইল করলে অর্ধেক-প্রয়োগ করা স্কিমা থাকে না। `fn use_transaction(&self) -> Option<bool>` দিয়ে বদলানো যায়, যেমন `CREATE INDEX CONCURRENTLY`-এর জন্য, যেটা transaction-এর ভেতরে চলতে পারে না।
+</Callout>
+
+## Seed ডাটা
+
+Seed ডাটা হলো আরেকটা migration যা row insert করে:
+
+```rust
+async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+    let insert = Query::insert()
+        .into_table(Tags::Table)
+        .columns([Tags::Name])
+        .values_panic(["rust".into()])
+        .values_panic(["axum".into()])
+        .to_owned();
+    manager.exec_stmt(insert).await
+}
+```
+
+শুধু ডেভেলপমেন্টের নকল ডাটার জন্য আলাদা একটি binary (`src/bin/seed.rs`) ভালো, যাতে প্রোডাকশনে সেটা কখনো না চলে।

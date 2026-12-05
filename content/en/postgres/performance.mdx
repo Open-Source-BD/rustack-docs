@@ -1,0 +1,140 @@
+---
+title: Performance
+description: Find slow queries with EXPLAIN ANALYZE and pg_stat_statements, fix N+1 queries and missing indexes, size the connection pool, and tune PostgreSQL basics.
+level: advanced
+prerequisites:
+  - Schema Design
+  - Relations
+---
+
+## Measure first
+
+Rust is rarely the bottleneck in a CRUD API. The database usually is. Before changing anything, find out **which queries** are slow.
+
+### pg_stat_statements
+
+The most useful Postgres extension for performance. It records every query shape with call counts and timings.
+
+```ini title="postgresql.conf"
+shared_preload_libraries = 'pg_stat_statements'
+```
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+
+-- Top 10 queries by total time
+SELECT round(total_exec_time) AS total_ms,
+       calls,
+       round(mean_exec_time::numeric, 2) AS mean_ms,
+       left(query, 80) AS query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 10;
+```
+
+A query that takes 2 ms but runs 50 000 times per minute matters more than one that takes 500 ms once a day.
+
+### See the SQL your code sends
+
+```bash
+RUST_LOG=sqlx=debug cargo run   # with ConnectOptions::sqlx_logging(true)
+```
+
+## EXPLAIN ANALYZE
+
+Run a slow query with `EXPLAIN (ANALYZE, BUFFERS)` to see how Postgres executes it:
+
+```sql playground
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT * FROM posts
+WHERE published = true
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+What to look for:
+
+| In the plan | Meaning | Usual fix |
+| --- | --- | --- |
+| `Seq Scan` on a big table | Reads every row | Add an index matching the `WHERE` |
+| `Sort` with `external merge` | Sort spills to disk | Index on the `ORDER BY` columns, or more `work_mem` |
+| Estimated rows ≪ actual rows | Stale statistics | `ANALYZE posts;` |
+| `Nested Loop` with huge loops | Join without a usable index | Index the join (foreign key) column |
+| `Rows Removed by Filter: 999000` | Index not selective, or missing | Composite / partial index |
+
+<PlaygroundLink example="explain-index" />
+
+<Callout type="warning" title="ANALYZE really runs the query">
+`EXPLAIN ANALYZE` executes the statement. For `UPDATE`/`DELETE`, wrap it: `BEGIN; EXPLAIN ANALYZE …; ROLLBACK;`
+</Callout>
+
+## The N+1 problem
+
+The most common ORM performance bug:
+
+```rust
+// ❌ 1 query for users + 1 query per user
+let users = user::Entity::find().all(db).await?;
+for u in &users {
+    let posts = u.find_related(post::Entity).all(db).await?; // runs N times
+}
+```
+
+```rust
+// ✅ 2 queries total, regardless of N
+let users = user::Entity::load().with(post::Entity).all(db).await?;
+```
+
+<PlaygroundLink example="users-with-posts" />
+
+Spot it in logs: the same query shape repeated many times within one request. See [Relations](/docs/sea-orm/relations#loading-related-data).
+
+## Query habits that scale
+
+- **Select less.** Use [partial models](/docs/sea-orm/advanced-queries#partial-models) for list endpoints instead of loading `text` bodies you don't return.
+- **Always paginate** list endpoints, with a max page size (the tutorial caps at 100).
+- **Prefer cursor pagination** for deep or infinite lists.
+- **Do bulk work in SQL**: `update_many`, `insert_many`, `delete_many` instead of loops.
+- **Count carefully.** `COUNT(*)` on millions of rows is slow; show "1000+" or cache counts if exact totals aren't needed.
+- **Run independent queries concurrently** with `tokio::try_join!`.
+
+## Connection pooling
+
+Each PostgreSQL connection is a separate server process using memory. More connections ≠ more throughput: past a point, they fight over CPU and locks.
+
+| Setting | Starting point |
+| --- | --- |
+| `max_connections` per app instance | 2–4 × CPU cores of the **database** server, divided by instance count |
+| `min_connections` | 2–5 (avoid cold starts) |
+| `acquire_timeout` | 3–5 s (fail fast instead of piling up requests) |
+| Postgres `max_connections` | Sum of all pools + admin headroom |
+
+If you run many instances (or serverless), put **PgBouncer** in transaction mode in front of Postgres.
+
+<Callout type="note" title="Pool exhaustion looks like slowness">
+If requests hang and then fail with `ConnectionAcquire` errors, the pool is exhausted. Usual causes: long transactions, slow queries, or holding a transaction open across an external API call. Fix the cause before raising the pool size.
+</Callout>
+
+## Basic PostgreSQL tuning
+
+Defaults are tuned for tiny machines. For a dedicated database server with `R` GB of RAM:
+
+| Parameter | Rule of thumb | Why |
+| --- | --- | --- |
+| `shared_buffers` | 25 % of R | Postgres' own cache |
+| `effective_cache_size` | 50–75 % of R | Tells the planner how much the OS caches |
+| `work_mem` | 16–64 MB | Per sort/hash operation; too high × many connections = OOM |
+| `maintenance_work_mem` | 256 MB – 1 GB | Faster index builds and VACUUM |
+| `random_page_cost` | 1.1 on SSD | Makes index scans look as cheap as they are |
+
+Tools like PGTune generate a starting config. Managed services (RDS, Cloud SQL) set most of these for you.
+
+## Keep statistics and storage healthy
+
+- **Autovacuum** must stay on. It reclaims dead rows from updates/deletes and refreshes statistics.
+- Check bloat and dead tuples on hot tables: `SELECT relname, n_dead_tup FROM pg_stat_user_tables ORDER BY n_dead_tup DESC;`
+- Create indexes on live tables with `CREATE INDEX CONCURRENTLY` (in a migration with `use_transaction` returning `Some(false)`).
+
+## Monitoring
+
+Export metrics to Prometheus with `postgres_exporter` and watch: connections in use, transactions per second, cache hit ratio (should be > 99 %), replication lag, and the slowest queries from `pg_stat_statements`. On the Rust side, export request latency percentiles (see [Config & Logging](/docs/production/config-logging)).

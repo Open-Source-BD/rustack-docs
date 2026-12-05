@@ -1,0 +1,140 @@
+---
+title: পারফরম্যান্স
+description: EXPLAIN ANALYZE ও pg_stat_statements দিয়ে ধীর query খুঁজুন, N+1 query ও বাদ পড়া index ঠিক করুন, connection pool-এর আকার ঠিক করুন, আর PostgreSQL-এর মৌলিক টিউনিং করুন।
+level: advanced
+prerequisites:
+  - স্কিমা ডিজাইন
+  - রিলেশন
+---
+
+## আগে মাপুন
+
+CRUD API-তে Rust কদাচিৎ bottleneck হয়। সাধারণত ডাটাবেসই হয়। কিছু বদলানোর আগে খুঁজে বের করুন **কোন query-গুলো** ধীর।
+
+### pg_stat_statements
+
+পারফরম্যান্সের জন্য সবচেয়ে কাজের Postgres extension। এটা প্রতিটি query-এর আকার, কলের সংখ্যা আর সময় রেকর্ড করে।
+
+```ini title="postgresql.conf"
+shared_preload_libraries = 'pg_stat_statements'
+```
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+
+-- Top 10 queries by total time
+SELECT round(total_exec_time) AS total_ms,
+       calls,
+       round(mean_exec_time::numeric, 2) AS mean_ms,
+       left(query, 80) AS query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 10;
+```
+
+যে query ২ ms নেয় কিন্তু মিনিটে ৫০,০০০ বার চলে, সেটা দিনে একবার চলা ৫০০ ms-এর query-এর চেয়ে বেশি গুরুত্বপূর্ণ।
+
+### আপনার কোড যে SQL পাঠায় সেটা দেখুন
+
+```bash
+RUST_LOG=sqlx=debug cargo run   # with ConnectOptions::sqlx_logging(true)
+```
+
+## EXPLAIN ANALYZE
+
+Postgres কীভাবে চালায় দেখতে একটি ধীর query `EXPLAIN (ANALYZE, BUFFERS)` দিয়ে চালান:
+
+```sql playground
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT * FROM posts
+WHERE published = true
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+যা খুঁজবেন:
+
+| Plan-এ | অর্থ | সাধারণ সমাধান |
+| --- | --- | --- |
+| বড় টেবিলে `Seq Scan` | প্রতিটি row পড়ছে | `WHERE`-এর সাথে মেলে এমন index যোগ করুন |
+| `external merge` সহ `Sort` | Sort ডিস্কে উপচে পড়ছে | `ORDER BY` কলামে index, অথবা আরও `work_mem` |
+| আনুমানিক row ≪ আসল row | পুরনো statistics | `ANALYZE posts;` |
+| বিশাল loop সহ `Nested Loop` | ব্যবহারযোগ্য index ছাড়া join | Join (foreign key) কলামে index দিন |
+| `Rows Removed by Filter: 999000` | Index যথেষ্ট নির্বাচনী নয়, বা নেই | Composite / partial index |
+
+<PlaygroundLink example="explain-index" />
+
+<Callout type="warning" title="ANALYZE সত্যিই query চালায়">
+`EXPLAIN ANALYZE` statement-টা execute করে। `UPDATE`/`DELETE`-এর জন্য মুড়ে দিন: `BEGIN; EXPLAIN ANALYZE …; ROLLBACK;`
+</Callout>
+
+## N+1 সমস্যা
+
+ORM-এর সবচেয়ে প্রচলিত পারফরম্যান্স বাগ:
+
+```rust
+// ❌ 1 query for users + 1 query per user
+let users = user::Entity::find().all(db).await?;
+for u in &users {
+    let posts = u.find_related(post::Entity).all(db).await?; // runs N times
+}
+```
+
+```rust
+// ✅ 2 queries total, regardless of N
+let users = user::Entity::load().with(post::Entity).all(db).await?;
+```
+
+<PlaygroundLink example="users-with-posts" />
+
+লগে চিনবেন: এক request-এর মধ্যে একই আকারের query বারবার। দেখুন [রিলেশন](/docs/sea-orm/relations#loading-related-data)।
+
+## স্কেল করে এমন query অভ্যাস
+
+- **কম select করুন।** লিস্ট endpoint-এ যে `text` body রিটার্ন করেন না সেটা লোড না করে [partial model](/docs/sea-orm/advanced-queries#partial-models) ব্যবহার করুন।
+- লিস্ট endpoint-এ **সবসময় পেজিনেট করুন**, সর্বোচ্চ পেজ সাইজসহ (টিউটোরিয়ালে ১০০)।
+- গভীর বা infinite লিস্টের জন্য **cursor পেজিনেশন** বেছে নিন।
+- **Bulk কাজ SQL-এ করুন**: লুপের বদলে `update_many`, `insert_many`, `delete_many`।
+- **সাবধানে গণনা করুন।** লক্ষাধিক row-এ `COUNT(*)` ধীর; নির্ভুল মোট সংখ্যা না লাগলে "1000+" দেখান বা count cache করুন।
+- স্বাধীন query-গুলো `tokio::try_join!` দিয়ে **একসাথে চালান**।
+
+## Connection pooling \{#connection-pooling}
+
+প্রতিটি PostgreSQL কানেকশন মেমরি ব্যবহারকারী একটি আলাদা সার্ভার process। বেশি কানেকশন ≠ বেশি throughput: একটা পর্যায়ের পর এরা CPU আর lock নিয়ে লড়াই করে।
+
+| সেটিং | শুরুর মান |
+| --- | --- |
+| প্রতি অ্যাপ instance-এ `max_connections` | **ডাটাবেস** সার্ভারের CPU core-এর ২–৪ গুণ, instance সংখ্যা দিয়ে ভাগ |
+| `min_connections` | ২–৫ (cold start এড়াতে) |
+| `acquire_timeout` | ৩–৫ s (request জমতে না দিয়ে দ্রুত ফেইল) |
+| Postgres `max_connections` | সব pool-এর যোগফল + অ্যাডমিনের জন্য কিছু বাড়তি |
+
+অনেক instance (বা serverless) চালালে Postgres-এর সামনে transaction mode-এ **PgBouncer** বসান।
+
+<Callout type="note" title="Pool শেষ হয়ে যাওয়াকে ধীরগতির মতো দেখায়">
+Request আটকে থেকে তারপর `ConnectionAcquire` এরর দিয়ে ফেইল করলে pool শেষ হয়ে গেছে। সাধারণ কারণ: লম্বা transaction, ধীর query, অথবা external API কলের সময় transaction খোলা রাখা। Pool সাইজ বাড়ানোর আগে কারণটা ঠিক করুন।
+</Callout>
+
+## PostgreSQL-এর মৌলিক টিউনিং
+
+ডিফল্ট মানগুলো খুব ছোট মেশিনের জন্য। `R` GB RAM সহ একটি ডেডিকেটেড ডাটাবেস সার্ভারের জন্য:
+
+| Parameter | সহজ নিয়ম | কেন |
+| --- | --- | --- |
+| `shared_buffers` | R-এর ২৫ % | Postgres-এর নিজস্ব cache |
+| `effective_cache_size` | R-এর ৫০–৭৫ % | Planner-কে জানায় OS কতটা cache করে |
+| `work_mem` | ১৬–৬৪ MB | প্রতি sort/hash অপারেশনে; খুব বেশি × অনেক কানেকশন = OOM |
+| `maintenance_work_mem` | ২৫৬ MB – ১ GB | দ্রুত index তৈরি ও VACUUM |
+| `random_page_cost` | SSD-তে ১.১ | Index scan যতটা সস্তা ঠিক ততটাই দেখায় |
+
+PGTune-এর মতো টুল শুরুর কনফিগ তৈরি করে দেয়। Managed সার্ভিস (RDS, Cloud SQL) এগুলোর বেশিরভাগ আপনার জন্য সেট করে।
+
+## Statistics ও স্টোরেজ সুস্থ রাখুন
+
+- **Autovacuum** চালু রাখতেই হবে। এটা update/delete থেকে মৃত row পুনরুদ্ধার করে এবং statistics হালনাগাদ করে।
+- ব্যস্ত টেবিলে bloat আর dead tuple দেখুন: `SELECT relname, n_dead_tup FROM pg_stat_user_tables ORDER BY n_dead_tup DESC;`
+- চালু টেবিলে index তৈরি করুন `CREATE INDEX CONCURRENTLY` দিয়ে (এমন migration-এ যার `use_transaction` রিটার্ন করে `Some(false)`)।
+
+## মনিটরিং
+
+`postgres_exporter` দিয়ে Prometheus-এ metrics পাঠান এবং নজর রাখুন: ব্যবহৃত কানেকশন, প্রতি সেকেন্ডে transaction, cache hit ratio (৯৯ %-এর বেশি হওয়া উচিত), replication lag, আর `pg_stat_statements` থেকে সবচেয়ে ধীর query। Rust-এর দিকে request latency-র percentile export করুন (দেখুন [কনফিগ ও লগিং](/docs/production/config-logging))।

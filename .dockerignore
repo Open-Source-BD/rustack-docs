@@ -1,0 +1,10 @@
+# Keep the build context small: dependencies and outputs are rebuilt inside the image.
+node_modules
+.next
+out
+public/pglite
+app/scheme.css
+.git
+**/target
+.env
+*.tsbuildinfo

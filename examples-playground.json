@@ -1,0 +1,352 @@
+[
+  {
+    "id": "all-users",
+    "category": "basics",
+    "title": {
+      "en": "List all users",
+      "bn": "সব ইউজারের তালিকা"
+    },
+    "description": {
+      "en": "The simplest query: every row of a table, in a stable order.",
+      "bn": "সবচেয়ে সহজ query: একটি টেবিলের সব row, নির্দিষ্ট ক্রমে।"
+    },
+    "sql": "SELECT id, email, name, created_at\nFROM users\nORDER BY id;",
+    "seaorm": "let users: Vec<user::Model> = user::Entity::find()\n    .order_by_asc(user::COLUMN.id)\n    .all(db)\n    .await?;"
+  },
+  {
+    "id": "published-posts",
+    "category": "basics",
+    "title": {
+      "en": "Latest published posts",
+      "bn": "সর্বশেষ প্রকাশিত পোস্ট"
+    },
+    "description": {
+      "en": "Filter with WHERE, sort newest first, and take the first 10.",
+      "bn": "WHERE দিয়ে filter, নতুনগুলো আগে সাজানো, আর প্রথম ১০টি নেওয়া।"
+    },
+    "sql": "SELECT id, title, views, created_at\nFROM posts\nWHERE published = true\nORDER BY created_at DESC\nLIMIT 10;",
+    "seaorm": "let posts: Vec<post::Model> = post::Entity::find()\n    .filter(post::COLUMN.published.eq(true))\n    .order_by_desc(post::COLUMN.created_at)\n    .limit(10)\n    .all(db)\n    .await?;"
+  },
+  {
+    "id": "find-by-id",
+    "category": "basics",
+    "title": {
+      "en": "Find one by primary key",
+      "bn": "Primary key দিয়ে একটি খোঁজা"
+    },
+    "description": {
+      "en": "Returns zero or one row. In Rust this is an Option<Model>: handle None as a 404.",
+      "bn": "শূন্য বা একটি row রিটার্ন করে। Rust-এ এটা Option<Model>: None হলে 404।"
+    },
+    "sql": "SELECT *\nFROM posts\nWHERE id = 5;",
+    "seaorm": "let post: Option<post::Model> = post::Entity::find_by_id(5).one(db).await?;\nlet post = post.ok_or(DbErr::RecordNotFound(\"post 5\".into()))?;"
+  },
+  {
+    "id": "search",
+    "category": "basics",
+    "title": {
+      "en": "Case-insensitive search",
+      "bn": "Case-insensitive সার্চ"
+    },
+    "description": {
+      "en": "ILIKE is PostgreSQL's case-insensitive LIKE. Try changing 'rust' to 'RUST'.",
+      "bn": "ILIKE হলো PostgreSQL-এর case-insensitive LIKE। 'rust' বদলে 'RUST' লিখে দেখুন।"
+    },
+    "sql": "SELECT id, title\nFROM posts\nWHERE title ILIKE '%rust%'\nORDER BY id;",
+    "seaorm": "let q = \"rust\";\nlet posts = post::Entity::find()\n    .filter(post::COLUMN.title.ilike(format!(\"%{q}%\"))) // sent as a bound parameter\n    .order_by_asc(post::COLUMN.id)\n    .all(db)\n    .await?;"
+  },
+  {
+    "id": "conditions",
+    "category": "basics",
+    "title": {
+      "en": "IN, BETWEEN and OR",
+      "bn": "IN, BETWEEN ও OR"
+    },
+    "description": {
+      "en": "Chained filters are AND. Use Condition::any() for OR.",
+      "bn": "পরপর filter মানে AND। OR-এর জন্য Condition::any()।"
+    },
+    "sql": "SELECT id, author_id, title, views\nFROM posts\nWHERE author_id IN (1, 2, 3)\n  AND (views BETWEEN 1000 AND 2000 OR title ILIKE 'draft%')\nORDER BY views DESC;",
+    "seaorm": "let posts = post::Entity::find()\n    .filter(post::COLUMN.author_id.is_in([1, 2, 3]))\n    .filter(\n        Condition::any()\n            .add(post::COLUMN.views.between(1000, 2000))\n            .add(post::COLUMN.title.ilike(\"draft%\")),\n    )\n    .order_by_desc(post::COLUMN.views)\n    .all(db)\n    .await?;"
+  },
+  {
+    "id": "pagination",
+    "category": "basics",
+    "title": {
+      "en": "Offset pagination",
+      "bn": "Offset পেজিনেশন"
+    },
+    "description": {
+      "en": "Page 2 with 5 items per page, plus the total count. SeaORM's paginator runs both queries.",
+      "bn": "প্রতি পেজে ৫টি করে ২ নম্বর পেজ, সাথে মোট সংখ্যা। SeaORM-এর paginator দুটো query-ই চালায়।"
+    },
+    "sql": "-- The page (page 2 = skip 5)\nSELECT id, title, created_at\nFROM posts\nWHERE published\nORDER BY created_at DESC\nLIMIT 5 OFFSET 5;\n\n-- The total, for \"page 2 of N\"\nSELECT count(*) AS total\nFROM posts\nWHERE published;",
+    "seaorm": "let paginator = post::Entity::find()\n    .filter(post::COLUMN.published.eq(true))\n    .order_by_desc(post::COLUMN.created_at)\n    .paginate(db, 5);\n\nlet page = paginator.fetch_page(1).await?; // 0-based: second page\nlet counts = paginator.num_items_and_pages().await?;\nprintln!(\"{} items, {} pages\", counts.number_of_items, counts.number_of_pages);"
+  },
+  {
+    "id": "posts-with-author",
+    "category": "relations",
+    "title": {
+      "en": "Posts with their author",
+      "bn": "লেখকসহ পোস্ট"
+    },
+    "description": {
+      "en": "A to-one JOIN. SeaORM knows the join condition from the belongs_to relation.",
+      "bn": "একটি to-one JOIN। belongs_to relation থেকে SeaORM join condition জানে।"
+    },
+    "sql": "SELECT p.id, p.title, u.name AS author\nFROM posts p\nLEFT JOIN users u ON u.id = p.author_id\nWHERE p.published\nORDER BY p.id\nLIMIT 10;",
+    "seaorm": "let rows: Vec<(post::Model, Option<user::Model>)> = post::Entity::find()\n    .find_also_related(user::Entity)\n    .filter(post::COLUMN.published.eq(true))\n    .order_by_asc(post::COLUMN.id)\n    .limit(10)\n    .all(db)\n    .await?;"
+  },
+  {
+    "id": "users-with-posts",
+    "category": "relations",
+    "title": {
+      "en": "Users with their posts (no N+1)",
+      "bn": "পোস্টসহ ইউজার (N+1 ছাড়া)"
+    },
+    "description": {
+      "en": "The entity loader runs exactly these two queries, however many users there are.",
+      "bn": "ইউজার যতই থাকুক, entity loader ঠিক এই দুটো query-ই চালায়।"
+    },
+    "sql": "-- 1. The parents\nSELECT id, name FROM users ORDER BY id;\n\n-- 2. All children in one batch (not one query per user)\nSELECT id, author_id, title\nFROM posts\nWHERE author_id IN (1, 2, 3, 4, 5, 6, 7, 8)\nORDER BY author_id, id;",
+    "seaorm": "let users = user::Entity::load()\n    .with(post::Entity)\n    .order_by_asc(user::COLUMN.id)\n    .all(db)\n    .await?;\n\nfor u in &users {\n    println!(\"{} wrote {} posts\", u.name, u.posts.len());\n}"
+  },
+  {
+    "id": "posts-with-tags",
+    "category": "relations",
+    "title": {
+      "en": "Many-to-many: posts and tags",
+      "bn": "Many-to-many: পোস্ট ও ট্যাগ"
+    },
+    "description": {
+      "en": "Two joins through the post_tags junction table. string_agg folds the tags into one column.",
+      "bn": "post_tags junction টেবিলের মধ্য দিয়ে দুটি join। string_agg ট্যাগগুলো এক কলামে জোড়ে।"
+    },
+    "sql": "SELECT p.id, p.title, string_agg(t.name, ', ' ORDER BY t.name) AS tags\nFROM posts p\nJOIN post_tags pt ON pt.post_id = p.id\nJOIN tags t ON t.id = pt.tag_id\nGROUP BY p.id, p.title\nORDER BY p.id;",
+    "seaorm": "// Rows are grouped per post: Vec<(post, Vec<tag>)>\nlet rows: Vec<(post::Model, Vec<tag::Model>)> = post::Entity::find()\n    .find_with_related(tag::Entity)\n    .order_by_asc(post::COLUMN.id)\n    .all(db)\n    .await?;"
+  },
+  {
+    "id": "authors-with-published",
+    "category": "relations",
+    "title": {
+      "en": "Filter by a related table",
+      "bn": "সম্পর্কিত টেবিল দিয়ে filter"
+    },
+    "description": {
+      "en": "Users who have at least one published post. Join without loading the posts.",
+      "bn": "যাদের অন্তত একটি প্রকাশিত পোস্ট আছে। পোস্ট লোড না করেই join।"
+    },
+    "sql": "SELECT DISTINCT u.id, u.name\nFROM users u\nJOIN posts p ON p.author_id = u.id\nWHERE p.published\nORDER BY u.id;",
+    "seaorm": "let authors = user::Entity::find()\n    .inner_join(post::Entity)\n    .filter(post::COLUMN.published.eq(true))\n    .distinct()\n    .order_by_asc(user::COLUMN.id)\n    .all(db)\n    .await?;"
+  },
+  {
+    "id": "users-without-posts",
+    "category": "relations",
+    "title": {
+      "en": "Users without posts",
+      "bn": "যাদের কোনো পোস্ট নেই"
+    },
+    "description": {
+      "en": "The anti-join pattern: LEFT JOIN and keep the rows where nothing matched.",
+      "bn": "Anti-join প্যাটার্ন: LEFT JOIN করে যেগুলোর সাথে কিছু মেলেনি সেগুলো রাখা।"
+    },
+    "sql": "SELECT u.id, u.name\nFROM users u\nLEFT JOIN posts p ON p.author_id = u.id\nWHERE p.id IS NULL\nORDER BY u.id;",
+    "seaorm": "let lurkers = user::Entity::find()\n    .left_join(post::Entity)\n    .filter(post::COLUMN.id.is_null())\n    .order_by_asc(user::COLUMN.id)\n    .all(db)\n    .await?;"
+  },
+  {
+    "id": "posts-per-author",
+    "category": "aggregates",
+    "title": {
+      "en": "Posts and views per author",
+      "bn": "লেখকপ্রতি পোস্ট ও ভিউ"
+    },
+    "description": {
+      "en": "GROUP BY with COUNT and SUM. Select into a small struct with FromQueryResult.",
+      "bn": "COUNT ও SUM সহ GROUP BY। FromQueryResult দিয়ে একটি ছোট struct-এ select।"
+    },
+    "sql": "SELECT u.name,\n       count(p.id)  AS posts,\n       sum(p.views) AS total_views\nFROM users u\nLEFT JOIN posts p ON p.author_id = u.id\nGROUP BY u.id, u.name\nORDER BY total_views DESC NULLS LAST;",
+    "seaorm": "#[derive(Debug, FromQueryResult)]\nstruct AuthorStats {\n    name: String,\n    posts: i64,\n    total_views: Option<i64>, // SUM over no rows is NULL\n}\n\nlet stats: Vec<AuthorStats> = user::Entity::find()\n    .select_only()\n    .column(user::Column::Name)\n    .column_as(post::COLUMN.id.count(), \"posts\")\n    .column_as(post::COLUMN.views.sum(), \"total_views\")\n    .left_join(post::Entity)\n    .group_by(user::Column::Id)\n    .group_by(user::Column::Name)\n    .into_model::<AuthorStats>()\n    .all(db)\n    .await?;"
+  },
+  {
+    "id": "posts-per-tag",
+    "category": "aggregates",
+    "title": {
+      "en": "Most used tags",
+      "bn": "সবচেয়ে বেশি ব্যবহৃত ট্যাগ"
+    },
+    "description": {
+      "en": "Count rows in the junction table, grouped by tag.",
+      "bn": "Junction টেবিলের row গণনা, ট্যাগ অনুযায়ী গ্রুপ করে।"
+    },
+    "sql": "SELECT t.name, count(*) AS posts\nFROM post_tags pt\nJOIN tags t ON t.id = pt.tag_id\nGROUP BY t.name\nORDER BY posts DESC, t.name;",
+    "seaorm": "let rows: Vec<(String, i64)> = post_tag::Entity::find()\n    .select_only()\n    .column(tag::Column::Name)\n    .column_as(post_tag::COLUMN.post_id.count(), \"posts\")\n    .inner_join(tag::Entity)\n    .group_by(tag::Column::Name)\n    .order_by_desc(post_tag::COLUMN.post_id.count())\n    .into_tuple()\n    .all(db)\n    .await?;"
+  },
+  {
+    "id": "monthly",
+    "category": "aggregates",
+    "title": {
+      "en": "Posts per month (raw SQL)",
+      "bn": "মাসপ্রতি পোস্ট (raw SQL)"
+    },
+    "description": {
+      "en": "date_trunc is PostgreSQL-specific, a good case for SeaORM's raw_sql! macro.",
+      "bn": "date_trunc PostgreSQL-নির্দিষ্ট, তাই SeaORM-এর raw_sql! macro-র জন্য উপযুক্ত উদাহরণ।"
+    },
+    "sql": "SELECT to_char(date_trunc('month', created_at), 'YYYY-MM') AS month,\n       count(*) AS posts,\n       sum(views) AS views\nFROM posts\nWHERE published\nGROUP BY 1\nORDER BY 1;",
+    "seaorm": "#[derive(Debug, FromQueryResult)]\nstruct Monthly {\n    month: String,\n    posts: i64,\n    views: i64,\n}\n\nlet rows = Monthly::find_by_statement(raw_sql!(\n    Postgres,\n    r#\"SELECT to_char(date_trunc('month', created_at), 'YYYY-MM') AS month,\n              count(*) AS posts, sum(views) AS views\n       FROM posts WHERE published GROUP BY 1 ORDER BY 1\"#\n))\n.all(db)\n.await?;"
+  },
+  {
+    "id": "cursor",
+    "category": "advanced",
+    "title": {
+      "en": "Cursor pagination",
+      "bn": "Cursor পেজিনেশন"
+    },
+    "description": {
+      "en": "Keyset pagination: 'the 5 posts after id 10'. Stays fast on huge tables.",
+      "bn": "Keyset পেজিনেশন: 'id 10-এর পরের ৫টি পোস্ট'। বিশাল টেবিলেও দ্রুত থাকে।"
+    },
+    "sql": "SELECT id, title\nFROM posts\nWHERE id > 10\nORDER BY id\nLIMIT 5;",
+    "seaorm": "let next_page = post::Entity::find()\n    .cursor_by(post::Column::Id)\n    .after(10)\n    .first(5)\n    .all(db)\n    .await?;\n// Send the last id back to the client as next_cursor."
+  },
+  {
+    "id": "partial",
+    "category": "advanced",
+    "title": {
+      "en": "Select only what you need",
+      "bn": "শুধু দরকারি কলাম select"
+    },
+    "description": {
+      "en": "A partial model selects two columns instead of all seven, which is ideal for list endpoints.",
+      "bn": "Partial model সাতটির বদলে দুটি কলাম select করে, যা লিস্ট endpoint-এর জন্য আদর্শ।"
+    },
+    "sql": "SELECT id, title\nFROM posts\nWHERE published\nORDER BY views DESC\nLIMIT 5;",
+    "seaorm": "#[derive(Debug, DerivePartialModel)]\n#[sea_orm(entity = \"post::Entity\")]\nstruct PostCard {\n    id: i32,\n    title: String,\n}\n\nlet cards: Vec<PostCard> = post::Entity::find()\n    .filter(post::COLUMN.published.eq(true))\n    .order_by_desc(post::COLUMN.views)\n    .limit(5)\n    .into_partial_model()\n    .all(db)\n    .await?;"
+  },
+  {
+    "id": "top-post-per-author",
+    "category": "advanced",
+    "title": {
+      "en": "Top post per author",
+      "bn": "লেখকপ্রতি সেরা পোস্ট"
+    },
+    "description": {
+      "en": "DISTINCT ON keeps the first row of each group. Use raw SQL for PostgreSQL-only features.",
+      "bn": "DISTINCT ON প্রতিটি গ্রুপের প্রথম row রাখে। PostgreSQL-নির্দিষ্ট ফিচারে raw SQL ব্যবহার করুন।"
+    },
+    "sql": "SELECT DISTINCT ON (author_id)\n       author_id, id, title, views\nFROM posts\nWHERE published\nORDER BY author_id, views DESC;",
+    "seaorm": "let top: Vec<post::Model> = post::Entity::find()\n    .from_raw_sql(raw_sql!(\n        Postgres,\n        r#\"SELECT DISTINCT ON (author_id) *\n           FROM posts WHERE published\n           ORDER BY author_id, views DESC\"#\n    ))\n    .all(db)\n    .await?;"
+  },
+  {
+    "id": "insert",
+    "category": "writes",
+    "title": {
+      "en": "Insert and return the row",
+      "bn": "Insert করে row ফেরত নেওয়া"
+    },
+    "description": {
+      "en": "RETURNING gives back database-generated values (id, created_at) in the same round trip.",
+      "bn": "RETURNING একই রাউন্ড ট্রিপে ডাটাবেসের তৈরি ভ্যালু (id, created_at) ফেরত দেয়।"
+    },
+    "sql": "INSERT INTO posts (author_id, title, body, published)\nVALUES (1, 'Hello from the playground', 'It works!', true)\nRETURNING id, title, created_at;",
+    "seaorm": "let post = post::ActiveModel {\n    author_id: Set(1),\n    title: Set(\"Hello from the playground\".into()),\n    body: Set(\"It works!\".into()),\n    published: Set(true),\n    ..Default::default() // id, views, created_at: database defaults\n}\n.insert(db) // INSERT … RETURNING *\n.await?;"
+  },
+  {
+    "id": "update-views",
+    "category": "writes",
+    "title": {
+      "en": "Atomic counter update",
+      "bn": "Atomic counter আপডেট"
+    },
+    "description": {
+      "en": "views = views + 1 runs in the database, so concurrent requests never lose an increment.",
+      "bn": "views = views + 1 ডাটাবেসেই চলে, তাই একসাথে আসা request-এ কোনো increment হারায় না।"
+    },
+    "sql": "UPDATE posts\nSET views = views + 1\nWHERE id = 1\nRETURNING id, title, views;",
+    "seaorm": "let res = post::Entity::update_many()\n    .col_expr(post::COLUMN.views, Expr::col(post::COLUMN.views).add(1))\n    .filter(post::COLUMN.id.eq(1))\n    .exec(db)\n    .await?;\nassert_eq!(res.rows_affected, 1);"
+  },
+  {
+    "id": "upsert",
+    "category": "writes",
+    "title": {
+      "en": "Upsert (ON CONFLICT)",
+      "bn": "Upsert (ON CONFLICT)"
+    },
+    "description": {
+      "en": "Insert a tag unless it already exists. Run it twice: the second time nothing is returned.",
+      "bn": "ট্যাগ না থাকলে insert করুন। দুবার চালান: দ্বিতীয়বার কিছুই ফেরত আসবে না।"
+    },
+    "sql": "INSERT INTO tags (name)\nVALUES ('webassembly')\nON CONFLICT (name) DO NOTHING\nRETURNING *;",
+    "seaorm": "let tag = tag::ActiveModel {\n    name: Set(\"webassembly\".into()),\n    ..Default::default()\n};\n// TryInsertResult::Conflicted when the name already exists\nlet result = tag::Entity::insert(tag)\n    .on_conflict_do_nothing_on([tag::Column::Name])\n    .exec(db)\n    .await?;"
+  },
+  {
+    "id": "unique-violation",
+    "category": "writes",
+    "title": {
+      "en": "Unique constraint error",
+      "bn": "Unique constraint এরর"
+    },
+    "description": {
+      "en": "This fails on purpose. In the tutorial, this exact error becomes an HTTP 409 Conflict.",
+      "bn": "এটা ইচ্ছা করেই ফেইল করে। টিউটোরিয়ালে ঠিক এই এররটাই HTTP 409 Conflict হয়।"
+    },
+    "sql": "INSERT INTO users (email, name, password_hash)\nVALUES ('ayesha@example.com', 'Another Ayesha', 'x');",
+    "seaorm": "let result = user::ActiveModel {\n    email: Set(\"ayesha@example.com\".into()),\n    name: Set(\"Another Ayesha\".into()),\n    password_hash: Set(\"x\".into()),\n    ..Default::default()\n}\n.insert(db)\n.await;\n\nmatch result {\n    Err(e) if matches!(e.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {\n        println!(\"email taken → 409\");\n    }\n    other => {\n        other?;\n    }\n}"
+  },
+  {
+    "id": "transaction",
+    "category": "writes",
+    "title": {
+      "en": "Transaction",
+      "bn": "Transaction"
+    },
+    "description": {
+      "en": "Move Farzana's posts to Tanvir, then delete Farzana's account, all or nothing.",
+      "bn": "Farzana-র পোস্টগুলো Tanvir-কে দিয়ে Farzana-র অ্যাকাউন্ট মুছে ফেলা, হয় সব নয়তো কিছুই না।"
+    },
+    "sql": "BEGIN;\n\nUPDATE posts SET author_id = 2 WHERE author_id = 7;\nDELETE FROM users WHERE id = 7;\n\nCOMMIT;\n\nSELECT author_id, count(*) AS posts\nFROM posts GROUP BY author_id ORDER BY author_id;",
+    "seaorm": "let txn = db.begin().await?;\n\npost::Entity::update_many()\n    .col_expr(post::COLUMN.author_id, Expr::value(2))\n    .filter(post::COLUMN.author_id.eq(7))\n    .exec(&txn)\n    .await?;\nuser::Entity::delete_by_id(7).exec(&txn).await?;\n\ntxn.commit().await?; // returning early with ? would roll back"
+  },
+  {
+    "id": "cascade",
+    "category": "writes",
+    "title": {
+      "en": "Delete with ON DELETE CASCADE",
+      "bn": "ON DELETE CASCADE সহ delete"
+    },
+    "description": {
+      "en": "Deleting a user also deletes their posts and tag links. Use Reset to get the data back.",
+      "bn": "ইউজার মুছলে তার পোস্ট ও ট্যাগ লিংকও মুছে যায়। ডাটা ফেরত পেতে Reset ব্যবহার করুন।"
+    },
+    "sql": "DELETE FROM users WHERE id = 4 RETURNING id, name;\n\nSELECT count(*) AS posts_left_by_user_4\nFROM posts WHERE author_id = 4;",
+    "seaorm": "let res = user::Entity::delete_by_id(4).exec(db).await?;\nassert_eq!(res.rows_affected, 1);\n\nlet left = post::Entity::find()\n    .filter(post::COLUMN.author_id.eq(4))\n    .count(db)\n    .await?; // 0: the foreign key cascaded"
+  },
+  {
+    "id": "explain-index",
+    "category": "performance",
+    "title": {
+      "en": "EXPLAIN: before and after an index",
+      "bn": "EXPLAIN: index-এর আগে ও পরে"
+    },
+    "description": {
+      "en": "Adds 20 000 rows, then compares the plan with and without an index on views.",
+      "bn": "২০,০০০ row যোগ করে, তারপর views-এ index থাকা ও না-থাকা অবস্থায় plan তুলনা করে।"
+    },
+    "sql": "-- 1. Add test data (all by the first remaining user)\nINSERT INTO posts (author_id, title, body, views)\nSELECT (SELECT min(id) FROM users), 'Generated post ' || n, 'Lorem ipsum', n % 5000\nFROM generate_series(1, 20000) AS n;\nANALYZE posts;\n\n-- 2. No index: Seq Scan reads every row\nEXPLAIN ANALYZE SELECT id, title FROM posts WHERE views = 4242;\n\n-- 3. Add an index and run the same query\nCREATE INDEX idx_posts_views ON posts (views);\nEXPLAIN ANALYZE SELECT id, title FROM posts WHERE views = 4242;",
+    "seaorm": "// Indexes belong in a migration (sea-orm-migration):\nmanager\n    .create_index(\n        Index::create()\n            .name(\"idx_posts_views\")\n            .table(Posts::Table)\n            .col(Posts::Views)\n            .to_owned(),\n    )\n    .await?;"
+  },
+  {
+    "id": "schema",
+    "category": "performance",
+    "title": {
+      "en": "Inspect the schema",
+      "bn": "স্কিমা দেখা"
+    },
+    "description": {
+      "en": "Indexes and constraints from the system catalog, the same information psql's \\d shows.",
+      "bn": "System catalog থেকে index ও constraint, psql-এর \\d যা দেখায় সেই একই তথ্য।"
+    },
+    "sql": "SELECT tablename, indexname, indexdef\nFROM pg_indexes\nWHERE schemaname = 'public'\nORDER BY tablename, indexname;",
+    "seaorm": "// Not an ORM job. Run catalog queries with raw SQL when you need them:\n#[derive(Debug, FromQueryResult)]\nstruct IndexInfo {\n    tablename: String,\n    indexname: String,\n    indexdef: String,\n}\n\nlet indexes = IndexInfo::find_by_statement(raw_sql!(\n    Postgres,\n    r#\"SELECT tablename::text, indexname::text, indexdef\n       FROM pg_indexes WHERE schemaname = 'public'\n       ORDER BY tablename, indexname\"#\n))\n.all(db)\n.await?;"
+  }
+]

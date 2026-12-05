@@ -1,0 +1,234 @@
+---
+title: রিলেশন
+description: SeaORM 2.0-এ one-to-many ও many-to-many relation মডেল করুন, সম্পর্কিত ডাটা lazily, join দিয়ে বা entity loader দিয়ে লোড করুন, N+1 query এড়ান, আর nested অবজেক্ট গ্রাফ insert করুন।
+level: intermediate
+prerequisites:
+  - Entity
+  - CRUD অপারেশন
+---
+
+## Relation ঘোষণা
+
+Relation হলো `Model`-এর ফিল্ড, যেগুলো relation attribute দিয়ে চিহ্নিত। এগুলো কলাম নয়: SeaORM-কে বলে টেবিলগুলো কীভাবে যুক্ত।
+
+### One-to-many (একজন ইউজারের অনেক পোস্ট)
+
+```rust title="src/entities/user.rs"
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "users")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    // ...columns...
+    #[sea_orm(has_many)]
+    pub posts: HasMany<super::post::Entity>,
+}
+```
+
+```rust title="src/entities/post.rs"
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    pub author_id: i32, // the foreign key column
+    // ...columns...
+    #[sea_orm(belongs_to, from = "author_id", to = "id")]
+    pub author: BelongsTo<super::user::Entity>,
+}
+```
+
+Foreign key যে পাশে থাকে সেখানে `belongs_to` বসে, `from` (লোকাল কলাম) ও `to` (রিমোট কলাম) সহ। অন্য পাশে `has_many` (one-to-one হলে `has_one`)।
+
+### Many-to-many (posts ↔ tags)
+
+Composite primary key আর দুটি `belongs_to` সহ একটি junction টেবিল:
+
+```rust title="src/entities/post_tag.rs"
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "post_tag")]
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub post_id: i32,
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub tag_id: i32,
+    #[sea_orm(belongs_to, from = "post_id", to = "id")]
+    pub post: BelongsTo<super::post::Entity>,
+    #[sea_orm(belongs_to, from = "tag_id", to = "id")]
+    pub tag: BelongsTo<super::tag::Entity>,
+}
+
+impl ActiveModelBehavior for ActiveModel {}
+```
+
+তারপর প্রতিটি পাশ junction-এর **via** দিয়ে `has_many` ঘোষণা করে:
+
+```rust title="src/entities/tag.rs"
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    #[sea_orm(unique)]
+    pub name: String,
+    #[sea_orm(has_many, via = "post_tag")]
+    pub posts: HasMany<super::post::Entity>,
+}
+```
+
+```rust title="src/entities/post.rs"
+    #[sea_orm(has_many, via = "post_tag")]
+    pub tags: HasMany<super::tag::Entity>,
+```
+
+| Relation | Attribute | ফিল্ড টাইপ |
+| --- | --- | --- |
+| Many-to-one (FK পাশ) | `belongs_to, from = "fk", to = "id"` | `BelongsTo<Entity>` |
+| One-to-many | `has_many` | `HasMany<Entity>` |
+| One-to-one | `has_one` | `HasOne<Entity>` |
+| Many-to-many | `has_many, via = "junction"` | `HasMany<Entity>` |
+
+## সম্পর্কিত ডাটা লোড করা \{#loading-related-data}
+
+চারটি উপায় আছে, সবচেয়ে সহজ থেকে লিস্টের জন্য সবচেয়ে দক্ষ পর্যন্ত।
+
+### ১. Lazy: একটি অতিরিক্ত query
+
+```rust
+let user = user::Entity::find_by_id(1).one(db).await?.ok_or(AppError::NotFound)?;
+let posts: Vec<post::Model> = user.find_related(post::Entity).all(db).await?;
+```
+
+**একটি** parent-এর জন্য ঠিক আছে। অনেক parent-এর লুপে এটা **N+1 সমস্যা** তৈরি করে: লিস্টের জন্য ১টি query + প্রতিটি child-এর জন্য Nটি query।
+
+### ২. "to-one"-এর জন্য join: find_also_related
+
+```rust
+// SELECT … FROM posts LEFT JOIN users …  → Vec<(post, Option<user>)>
+let pairs: Vec<(post::Model, Option<user::Model>)> = post::Entity::find()
+    .find_also_related(user::Entity)
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="posts-with-author" />
+
+### ৩. "to-many"-এর জন্য join: find_with_related
+
+```rust
+// Rows are grouped by user: Vec<(user, Vec<post>)>
+let grouped: Vec<(user::Model, Vec<post::Model>)> = user::Entity::find()
+    .find_with_related(post::Entity)
+    .all(db)
+    .await?;
+
+// Many-to-many works the same way (two joins through post_tag)
+let tagged: Vec<(post::Model, Vec<tag::Model>)> = post::Entity::find()
+    .find_with_related(tag::Entity)
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="posts-with-tags" />
+
+### ৪. Entity loader (2.0): N+1 নেই, nested
+
+`Entity::load()` প্রতিটি relation-এর জন্য সেরা কৌশল বেছে নেয়: to-one-এর জন্য JOIN, আর to-many-এর জন্য ব্যাচ করা `WHERE … IN (…)` query। ফলাফল আসে `ModelEx` হিসেবে, relation ফিল্ডগুলো পূরণ করা অবস্থায়:
+
+```rust
+use sea_orm::EntityLoaderTrait;
+
+// 2 queries total, however many users there are
+let users = user::Entity::load()
+    .with(post::Entity)
+    .all(db)
+    .await?;
+
+for u in &users {
+    println!("{} wrote {} posts", u.name, u.posts.len());
+}
+
+// One parent, filtered by id
+let one = user::Entity::load()
+    .filter_by_id(1)
+    .with(post::Entity)
+    .one(db)
+    .await?;
+```
+
+<PlaygroundLink example="users-with-posts" />
+
+Tuple দিয়ে relation nest করুন: `.with((post::Entity, tag::Entity))` লোড করে users → posts → tags।
+
+<Callout type="tip" title="কোনটা ব্যবহার করব?">
+- একটি রেকর্ড + তার child → lazy `find_related` পরিষ্কার এবং যথেষ্ট।
+- "to-one" সহ একটি লিস্ট (post + author) → `find_also_related`।
+- "to-many" বা nested relation সহ লিস্ট → **entity loader**।
+- প্রতিটি থেকে মাত্র কয়েকটি কলাম → join সহ একটি [partial model](/docs/sea-orm/advanced-queries#partial-models)।
+</Callout>
+
+## সম্পর্কিত টেবিল দিয়ে filter
+
+সম্পর্কিত row লোড না করেই join করুন, যেমন "যেসব লেখকের অন্তত একটি প্রকাশিত পোস্ট আছে":
+
+```rust
+let authors = user::Entity::find()
+    .inner_join(post::Entity)
+    .filter(post::COLUMN.published.eq(true))
+    .distinct()
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="authors-with-published" />
+
+Relation থেকে SeaORM join condition জানে; আপনাকে `ON` লিখতে হয় না।
+
+## Nested insert \{#nested-inserts}
+
+Dense ফরম্যাটে builder API পুরো অবজেক্ট গ্রাফ সঠিক ক্রমে এক কলে save করে:
+
+```rust
+// INSERT user, then both posts with author_id filled in
+let bob = user::ActiveModel::builder()
+    .set_email("bob@example.com")
+    .set_name("Bob")
+    .set_password_hash(hash)
+    .add_post(post::ActiveModel::builder().set_title("One").set_body("…").set_published(true))
+    .add_post(post::ActiveModel::builder().set_title("Two").set_body("…").set_published(false))
+    .save(db)
+    .await?;
+```
+
+Many-to-many: `add_tag` tag insert করে (বা বিদ্যমান model যুক্ত করে) **এবং** junction row-ও:
+
+```rust
+let article = post::ActiveModel::builder()
+    .set_title("Tagged")
+    // ...other fields...
+    .add_tag(tag::ActiveModel::builder().set_name("sea-orm"))
+    .save(db)
+    .await?;
+```
+
+<Callout type="note" title="একাধিক ধাপের লেখা transaction-এ রাখুন">
+Nested save একাধিক statement চালায়। পরের কোনোটা ফেইল করলে আগের row-গুলো হয়তো লেখা হয়ে গেছে। আংশিক লেখা গ্রহণযোগ্য না হলে এটা একটি [transaction](/docs/sea-orm/advanced-queries#transactions)-এর ভেতরে চালান।
+</Callout>
+
+## Foreign key থাকবে ডাটাবেসে
+
+Rust-এর relation কোনো constraint তৈরি করে না। আপনার **migration**-কে foreign key (আর তার উপর index) যোগ করতে হবে, টিউটোরিয়ালের মতো:
+
+```rust
+.foreign_key(
+    ForeignKey::create()
+        .name("fk_posts_author_id")
+        .from(Posts::Table, Posts::AuthorId)
+        .to(Users::Table, Users::Id)
+        .on_delete(ForeignKeyAction::Cascade),
+)
+```
+
+| `on_delete` | একজন ইউজার মুছলে… |
+| --- | --- |
+| `Cascade` | তার পোস্টগুলোও মুছে যায় |
+| `SetNull` | `author_id` NULL হয়ে যায় (কলাম nullable হতে হবে) |
+| `Restrict` / `NoAction` | পোস্ট থাকা অবস্থায় ফেইল করে |

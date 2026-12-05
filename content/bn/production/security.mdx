@@ -1,0 +1,92 @@
+---
+title: সিকিউরিটি চেকলিস্ট
+description: Rust API-এর জন্য একটি ব্যবহারিক সিকিউরিটি রিভিউ — authentication, authorization, ইনপুট হ্যান্ডলিং, secret, transport, dependency আর ডাটাবেস।
+level: advanced
+---
+
+Rust মেমরি বাগের পুরো শ্রেণী দূর করে, কিন্তু **লজিক**-এর দুর্বলতা ভাষা-নিরপেক্ষ। প্রতিটি লঞ্চের আগে আর কোড রিভিউতে এই তালিকা ব্যবহার করুন। বিভাগগুলো OWASP API Security Top 10 অনুসরণ করে।
+
+## Authentication
+
+- [ ] Password hash করা **Argon2id** দিয়ে (`argon2`-এর ডিফল্ট parameter OWASP-সম্মত), `spawn_blocking`-এর ভেতরে।
+- [ ] অজানা email আর ভুল password — দুটোতেই login **একই এরর** দেয়।
+- [ ] `/login`, `/register` আর password reset-এ প্রতি IP ও প্রতি অ্যাকাউন্টে **rate limit** (`tower_governor`, বা Redis-এ counter)।
+- [ ] JWT secret **লম্বা ও র‍্যান্ডম** (`openssl rand -base64 48`), environment থেকে লোড করা, এবং প্রতি environment-এ আলাদা।
+- [ ] টোকেনের **মেয়াদ শেষ** হয় (`exp`), আর access token স্বল্পমেয়াদী (১৫ মিনিট – ২৪ ঘণ্টা)। লম্বা session-এর জন্য refresh token ব্যবহার করুন।
+- [ ] Session **revoke** করা যায় (সার্ভারে রাখা refresh token, অথবা ব্যবহারের সময় চেক করা `token_version` কলাম)।
+- [ ] Decode-এ JWT algorithm নির্দিষ্ট করুন (`Validation::new(Algorithm::HS256)`), যাতে algorithm confusion না হয়।
+
+## Authorization
+
+১ নম্বর API দুর্বলতা (OWASP API1, "Broken Object Level Authorization") হলো **মালিকানা** চেক করতে ভুলে যাওয়া।
+
+- [ ] যে handler id দিয়ে কোনো রিসোর্স ছোঁয়, সেটা চেক করে কলার এর **মালিক বা অ্যাক্সেসের অনুমতি আছে কিনা**, টিউটোরিয়ালের `find_owned`-এর মতো।
+- [ ] মালিক/লেখকের id আসে **টোকেন** থেকে, কখনো request body থেকে নয়।
+- [ ] শুধু-অ্যাডমিন route-গুলো একটি `route_layer`-এর পেছনে গ্রুপ করা, যাতে নতুন route ভুল করে চেক এড়িয়ে না যায়।
+- [ ] অস্তিত্ব প্রকাশ করলে তথ্য ফাঁস হলে 403-এর বদলে 404 রিটার্ন করুন।
+
+```rust
+// ✅ ownership enforced in one helper used by update and delete
+async fn find_owned(state: &AppState, id: i32, user_id: i32) -> Result<post::Model, AppError> {
+    let post = post::Entity::find_by_id(id).one(&state.db).await?.ok_or(AppError::NotFound)?;
+    if post.author_id != user_id {
+        return Err(AppError::Forbidden);
+    }
+    Ok(post)
+}
+```
+
+## ইনপুট হ্যান্ডলিং
+
+- [ ] প্রতিটি request body একটি টাইপড struct (ডাটাবেস পর্যন্ত কোনো `serde_json::Value` সরাসরি যায় না)।
+- [ ] **Mass assignment** অসম্ভব: ক্লায়েন্ট কোন ফিল্ড সেট করতে পারবে DTO-তে ঠিক সেগুলোই আছে। কখনো সরাসরি `ActiveModel`-এ deserialize করবেন না।
+- [ ] দৈর্ঘ্য, ফরম্যাট ও সীমার validation (`validator`), সাথে ডাটাবেস constraint।
+- [ ] পেজিনেশনে **সর্বোচ্চ পেজ সাইজ** আছে।
+- [ ] Body সাইজ সীমিত (`DefaultBodyLimit`, Nginx `client_max_body_size`)।
+- [ ] `format!` দিয়ে কোনো SQL তৈরি হয় না: শুধু query builder, `raw_sql!` বা `$1` parameter।
+- [ ] অবিশ্বস্ত HTML (যদি রাখেন) আউটপুটে sanitize করা (যেমন `ammonia`)।
+
+## এরর ও লগিং
+
+- [ ] 500 response-এ সাধারণ মেসেজ; বিস্তারিত শুধু লগে (দেখুন [এরর হ্যান্ডলিং](/docs/axum/error-handling))।
+- [ ] Password, টোকেন, secret আর পূর্ণ কার্ড নম্বর **কখনো লগ হয় না**। Config ও request struct-এর `Debug` impl চেক করুন।
+- [ ] ঘটনা অনুসন্ধানের জন্য লগ ও response-এ request ID।
+
+## Transport ও header
+
+- [ ] শুধু HTTPS; HTTP থেকে HTTPS-এ redirect। Proxy-তে HSTS চালু।
+- [ ] CORS-এ স্পষ্ট origin তালিকা (প্রোডাকশনে `permissive()` নয়)।
+- [ ] Proxy-তে বা `tower-http`-এর `SetResponseHeaderLayer` দিয়ে security header: `X-Content-Type-Options: nosniff`, `Referrer-Policy`, আর HTML সার্ভ করলে `Content-Security-Policy`।
+- [ ] অ্যাপ শোনে `127.0.0.1`-এ (বা প্রাইভেট নেটওয়ার্কে), সরাসরি ইন্টারনেটে নয়।
+
+## Secret ও কনফিগারেশন
+
+- [ ] `.env` আছে `.gitignore`-এ; CI-তে secret স্ক্যান করা হয় (যেমন `gitleaks`)।
+- [ ] প্রোডাকশন secret থাকে `chmod 600` env ফাইলে, Docker/K8s secret-এ, বা secret manager-এ (AWS Secrets Manager / SSM)।
+- [ ] অ্যাপের ডাটাবেস ইউজারের শুধু প্রয়োজনীয় privilege আছে (superuser নয়)। Migration-এর জন্য আলাদা, বেশি privilege-এর ইউজার ব্যবহার করুন।
+
+## Dependency
+
+- [ ] CI-তে `cargo audit` (RustSec advisory) চলে এবং পরিচিত দুর্বলতায় build ফেইল করায়।
+- [ ] লাইসেন্স, নিষিদ্ধ crate ও ডুপ্লিকেট ভার্সনের জন্য `cargo deny check`।
+- [ ] Binary-এর জন্য `Cargo.lock` commit করা, আর build-এ `--locked` ব্যবহার।
+- [ ] নিয়মিত dependency আপডেট (`cargo update`, Dependabot/Renovate)।
+
+```bash
+cargo install cargo-audit cargo-deny
+cargo audit
+cargo deny init && cargo deny check
+```
+
+## ডাটাবেস
+
+- [ ] PostgreSQL ইন্টারনেট থেকে পৌঁছানো যায় না (security group / firewall)।
+- [ ] ডাটাবেস অন্য হোস্টে থাকলে কানেকশন TLS ব্যবহার করে (`DATABASE_URL`-এ `?sslmode=require`)।
+- [ ] স্বয়ংক্রিয় **backup**, এবং আপনি **restore পরীক্ষা করেছেন**।
+- [ ] `password_encryption = scram-sha-256` (md5 PostgreSQL 18 থেকে deprecated এবং 19-এ ব্যবহার করলে warning দেয়)।
+
+## unsafe ও panic
+
+- [ ] অ্যাপ্লিকেশন কোডে কোনো `unsafe` নেই (`main.rs`/`lib.rs`-এ `#![forbid(unsafe_code)]` যোগ করুন)।
+- [ ] Handler-এ request ডাটার উপর `unwrap()`/`expect()` নেই; সুরক্ষা জাল হিসেবে `CatchPanicLayer`।
+- [ ] CI-তে `cargo clippy -- -D warnings`।

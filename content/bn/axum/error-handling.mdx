@@ -1,0 +1,150 @@
+---
+title: এরর হ্যান্ডলিং
+description: thiserror দিয়ে একটি অ্যাপ্লিকেশন এরর টাইপ ডিজাইন করুন, From দিয়ে লাইব্রেরির এরর রূপান্তর করুন, HTTP status code-এ ম্যাপ করুন, আর ভেতরের বিস্তারিত response-এর বাইরে রাখুন।
+level: intermediate
+prerequisites:
+  - ব্যাকএন্ড ডেভেলপারদের জন্য Rust (Result ও ?)
+  - এক্সট্র্যাক্টর
+---
+
+## লক্ষ্য
+
+1. Handler রিটার্ন করবে `Result<T, AppError>` এবং সব জায়গায় `?` ব্যবহার করবে।
+2. প্রতিটি এরর সঠিক status code সহ একটি **একই রকম JSON body** হবে।
+3. ভেতরের বিস্তারিত (SQL, stack trace) **লগ** হবে, কখনো ক্লায়েন্টের কাছে যাবে না।
+
+এটা NestJS exception filter-এর Rust সংস্করণ, তবে কোনো জাদু ছাড়া: একটি enum আর দুটি trait impl।
+
+## এরর enum তৈরি করুন
+
+`thiserror` আপনার জন্য `std::error::Error` আর `Display` derive করে:
+
+```rust title="src/error.rs"
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error("resource not found")]
+    NotFound,
+    #[error("invalid credentials")]
+    Unauthorized,
+    #[error("forbidden")]
+    Forbidden,
+    #[error("{0}")]
+    Conflict(String),
+    #[error(transparent)]
+    Validation(#[from] validator::ValidationErrors),
+    #[error(transparent)]
+    Database(DbErr),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+```
+
+- `#[from]` তৈরি করে `impl From<ThatError> for AppError`, তাই `?` নিজে থেকেই রূপান্তর করে।
+- `#[error(transparent)]` ভেতরের এররের মেসেজ ব্যবহার করে।
+- `Internal(anyhow::Error)` হলো সব-ধরা: `std::error::Error` implement করে এমন যেকোনো কিছু `anyhow::Error`-এ রূপান্তরিত হয়, যেটা আবার `AppError::Internal`-এ রূপান্তরিত হয়।
+
+## Response-এ রূপান্তর
+
+```rust title="src/error.rs"
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let (status, message) = match &self {
+            AppError::NotFound => (StatusCode::NOT_FOUND, self.to_string()),
+            AppError::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
+            AppError::Forbidden => (StatusCode::FORBIDDEN, self.to_string()),
+            AppError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
+            AppError::Validation(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+            AppError::Database(e) => {
+                // Log the real cause, but never leak SQL details to the client.
+                tracing::error!(error = %e, "database error");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error".into())
+            }
+            AppError::Internal(e) => {
+                tracing::error!(error = %e, "internal error");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error".into())
+            }
+        };
+
+        (status, Json(json!({ "error": message }))).into_response()
+    }
+}
+```
+
+## ডাটাবেস এরর অনুবাদ
+
+কিছু ডাটাবেস এরর আসলে ক্লায়েন্টের এরর। `users.email`-এ unique-constraint লঙ্ঘন মানে "এই email আগেই নেওয়া" (409), "সার্ভার ভেঙে গেছে" (500) নয়। SeaORM 2 এগুলো শ্রেণীবদ্ধ করে `DbErr::sql_err()` দিয়ে:
+
+```rust title="src/error.rs"
+impl From<DbErr> for AppError {
+    fn from(err: DbErr) -> Self {
+        match err.sql_err() {
+            Some(SqlErr::UniqueConstraintViolation(_)) => {
+                AppError::Conflict("resource already exists".into())
+            }
+            _ => AppError::Database(err),
+        }
+    }
+}
+```
+
+`SqlErr`-এ `ForeignKeyConstraintViolation`-ও আছে, যেটা "লেখক নেই"-কে 400 বা 422-এ ম্যাপ করতে কাজে লাগে।
+
+## Handler-এ ব্যবহার
+
+```rust
+async fn show(
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+) -> Result<Json<PostResponse>, AppError> {
+    let post = post::Entity::find_by_id(id)
+        .one(&state.db)
+        .await?                      // DbErr → AppError (via From)
+        .ok_or(AppError::NotFound)?; // Option::None → 404
+    Ok(Json(post.into()))
+}
+```
+
+## Status code বাছাই
+
+| পরিস্থিতি | Status | Variant |
+| --- | --- | --- |
+| ভুল JSON, ভুল টাইপ | 400 / 422 | Axum-এর `JsonRejection` |
+| বিজনেস validation ফেইল | 422 | `Validation` |
+| লগইন নেই / ভুল টোকেন | 401 | `Unauthorized` |
+| লগইন আছে, কিন্তু অনুমতি নেই | 403 | `Forbidden` |
+| Row নেই | 404 | `NotFound` |
+| ডুপ্লিকেট / state conflict | 409 | `Conflict` |
+| অপ্রত্যাশিত যেকোনো কিছু | 500 | `Database`, `Internal` |
+
+<Callout type="tip" title="প্রাইভেট রিসোর্সে 401 বনাম 404">
+রিসোর্সটা যে আছে সেটা প্রকাশ করাই যদি তথ্য ফাঁস হয় (যেমন অন্য ইউজারের প্রাইভেট ডকুমেন্ট), তাহলে 403-এর বদলে **404** রিটার্ন করুন।
+</Callout>
+
+## আরও সমৃদ্ধ এরর body
+
+পাবলিক API-এর জন্য machine-readable একটি `code` আর ফিল্ড-ভিত্তিক বিস্তারিত বিবেচনা করুন। একটি প্রচলিত আকার (RFC 9457 "Problem Details" থেকে অনুপ্রাণিত):
+
+```json
+{
+  "error": {
+    "code": "validation_failed",
+    "message": "Request body is invalid",
+    "fields": { "email": ["must be a valid email"] }
+  }
+}
+```
+
+`validator::ValidationErrors` দেয় `field_errors()`, যেটা `into_response`-এর ভেতরে ওই `fields` অবজেক্টে ম্যাপ করতে পারেন।
+
+## Panic
+
+Handler-এ panic হলে সার্ভার ক্র্যাশ করে না: Tokio প্রতি task-এ সেটা ধরে ফেলে আর ক্লায়েন্টের কানেকশন বন্ধ হয়ে যায়। তার বদলে ঠিকঠাক `500` রিটার্ন করতে tower-http-এর `CatchPanicLayer` যোগ করুন (দেখুন [মিডলওয়্যার](/docs/axum/middleware))। তবুও: panic-কে বাগ হিসেবে দেখুন, control flow-এর জন্য ব্যবহার করবেন না।
+
+## anyhow বনাম thiserror
+
+| | `thiserror` | `anyhow` |
+| --- | --- | --- |
+| কিসের জন্য | যে এররে আপনি **match করেন** (লাইব্রেরি বা ডোমেইন এরর) | যে এরর শুধু **রিপোর্ট করেন** |
+| কোথায় | `AppError`, ডোমেইন মডিউল | `main`, স্টার্টআপ, স্ক্রিপ্ট, `Internal` variant |
+
+উপরের মতো দুটো একসাথে ব্যবহার করাই প্রচলিত রীতি।

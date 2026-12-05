@@ -1,0 +1,289 @@
+---
+title: "Tutorial 3: Authentication"
+description: Hash passwords with Argon2id, issue and verify JWTs, and protect routes with a custom AuthUser extractor, the Rust equivalent of a NestJS guard.
+level: intermediate
+prerequisites:
+  - Tutorial 2 completed
+  - Basic idea of what a JWT is
+---
+
+## The flow
+
+1. **Register**: hash the password with Argon2id, store the user, return a JWT.
+2. **Login**: find the user by email, verify the password, return a JWT.
+3. **Protected routes**: read `Authorization: Bearer <token>`, validate it, and give the handler the user id.
+
+## Password hashing
+
+Never store plain passwords, and never use a fast hash like SHA-256 for them. Argon2id is the current OWASP recommendation. The `argon2` crate (0.6) generates a random salt for you and returns a self-describing PHC string like `$argon2id$v=19$m=19456,t=2,p=1$...`.
+
+```rust title="src/auth/password.rs"
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
+};
+
+/// Hash a plain password into a PHC string (`$argon2id$v=19$...`).
+/// Argon2 is deliberately slow, so run it off the async runtime.
+pub async fn hash(password: String) -> anyhow::Result<String> {
+    tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes())
+            .map(|h| h.to_string())
+            .map_err(|e| anyhow::anyhow!("hash failed: {e}"))
+    })
+    .await?
+}
+
+/// Check a plain password against a stored PHC hash.
+pub async fn verify(password: String, stored_hash: String) -> anyhow::Result<bool> {
+    tokio::task::spawn_blocking(move || {
+        let parsed =
+            PasswordHash::new(&stored_hash).map_err(|e| anyhow::anyhow!("bad hash: {e}"))?;
+        Ok(Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok())
+    })
+    .await?
+}
+```
+
+<Callout type="warning" title="spawn_blocking is not optional">
+A single Argon2 hash takes tens of milliseconds of pure CPU. Running it directly in an async handler blocks a Tokio worker thread and slows down every other request on it. See [Async & Tokio](/docs/rust/async-tokio#the-golden-rule-never-block-the-runtime).
+</Callout>
+
+## JWTs
+
+```rust title="src/auth/jwt.rs"
+use chrono::{Duration, Utc};
+use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Claims {
+    /// Subject: the user id.
+    pub sub: i32,
+    /// Expiry as a Unix timestamp; `jsonwebtoken` rejects expired tokens.
+    pub exp: usize,
+}
+
+pub fn issue(user_id: i32, secret: &str) -> anyhow::Result<String> {
+    let claims = Claims {
+        sub: user_id,
+        exp: (Utc::now() + Duration::hours(24)).timestamp() as usize,
+    };
+    // Since jsonwebtoken v12, key constructors return a Result.
+    let key = EncodingKey::from_secret(secret.as_bytes())?;
+    Ok(encode(&Header::default(), &claims, &key)?)
+}
+
+pub fn validate(token: &str, secret: &str) -> Option<Claims> {
+    let key = DecodingKey::from_secret(secret.as_bytes()).ok()?;
+    decode::<Claims>(token, &key, &Validation::default())
+        .ok()
+        .map(|data| data.claims)
+}
+```
+
+<Callout type="note" title="jsonwebtoken 12 changes">
+Two things trip up people upgrading from older tutorials: you must pick a crypto backend feature (`rust_crypto` or `aws_lc_rs`) in `Cargo.toml`, and `EncodingKey::from_secret` / `DecodingKey::from_secret` now return a `Result`.
+</Callout>
+
+`Header::default()` uses HS256. `Validation::default()` checks the signature, the algorithm and `exp` (with a small leeway for clock skew).
+
+## The AuthUser extractor
+
+In NestJS you'd write a guard and a `@User()` decorator. In Axum, one extractor does both: if a handler takes an `AuthUser` argument, the request must carry a valid token, or the handler never runs.
+
+```rust title="src/auth/extractor.rs"
+use axum::{extract::FromRequestParts, http::request::Parts};
+
+use crate::{auth::jwt, error::AppError, state::AppState};
+
+/// The authenticated caller. If the token is missing or invalid,
+/// the handler never runs and the client gets a 401.
+pub struct AuthUser {
+    pub id: i32,
+}
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let token = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or(AppError::Unauthorized)?;
+
+        let claims = jwt::validate(token, &state.config.jwt_secret).ok_or(AppError::Unauthorized)?;
+        Ok(AuthUser { id: claims.sub })
+    }
+}
+```
+
+```rust title="src/auth/mod.rs"
+pub mod extractor;
+pub mod jwt;
+pub mod password;
+```
+
+Axum 0.8 supports `async fn` in traits natively, so there's no `#[async_trait]` here.
+
+## Auth routes
+
+```rust title="src/routes/auth.rs"
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait, QueryFilter};
+use serde::{Deserialize, Serialize};
+use validator::Validate;
+
+use crate::{
+    auth::{extractor::AuthUser, jwt, password},
+    entities::user,
+    error::AppError,
+    extract::ValidatedJson,
+    state::AppState,
+};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/register", post(register))
+        .route("/login", post(login))
+        .route("/me", get(me))
+}
+
+#[derive(Deserialize, Validate)]
+pub struct RegisterInput {
+    #[validate(email)]
+    pub email: String,
+    #[validate(length(min = 1, max = 100))]
+    pub name: String,
+    #[validate(length(min = 8, message = "must be at least 8 characters"))]
+    pub password: String,
+}
+
+#[derive(Deserialize, Validate)]
+pub struct LoginInput {
+    #[validate(email)]
+    pub email: String,
+    pub password: String,
+}
+
+/// Public user shape: never serialize `password_hash`.
+#[derive(Serialize)]
+pub struct UserResponse {
+    pub id: i32,
+    pub email: String,
+    pub name: String,
+}
+
+impl From<user::Model> for UserResponse {
+    fn from(u: user::Model) -> Self {
+        Self { id: u.id, email: u.email, name: u.name }
+    }
+}
+
+#[derive(Serialize)]
+pub struct TokenResponse {
+    pub token: String,
+    pub user: UserResponse,
+}
+
+async fn register(
+    State(state): State<AppState>,
+    ValidatedJson(input): ValidatedJson<RegisterInput>,
+) -> Result<(StatusCode, Json<TokenResponse>), AppError> {
+    let password_hash = password::hash(input.password).await?;
+
+    // A duplicate email hits the UNIQUE constraint -> AppError::Conflict (409).
+    let user = user::ActiveModel {
+        email: Set(input.email.to_lowercase()),
+        name: Set(input.name),
+        password_hash: Set(password_hash),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await?;
+
+    let token = jwt::issue(user.id, &state.config.jwt_secret)?;
+    Ok((StatusCode::CREATED, Json(TokenResponse { token, user: user.into() })))
+}
+
+async fn login(
+    State(state): State<AppState>,
+    ValidatedJson(input): ValidatedJson<LoginInput>,
+) -> Result<Json<TokenResponse>, AppError> {
+    let user = user::Entity::find()
+        .filter(user::COLUMN.email.eq(input.email.to_lowercase()))
+        .one(&state.db)
+        .await?
+        .ok_or(AppError::Unauthorized)?; // same error as a wrong password
+
+    if !password::verify(input.password, user.password_hash.clone()).await? {
+        return Err(AppError::Unauthorized);
+    }
+
+    let token = jwt::issue(user.id, &state.config.jwt_secret)?;
+    Ok(Json(TokenResponse { token, user: user.into() }))
+}
+
+async fn me(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<UserResponse>, AppError> {
+    let user = user::Entity::find_by_id(auth.id)
+        .one(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok(Json(user.into()))
+}
+```
+
+Design notes:
+
+- **Same error for "no such user" and "wrong password"**, so attackers can't find out which emails are registered.
+- **Uniqueness is enforced by the database** (`UNIQUE` on `email`), not by a "check then insert", which would have a race condition. `From<DbErr>` turns the violation into a 409.
+- **Emails are lowercased** before storing and looking up.
+
+<PlaygroundLink example="unique-violation" />
+
+## Try the whole flow
+
+```bash
+# Register
+curl -s -X POST localhost:3000/api/auth/register \
+  -H 'content-type: application/json' \
+  -d '{"email":"khan@example.com","name":"Khan","password":"supersecret"}'
+# {"token":"eyJ0eXAiOi...","user":{"id":1,"email":"khan@example.com","name":"Khan"}}
+
+TOKEN=eyJ0eXAiOi...   # paste your token
+
+curl -s localhost:3000/api/auth/me -H "authorization: Bearer $TOKEN"
+# {"id":1,"email":"khan@example.com","name":"Khan"}
+
+curl -s -i localhost:3000/api/auth/me | head -1
+# HTTP/1.1 401 Unauthorized
+```
+
+Validation errors come back as `422`:
+
+```bash
+curl -s -X POST localhost:3000/api/auth/register -H 'content-type: application/json' \
+  -d '{"email":"bad","name":"","password":"x"}'
+```
+
+<Callout type="tip" title="Going further">
+Production systems often add short-lived access tokens with refresh tokens, token revocation, rate limiting on `/login`, and email verification. See the [Security Checklist](/docs/production/security).
+</Callout>
+
+Next: prove it all works with automated tests in [Chapter 4](/docs/tutorial/testing).

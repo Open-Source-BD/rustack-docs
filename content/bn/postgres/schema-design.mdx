@@ -1,0 +1,151 @@
+---
+title: স্কিমা ডিজাইন
+description: সঠিক PostgreSQL টাইপ, key ও constraint বেছে নিন, আপনার query অনুযায়ী index ডিজাইন করুন, আর soft delete, timestamp ও JSONB-এর মতো প্রচলিত backend প্যাটার্ন মডেল করুন।
+level: intermediate
+prerequisites:
+  - কানেকশন ও মাইগ্রেশন
+---
+
+ভালো স্কিমা Rust কোডকে সহজ করে: ডাটাবেস যা নিশ্চিত করে, আপনার কোডকে আর সেটা চেক করতে হয় না।
+
+## টাইপ বাছাই
+
+| ডাটা | ব্যবহার করুন | এড়িয়ে চলুন |
+| --- | --- | --- |
+| Primary key (ভেতরের) | `integer` / `bigint` identity | — |
+| URL-এ পাবলিক ID | `uuid` (v7 index-বান্ধব) | প্রাইভেট ডাটার জন্য ক্রমিক id প্রকাশ করা |
+| ছোট টেক্সট | `text` বা আসল সীমাসহ `varchar(n)` | `char(n)` |
+| লম্বা টেক্সট | `text` | — |
+| টাকা-পয়সা | `numeric(12, 2)` বা পূর্ণসংখ্যায় পয়সা (`bigint`) | `real`, `double precision` |
+| Timestamp | `timestamptz` (সবসময়) | time zone ছাড়া `timestamp` |
+| Boolean | `boolean NOT NULL DEFAULT false` | nullable boolean (তিনটি অবস্থা) |
+| নমনীয় attribute | `jsonb` | `json` (index হয় না), EAV টেবিল |
+| স্ট্যাটাস ভ্যালু | `text` + `CHECK`, বা একটি lookup টেবিল | জাদুকরী সংখ্যা |
+
+<Callout type="tip" title="PostgreSQL-এ text বনাম varchar">
+Postgres-এ `text` আর `varchar`-এর পারফরম্যান্স একই। `varchar(n)` শুধু দৈর্ঘ্যের সীমা হিসেবে কাজে লাগে। SeaORM-এর `string()` helper `varchar` তৈরি করে; লম্বা কনটেন্টের জন্য `text()` ব্যবহার করুন।
+</Callout>
+
+### সবসময় timestamptz
+
+`timestamptz` একটি নির্দিষ্ট মুহূর্ত সংরক্ষণ করে (ভেতরে UTC-তে)। `timestamp` zone ছাড়া দেয়ালঘড়ির সময় রাখে, যেটা আপনার সার্ভার বা ইউজার ভিন্ন time zone-এ থাকলেই দ্ব্যর্থক হয়ে যায়। Rust-এ এটাকে `DateTimeWithTimeZone` বা `DateTimeUtc`-এ ম্যাপ করুন।
+
+## Constraint: নিয়মগুলো ডাটাবেসকে মানাতে দিন
+
+| Constraint | উদাহরণ | কেন |
+| --- | --- | --- |
+| `NOT NULL` | প্রতিটি কলাম, যদি না "অজানা" অর্থবহ হয় | আপনার Rust টাইপ থেকে `Option` সরে যায় |
+| `UNIQUE` | `users.email` | race-মুক্ত uniqueness (দেখুন [অথেনটিকেশন](/docs/tutorial/auth)) |
+| `FOREIGN KEY` | `posts.author_id → users.id` | অনাথ row থাকে না |
+| `CHECK` | `CHECK (price >= 0)`, `CHECK (status IN ('draft','published'))` | অবৈধ ডাটা সংরক্ষণই হয় না |
+
+SeaORM migration-এ একটি `CHECK`:
+
+```rust
+.col(
+    string_len(Articles::Status, 16)
+        .check(Expr::col(Articles::Status).is_in(["draft", "published", "archived"])),
+)
+```
+
+<Callout type="note" title="দুই জায়গায় validation">
+ইউজারকে বন্ধুত্বপূর্ণ মেসেজ দিতে Rust-এ ইনপুট validate করুন (`validator`), **এবং** শেষ রক্ষাকবচ হিসেবে ডাটাবেসে constraint রাখুন। অ্যাপ্লিকেশনের চেক বাগ, স্ক্রিপ্ট আর ভবিষ্যতের কোড এড়িয়ে যেতে পারে; constraint পারে না।
+</Callout>
+
+## Index
+
+Index একটি কলামে খোঁজা দ্রুত করে, বিনিময়ে লেখা সামান্য ধীর হয় আর কিছু ডিস্ক স্পেস লাগে।
+
+**এগুলোতে index দিন:**
+
+1. প্রতিটি **foreign key** কলাম। PostgreSQL এগুলোতে নিজে থেকে index **দেয় না**, আর index ছাড়া join ও cascading delete ধীর হয়ে যায়।
+2. ঘন ঘন চলা query-এর `WHERE`, `ORDER BY` ও `JOIN`-এ ব্যবহৃত কলাম।
+3. Unique বিজনেস key (`UNIQUE` নিজেই একটি index তৈরি করে)।
+
+### Composite index: ক্রম গুরুত্বপূর্ণ
+
+`WHERE published = true ORDER BY created_at DESC`-এর জন্য একটি index-ই দুটো কাজ করে:
+
+```sql playground
+CREATE INDEX idx_posts_published_created ON posts (published, created_at DESC);
+```
+
+নিয়ম: আগে সমতা (equality) কলাম, তারপর range/sort কলাম। `(a, b)`-এর উপর index `a` এবং `a + b`-এর query-তে সাহায্য করে, কিন্তু শুধু `b`-তে নয়।
+
+### Partial index
+
+শুধু যে row-গুলো query করেন সেগুলোতে index দিন:
+
+```sql playground
+-- Only published posts are listed publicly
+CREATE INDEX idx_posts_public ON posts (created_at DESC) WHERE published;
+```
+
+### Case-insensitive সার্চ
+
+`ILIKE '%term%'` সাধারণ B-tree index ব্যবহার করতে পারে না। বিকল্প:
+
+| প্রয়োজন | সমাধান |
+| --- | --- |
+| হুবহু case-insensitive মিল (email) | Lowercase সংরক্ষণ করুন, বা `lower(email)`-এ index দিন |
+| ছোট টেক্সটে substring সার্চ | `pg_trgm` extension + GIN index |
+| আসল full-text সার্চ | `tsvector` কলাম + GIN index |
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX idx_posts_title_trgm ON posts USING gin (title gin_trgm_ops);
+```
+
+SeaORM migration-এ যে SQL schema builder কভার করে না, সেটা চালান `execute_unprepared` দিয়ে:
+
+```rust
+use sea_orm_migration::sea_orm::ConnectionTrait;
+
+manager
+    .get_connection()
+    .execute_unprepared("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+    .await?;
+```
+
+## প্রচলিত প্যাটার্ন
+
+### created_at / updated_at
+
+`created_at` পায় `DEFAULT now()`। `updated_at`-এর জন্য হয় প্রতিটি আপডেটে Rust-এ সেট করুন (যেমন `ActiveModelBehavior::before_save`-এ), নয়তো একটি trigger ব্যবহার করুন:
+
+```sql
+CREATE OR REPLACE FUNCTION set_updated_at() RETURNS trigger AS $$
+BEGIN
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER posts_updated_at BEFORE UPDATE ON posts
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+```
+
+### Soft delete
+
+`deleted_at timestamptz NULL` যোগ করুন। "Delete" এটা সেট করে; প্রতিটি query filter করে `deleted_at IS NULL`। একটি partial unique index ব্যবহার করুন, যাতে মুছে ফেলা ইউজারের email আবার ব্যবহার করা যায়:
+
+```sql
+CREATE UNIQUE INDEX uq_users_email_active ON users (email) WHERE deleted_at IS NULL;
+```
+
+### নমনীয় ডাটার জন্য JSONB
+
+সেটিংস, metadata আর third-party payload-এর জন্য ভালো। Operator দিয়ে query করুন আর GIN দিয়ে index দিন:
+
+```sql
+SELECT * FROM articles WHERE metadata @> '{"lang": "bn"}';
+CREATE INDEX idx_articles_metadata ON articles USING gin (metadata);
+```
+
+কোনো JSON ফিল্ডে যদি সারাক্ষণ filter করেন, তাহলে সেটাকে আসল কলামে উন্নীত করুন।
+
+## নামকরণের নিয়ম
+
+- টেবিল: বহুবচন, `snake_case` (`users`, `post_tags`)
+- কলাম: `snake_case`; foreign key `<entity>_id`
+- Constraint ও index: prefix সহ (`pk_`, `fk_`, `uq_`, `idx_`, `ck_`), যাতে এরর মেসেজ দেখেই বোঝা যায় কী ফেইল করেছে

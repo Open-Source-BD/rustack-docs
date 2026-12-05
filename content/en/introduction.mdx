@@ -1,0 +1,105 @@
+---
+title: Introduction
+description: What Rustack Docs covers, who it is for, and how to find what you need, whether you're writing your first Rust program or tuning a production API.
+level: beginner
+---
+
+## What is this?
+
+Rustack Docs teaches you to build **backend APIs in Rust** with a small, proven stack:
+
+| Layer | Tool | Role |
+| --- | --- | --- |
+| Language | **Rust** (edition 2024) | Memory-safe, fast, no garbage collector |
+| Async runtime | **Tokio** | Runs thousands of concurrent tasks on a few threads |
+| Web framework | **Axum 0.8** | Routing, extractors, middleware (built on Tower + Hyper) |
+| ORM | **SeaORM 2.0** | Entities, queries, relations, migrations |
+| Database | **PostgreSQL** | Reliable relational storage |
+
+Everything here is written against these exact versions, and every code sample comes from a real project that compiles and passes its tests.
+
+## Who is it for?
+
+<Cards>
+  <LinkCard href="/docs/installation" title="Beginners">
+    You know some programming (any language) but are new to Rust or to backends. Start with Installation and follow the beginner path in order.
+  </LinkCard>
+  <LinkCard href="/docs/tutorial/auth" title="Intermediate">
+    You can write basic Rust and want production patterns: auth, validation, errors, relations, tests.
+  </LinkCard>
+  <LinkCard href="/docs/production/deployment" title="Senior">
+    You need answers fast: middleware design, query performance, deployment and security. Use search (<Kbd>Ctrl</Kbd> <Kbd>K</Kbd>) or the Reference.
+  </LinkCard>
+  <LinkCard href="/docs/reference/cheatsheet" title="Everyone">
+    The cheatsheet collects the snippets you'll copy most often on one page.
+  </LinkCard>
+</Cards>
+
+## How the docs are organized
+
+The structure follows the same idea as the NestJS, Prisma and Rust docs: different pages for different jobs.
+
+- **Getting Started**: install the tools and run your first server in minutes.
+- **Rust Essentials**: only the Rust you need for backend work: ownership, `Result`, traits, `async`.
+- **Tutorial**: build a complete Blog API step by step. Each chapter ends with working code.
+- **Axum / SeaORM / PostgreSQL guides**: one concept per page, explained in depth. Read them when you need them.
+- **Production**: configuration, logging, deployment and security.
+- **Reference**: cheatsheet and FAQ for quick lookups.
+
+Every page shows a **level badge** (Beginner, Intermediate, Advanced) under its title, and the sidebar dot uses the same color. You don't have to read in order, but the beginner pages assume nothing.
+
+<Callout type="tip" title="Learn by running code">
+Keep a terminal open while you read. Typing the examples yourself, and breaking them on purpose to read the compiler errors, is the fastest way to learn Rust.
+</Callout>
+
+## Why Rust for backends?
+
+- **Fewer production bugs.** Null pointer errors, data races and use-after-free bugs are rejected at compile time.
+- **Predictable performance.** No garbage-collector pauses; low, steady memory use. A small VPS goes a long way.
+- **One binary to deploy.** `cargo build --release` produces a single executable. No runtime to install on the server.
+- **Errors are values.** Functions that can fail return `Result`, so you can see every failure path in the type signature.
+
+The trade-off is a steeper learning curve and longer compile times. These docs are designed to flatten that curve.
+
+## Coming from Node.js
+
+If you have used NestJS, Express, Prisma or TypeORM, most concepts carry over. This table maps them:
+
+| Concept | Node.js world | This stack |
+| --- | --- | --- |
+| HTTP framework | Express / NestJS / Fastify | Axum |
+| Route handler | `(req, res) => {}` / `@Get()` method | `async fn` that returns `impl IntoResponse` |
+| Request parsing | `req.body`, `@Body()`, pipes | Extractors: `Json<T>`, `Path<T>`, `Query<T>` |
+| Dependency injection | NestJS providers | `State<AppState>` (explicit, typed) |
+| Middleware / guards | `app.use()`, Guards, Interceptors | Tower layers, custom extractors |
+| ORM | Prisma / TypeORM | SeaORM |
+| Schema file / entities | `schema.prisma`, `@Entity()` classes | `#[sea_orm::model]` structs |
+| Migrations | `prisma migrate`, TypeORM migrations | `sea-orm-migration` + `sea-orm-cli` |
+| Validation | `class-validator`, Zod | `validator` crate + `serde` |
+| Runtime | Node.js event loop | Tokio multi-threaded runtime |
+| Package manager | npm / pnpm | Cargo |
+
+<Callout type="note" title="The biggest mindset change">
+In Node.js, a missing field or a thrown exception shows up at runtime. In Rust, the compiler forces you to handle the `None` and the `Err` before the program builds. It feels slower at first, and it saves hours of debugging later.
+</Callout>
+
+## Versions used
+
+| Crate / tool | Version |
+| --- | --- |
+| Rust | 1.97 (edition 2024) |
+| axum | 0.8 |
+| tokio | 1.x |
+| sea-orm / sea-orm-migration | 2.0 |
+| tower-http | 0.7 |
+| jsonwebtoken | 12 |
+| argon2 | 0.6 |
+| PostgreSQL | 16 or newer (18 or 19 recommended) |
+
+## Next steps
+
+<Cards>
+  <LinkCard href="/docs/installation" title="Install the toolchain">Rust, PostgreSQL and the SeaORM CLI.</LinkCard>
+  <LinkCard href="/docs/quickstart" title="Quickstart">A running Axum server in five minutes.</LinkCard>
+  <LinkCard href="/playground" title="Query playground">Real PostgreSQL in your browser, with the SeaORM version of every query.</LinkCard>
+</Cards>

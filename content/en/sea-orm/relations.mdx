@@ -1,0 +1,234 @@
+---
+title: Relations
+description: Model one-to-many and many-to-many relations in SeaORM 2.0, load related data lazily, with joins or with the entity loader, avoid N+1 queries, and insert nested object graphs.
+level: intermediate
+prerequisites:
+  - Entities
+  - CRUD Operations
+---
+
+## Declaring relations
+
+Relations are fields on the `Model` marked with a relation attribute. They aren't columns: they tell SeaORM how tables connect.
+
+### One-to-many (user has many posts)
+
+```rust title="src/entities/user.rs"
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "users")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    // ...columns...
+    #[sea_orm(has_many)]
+    pub posts: HasMany<super::post::Entity>,
+}
+```
+
+```rust title="src/entities/post.rs"
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    pub author_id: i32, // the foreign key column
+    // ...columns...
+    #[sea_orm(belongs_to, from = "author_id", to = "id")]
+    pub author: BelongsTo<super::user::Entity>,
+}
+```
+
+The side holding the foreign key gets `belongs_to` with `from` (local column) and `to` (remote column). The other side gets `has_many` (or `has_one` for one-to-one).
+
+### Many-to-many (posts ↔ tags)
+
+A junction table with a composite primary key and two `belongs_to`:
+
+```rust title="src/entities/post_tag.rs"
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "post_tag")]
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub post_id: i32,
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub tag_id: i32,
+    #[sea_orm(belongs_to, from = "post_id", to = "id")]
+    pub post: BelongsTo<super::post::Entity>,
+    #[sea_orm(belongs_to, from = "tag_id", to = "id")]
+    pub tag: BelongsTo<super::tag::Entity>,
+}
+
+impl ActiveModelBehavior for ActiveModel {}
+```
+
+Then each side declares `has_many` **via** the junction:
+
+```rust title="src/entities/tag.rs"
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    #[sea_orm(unique)]
+    pub name: String,
+    #[sea_orm(has_many, via = "post_tag")]
+    pub posts: HasMany<super::post::Entity>,
+}
+```
+
+```rust title="src/entities/post.rs"
+    #[sea_orm(has_many, via = "post_tag")]
+    pub tags: HasMany<super::tag::Entity>,
+```
+
+| Relation | Attribute | Field type |
+| --- | --- | --- |
+| Many-to-one (FK side) | `belongs_to, from = "fk", to = "id"` | `BelongsTo<Entity>` |
+| One-to-many | `has_many` | `HasMany<Entity>` |
+| One-to-one | `has_one` | `HasOne<Entity>` |
+| Many-to-many | `has_many, via = "junction"` | `HasMany<Entity>` |
+
+## Loading related data
+
+There are four ways, from simplest to most efficient for lists.
+
+### 1. Lazy: one extra query
+
+```rust
+let user = user::Entity::find_by_id(1).one(db).await?.ok_or(AppError::NotFound)?;
+let posts: Vec<post::Model> = user.find_related(post::Entity).all(db).await?;
+```
+
+Fine for **one** parent. In a loop over many parents, it causes the **N+1 problem**: 1 query for the list + N queries for children.
+
+### 2. Join for "to-one": find_also_related
+
+```rust
+// SELECT … FROM posts LEFT JOIN users …  → Vec<(post, Option<user>)>
+let pairs: Vec<(post::Model, Option<user::Model>)> = post::Entity::find()
+    .find_also_related(user::Entity)
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="posts-with-author" />
+
+### 3. Join for "to-many": find_with_related
+
+```rust
+// Rows are grouped by user: Vec<(user, Vec<post>)>
+let grouped: Vec<(user::Model, Vec<post::Model>)> = user::Entity::find()
+    .find_with_related(post::Entity)
+    .all(db)
+    .await?;
+
+// Many-to-many works the same way (two joins through post_tag)
+let tagged: Vec<(post::Model, Vec<tag::Model>)> = post::Entity::find()
+    .find_with_related(tag::Entity)
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="posts-with-tags" />
+
+### 4. The entity loader (2.0): no N+1, nested
+
+`Entity::load()` picks the best strategy per relation: a JOIN for to-one, and a batched `WHERE … IN (…)` query for to-many. Results come back as `ModelEx` with relation fields filled in:
+
+```rust
+use sea_orm::EntityLoaderTrait;
+
+// 2 queries total, however many users there are
+let users = user::Entity::load()
+    .with(post::Entity)
+    .all(db)
+    .await?;
+
+for u in &users {
+    println!("{} wrote {} posts", u.name, u.posts.len());
+}
+
+// One parent, filtered by id
+let one = user::Entity::load()
+    .filter_by_id(1)
+    .with(post::Entity)
+    .one(db)
+    .await?;
+```
+
+<PlaygroundLink example="users-with-posts" />
+
+Nest relations with a tuple: `.with((post::Entity, tag::Entity))` loads users → posts → tags.
+
+<Callout type="tip" title="Which one should I use?">
+- Single record + its children → lazy `find_related` is clear and fine.
+- A list with a "to-one" (post + author) → `find_also_related`.
+- A list with "to-many" or nested relations → the **entity loader**.
+- Only a few columns from each → a [partial model](/docs/sea-orm/advanced-queries#partial-models) with a join.
+</Callout>
+
+## Filtering by a related table
+
+Join without loading the related rows, e.g. "authors who have at least one published post":
+
+```rust
+let authors = user::Entity::find()
+    .inner_join(post::Entity)
+    .filter(post::COLUMN.published.eq(true))
+    .distinct()
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="authors-with-published" />
+
+SeaORM knows the join condition from the relation; you don't write `ON`.
+
+## Nested inserts
+
+With the dense format, the builder API saves a whole object graph, in the right order, in one call:
+
+```rust
+// INSERT user, then both posts with author_id filled in
+let bob = user::ActiveModel::builder()
+    .set_email("bob@example.com")
+    .set_name("Bob")
+    .set_password_hash(hash)
+    .add_post(post::ActiveModel::builder().set_title("One").set_body("…").set_published(true))
+    .add_post(post::ActiveModel::builder().set_title("Two").set_body("…").set_published(false))
+    .save(db)
+    .await?;
+```
+
+Many-to-many: `add_tag` inserts the tag (or links an existing model) **and** the junction row:
+
+```rust
+let article = post::ActiveModel::builder()
+    .set_title("Tagged")
+    // ...other fields...
+    .add_tag(tag::ActiveModel::builder().set_name("sea-orm"))
+    .save(db)
+    .await?;
+```
+
+<Callout type="note" title="Wrap multi-step writes in a transaction">
+A nested save runs several statements. If a later one fails, earlier rows may already be written. Run it inside a [transaction](/docs/sea-orm/advanced-queries#transactions) when partial writes are unacceptable.
+</Callout>
+
+## Foreign keys belong in the database
+
+Relations in Rust don't create constraints. Your **migration** must add the foreign key (and an index on it), as in the tutorial:
+
+```rust
+.foreign_key(
+    ForeignKey::create()
+        .name("fk_posts_author_id")
+        .from(Posts::Table, Posts::AuthorId)
+        .to(Users::Table, Users::Id)
+        .on_delete(ForeignKeyAction::Cascade),
+)
+```
+
+| `on_delete` | Deleting a user… |
+| --- | --- |
+| `Cascade` | deletes their posts |
+| `SetNull` | sets `author_id` to NULL (column must be nullable) |
+| `Restrict` / `NoAction` | fails while posts exist |

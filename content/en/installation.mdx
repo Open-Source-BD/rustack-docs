@@ -1,0 +1,150 @@
+---
+title: Installation
+description: Install Rust, PostgreSQL, the SeaORM CLI and a good editor setup on Linux, macOS or Windows (WSL).
+level: beginner
+prerequisites:
+  - A terminal you're comfortable with
+  - About 2 GB of free disk space
+---
+
+## Overview
+
+You need four things:
+
+1. **Rust toolchain** (`rustup`, `cargo`, `rustc`)
+2. **PostgreSQL** (we run it in Docker, so your machine stays clean)
+3. **sea-orm-cli** for migrations and code generation
+4. An **editor** with `rust-analyzer`
+
+## 1. Install Rust
+
+Rust is installed and updated with `rustup`.
+
+<CodeGroup sync="os">
+```bash title="Linux / macOS"
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+# Load cargo into the current shell
+source "$HOME/.cargo/env"
+```
+```bash title="Windows (WSL)"
+# Inside your WSL Ubuntu terminal, same as Linux:
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+```
+</CodeGroup>
+
+On Ubuntu/Debian, also install a C linker and OpenSSL headers. Some crates compile small C parts:
+
+```bash
+sudo apt update && sudo apt install -y build-essential pkg-config libssl-dev
+```
+
+Check that everything works:
+
+```bash
+rustc --version   # rustc 1.97.0 (or newer)
+cargo --version
+```
+
+<Callout type="tip" title="Keep Rust up to date">
+Run `rustup update` every few weeks. New stable releases come out every six weeks and are backward compatible.
+</Callout>
+
+Add the two components you'll use every day:
+
+```bash
+rustup component add clippy rustfmt
+```
+
+- `cargo fmt` formats your code.
+- `cargo clippy` is a linter that catches common mistakes and suggests idiomatic code.
+
+## 2. Run PostgreSQL
+
+The simplest way is Docker. Create a `docker-compose.yml` in a folder for your projects:
+
+```yaml title="docker-compose.yml"
+services:
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: blog
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+volumes:
+  pgdata:
+```
+
+```bash
+docker compose up -d
+docker compose exec db psql -U postgres -d blog -c "select version();"
+```
+
+<Callout type="note" title="Which PostgreSQL version?">
+PostgreSQL 19 is the newest major release (November 2026). The examples use 18, which is widely deployed on managed services; everything in these docs works on both. Since PostgreSQL 18, the official Docker image stores data under `/var/lib/postgresql`, which is why the volume above is mounted there.
+</Callout>
+
+<Callout type="note" title="No Docker?">
+Install PostgreSQL from your OS package manager instead (`sudo apt install postgresql` on Ubuntu, `brew install postgresql@18` on macOS). Then create a database: `createdb blog`.
+</Callout>
+
+Your connection string will be:
+
+```ini title=".env"
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/blog
+```
+
+## 3. Install sea-orm-cli
+
+`sea-orm-cli` generates migration files and entities, and runs migrations.
+
+```bash
+cargo install sea-orm-cli@^2.0
+sea-orm-cli --version
+```
+
+<Callout type="tip" title="Faster installs">
+`cargo install` compiles from source and can take a few minutes. If you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), `cargo binstall sea-orm-cli` downloads a prebuilt binary instead.
+</Callout>
+
+## 4. Set up your editor
+
+Install the **rust-analyzer** extension. It gives you autocomplete, inline type hints, go-to-definition and inline errors.
+
+| Editor | Extension |
+| --- | --- |
+| VS Code | `rust-lang.rust-analyzer` (+ `tamasfe.even-better-toml` for `Cargo.toml`) |
+| JetBrains | RustRover (built in) |
+| Neovim / Helix / Zed | rust-analyzer via LSP (built in for Helix and Zed) |
+
+Turn on format-on-save in VS Code:
+
+```json title=".vscode/settings.json"
+{
+  "editor.formatOnSave": true,
+  "rust-analyzer.check.command": "clippy"
+}
+```
+
+## Useful extra tools
+
+These are optional but you'll see them in later chapters:
+
+```bash
+cargo install cargo-watch   # re-run on file changes: cargo watch -x run
+cargo install cargo-nextest # faster test runner
+```
+
+## Checklist
+
+- [x] `cargo --version` prints a version
+- [x] `docker compose ps` shows the `db` service running
+- [x] `sea-orm-cli --version` works
+- [x] Your editor shows types when you hover over Rust code
+
+Next, write your first server in the [Quickstart](/docs/quickstart).

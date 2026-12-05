@@ -1,0 +1,151 @@
+---
+title: Schema Design
+description: Choose the right PostgreSQL types, keys and constraints, design indexes for your queries, and model common backend patterns like soft deletes, timestamps and JSONB.
+level: intermediate
+prerequisites:
+  - Connection & Migrations
+---
+
+A good schema makes the Rust code simpler: when the database guarantees something, your code doesn't have to check it.
+
+## Choosing types
+
+| Data | Use | Avoid |
+| --- | --- | --- |
+| Primary keys (internal) | `integer` / `bigint` identity | — |
+| Public IDs in URLs | `uuid` (v7 is index-friendly) | exposing sequential ids for private data |
+| Short text | `text` or `varchar(n)` with a real limit | `char(n)` |
+| Long text | `text` | — |
+| Money | `numeric(12, 2)` or integer cents (`bigint`) | `real`, `double precision` |
+| Timestamps | `timestamptz` (always) | `timestamp` without time zone |
+| Booleans | `boolean NOT NULL DEFAULT false` | nullable booleans (three states) |
+| Flexible attributes | `jsonb` | `json` (no indexing), EAV tables |
+| Status values | `text` + `CHECK`, or a lookup table | magic integers |
+
+<Callout type="tip" title="text vs varchar in PostgreSQL">
+In Postgres, `text` and `varchar` perform the same. `varchar(n)` is only useful as a length constraint. SeaORM's `string()` helper creates `varchar`; use `text()` for long content.
+</Callout>
+
+### Always timestamptz
+
+`timestamptz` stores an absolute instant (in UTC internally). `timestamp` stores a wall-clock time with no zone, which becomes ambiguous the moment your servers or users are in different time zones. In Rust, map it to `DateTimeWithTimeZone` or `DateTimeUtc`.
+
+## Constraints: let the database enforce rules
+
+| Constraint | Example | Why |
+| --- | --- | --- |
+| `NOT NULL` | every column unless "unknown" is meaningful | removes `Option` from your Rust types |
+| `UNIQUE` | `users.email` | race-free uniqueness (see [Authentication](/docs/tutorial/auth)) |
+| `FOREIGN KEY` | `posts.author_id → users.id` | no orphan rows |
+| `CHECK` | `CHECK (price >= 0)`, `CHECK (status IN ('draft','published'))` | invalid data can't be stored |
+
+A `CHECK` in a SeaORM migration:
+
+```rust
+.col(
+    string_len(Articles::Status, 16)
+        .check(Expr::col(Articles::Status).is_in(["draft", "published", "archived"])),
+)
+```
+
+<Callout type="note" title="Validation in two places">
+Validate input in Rust to give users friendly messages (`validator`), **and** keep constraints in the database as the last line of defense. Application checks can be bypassed by bugs, scripts and future code; constraints can't.
+</Callout>
+
+## Indexes
+
+An index makes lookups on a column fast at the cost of slightly slower writes and some disk space.
+
+**Index these:**
+
+1. Every **foreign key** column. PostgreSQL does **not** index them automatically, and joins/cascading deletes get slow without them.
+2. Columns used in `WHERE`, `ORDER BY` and `JOIN` of frequent queries.
+3. Unique business keys (`UNIQUE` creates an index for you).
+
+### Composite indexes: order matters
+
+For `WHERE published = true ORDER BY created_at DESC`, one index serves both:
+
+```sql playground
+CREATE INDEX idx_posts_published_created ON posts (published, created_at DESC);
+```
+
+Rule: equality columns first, then range/sort columns. An index on `(a, b)` helps queries on `a` and on `a + b`, but not on `b` alone.
+
+### Partial indexes
+
+Index only the rows you query:
+
+```sql playground
+-- Only published posts are listed publicly
+CREATE INDEX idx_posts_public ON posts (created_at DESC) WHERE published;
+```
+
+### Case-insensitive search
+
+`ILIKE '%term%'` can't use a normal B-tree index. Options:
+
+| Need | Solution |
+| --- | --- |
+| Exact case-insensitive match (emails) | Store lowercase, or index `lower(email)` |
+| Substring search on short text | `pg_trgm` extension + GIN index |
+| Real full-text search | `tsvector` column + GIN index |
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX idx_posts_title_trgm ON posts USING gin (title gin_trgm_ops);
+```
+
+In a SeaORM migration, run SQL the schema builder doesn't cover with `execute_unprepared`:
+
+```rust
+use sea_orm_migration::sea_orm::ConnectionTrait;
+
+manager
+    .get_connection()
+    .execute_unprepared("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+    .await?;
+```
+
+## Common patterns
+
+### created_at / updated_at
+
+`created_at` gets `DEFAULT now()`. For `updated_at`, either set it in Rust on every update (e.g. in `ActiveModelBehavior::before_save`) or use a trigger:
+
+```sql
+CREATE OR REPLACE FUNCTION set_updated_at() RETURNS trigger AS $$
+BEGIN
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER posts_updated_at BEFORE UPDATE ON posts
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+```
+
+### Soft deletes
+
+Add `deleted_at timestamptz NULL`. "Delete" sets it; every query filters `deleted_at IS NULL`. Use a partial unique index so a deleted user's email can be reused:
+
+```sql
+CREATE UNIQUE INDEX uq_users_email_active ON users (email) WHERE deleted_at IS NULL;
+```
+
+### JSONB for flexible data
+
+Good for settings, metadata and third-party payloads. Query it with operators and index it with GIN:
+
+```sql
+SELECT * FROM articles WHERE metadata @> '{"lang": "bn"}';
+CREATE INDEX idx_articles_metadata ON articles USING gin (metadata);
+```
+
+If you filter on a JSON field constantly, promote it to a real column.
+
+## Naming conventions
+
+- Tables: plural, `snake_case` (`users`, `post_tags`)
+- Columns: `snake_case`; foreign keys `<entity>_id`
+- Constraints and indexes: prefixed (`pk_`, `fk_`, `uq_`, `idx_`, `ck_`) so error messages tell you what failed

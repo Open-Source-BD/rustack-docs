@@ -1,0 +1,140 @@
+---
+title: Async & Tokio
+description: How async/await works in Rust, what the Tokio runtime does, and the rules that keep a web server fast, including when to use spawn_blocking.
+level: beginner
+prerequisites:
+  - Rust for Backend Developers
+---
+
+## Why async?
+
+A web server spends most of its time **waiting**: for the database, for the network, for another API. Async code lets one thread start a request, park it while it waits, and serve other requests in the meantime. Tokio runs thousands of these tasks on a handful of OS threads.
+
+If you know JavaScript's `async/await`, the syntax is familiar. Two differences matter:
+
+1. **Futures are lazy.** Calling an async function does nothing until you `.await` it (or spawn it).
+2. **There's no built-in runtime.** You choose one: in this stack it's **Tokio**.
+
+## async fn and .await
+
+```rust
+async fn fetch_user(id: i32) -> Option<String> {
+    // pretend this talks to a database
+    Some(format!("user-{id}"))
+}
+
+async fn handler() {
+    let fut = fetch_user(1);   // nothing has happened yet
+    let user = fut.await;      // now it runs
+    println!("{user:?}");
+}
+```
+
+## The Tokio runtime
+
+`#[tokio::main]` starts a multi-threaded runtime and runs your `main` inside it:
+
+```rust
+#[tokio::main]
+async fn main() {
+    // everything inside can .await
+}
+```
+
+Axum hands each incoming connection to Tokio as a separate **task**. Your handlers are those tasks.
+
+## Doing things concurrently
+
+Run independent async work at the same time with `tokio::join!` or `tokio::try_join!`:
+
+```rust
+// Both queries run concurrently; total time ≈ the slower one.
+let (users, posts) = tokio::try_join!(
+    user::Entity::find().all(&db),
+    post::Entity::find().all(&db),
+)?;
+```
+
+Start a background task that outlives the request with `tokio::spawn`:
+
+```rust
+tokio::spawn(async move {
+    // e.g. send a welcome email; errors must be logged here,
+    // because nobody awaits this task
+    if let Err(e) = send_welcome_email(user_id).await {
+        tracing::warn!(error = %e, "welcome email failed");
+    }
+});
+```
+
+<Callout type="note" title="Why `move`?">
+A spawned task may run after the current function returns, so it must **own** everything it uses. `async move` moves captured variables into the task. If you need a value in both places, `.clone()` it first. Cloning a `DatabaseConnection` or an `Arc` is cheap.
+</Callout>
+
+## The golden rule: never block the runtime
+
+Tokio's worker threads must keep switching between tasks. If a task does slow, **CPU-heavy or blocking** work without awaiting, every other request on that thread waits.
+
+| Blocking work | Use instead |
+| --- | --- |
+| `std::thread::sleep` | `tokio::time::sleep(..).await` |
+| `std::fs::read_to_string` (in hot paths) | `tokio::fs::read_to_string(..).await` |
+| Password hashing (Argon2, bcrypt) | `tokio::task::spawn_blocking` |
+| Image processing, big JSON transforms | `spawn_blocking` or a worker queue |
+| A sync HTTP client (`reqwest::blocking`) | the async client |
+
+Password hashing is the classic example. Argon2 is **designed** to be slow (~50–100 ms), so it goes to the blocking thread pool:
+
+```rust title="src/auth/password.rs"
+pub async fn hash(password: String) -> anyhow::Result<String> {
+    tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes())
+            .map(|h| h.to_string())
+            .map_err(|e| anyhow::anyhow!("hash failed: {e}"))
+    })
+    .await? // JoinError if the blocking task panicked
+}
+```
+
+## Timeouts
+
+Wrap anything that might hang:
+
+```rust
+use std::time::Duration;
+use tokio::time::timeout;
+
+match timeout(Duration::from_secs(3), call_payment_api()).await {
+    Ok(Ok(resp)) => { /* success */ }
+    Ok(Err(e)) => { /* the call failed */ }
+    Err(_) => { /* timed out */ }
+}
+```
+
+For HTTP handlers, apply a timeout to every request with a middleware layer instead (see [Middleware](/docs/axum/middleware)).
+
+## Send + 'static: the error you will meet
+
+Tokio may move tasks between threads, so data held across an `.await` must be `Send`. The usual culprit is holding a `std::sync::MutexGuard` (or an `Rc`) across an `.await`:
+
+```rust
+// ❌ guard is held across .await → "future is not Send"
+let guard = state.cache.lock().unwrap();
+save(&db, &guard).await;
+
+// ✅ copy what you need, drop the guard, then await
+let snapshot = state.cache.lock().unwrap().clone();
+save(&db, &snapshot).await;
+```
+
+If you truly must hold a lock across `.await`, use `tokio::sync::Mutex`. Most of the time, cloning a small value is simpler.
+
+## Summary
+
+- Async = efficient waiting. Futures do nothing until awaited.
+- Tokio is the runtime; `#[tokio::main]` starts it.
+- `join!` for concurrency, `spawn` for background work.
+- Never block a worker thread: use `spawn_blocking` for CPU-heavy work.
+
+You now have enough Rust to build the [Blog API tutorial](/docs/tutorial/setup).

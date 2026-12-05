@@ -1,0 +1,269 @@
+---
+title: CRUD Operations
+description: Insert, select, filter, sort, paginate, update, upsert and delete with SeaORM 2.0, including ActiveModel states and how to see the generated SQL.
+level: beginner
+prerequisites:
+  - Entities
+---
+
+The examples use an `articles` entity with `id`, `title`, `status` (enum), `views`, `summary` (nullable), `metadata` (jsonb) and `created_at`. Bring these traits into scope:
+
+```rust
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, Condition, EntityTrait, ExprTrait, IntoActiveModel,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+};
+```
+
+## ActiveModel in one table
+
+Reads give you a `Model`. Writes go through an `ActiveModel`, where every field has a state:
+
+| State | Meaning | In SQL |
+| --- | --- | --- |
+| `Set(v)` | You changed it | Included in `INSERT` / `UPDATE` |
+| `Unchanged(v)` | Loaded from DB, not modified | Skipped by `UPDATE` |
+| `NotSet` | No value | Omitted (DB default applies) |
+
+This is why SeaORM updates only the columns you touched, avoiding lost updates when two requests edit different fields.
+
+## Create
+
+```rust
+let article = article::ActiveModel {
+    title: Set("Hello".into()),
+    status: Set(Status::Draft),
+    views: Set(0),
+    metadata: Set(serde_json::json!({ "lang": "en" })),
+    ..Default::default() // id and created_at: NotSet → DB defaults
+};
+let saved: article::Model = article.insert(db).await?; // INSERT … RETURNING *
+```
+
+Many rows in one statement:
+
+```rust
+let rows = ["A", "B"].map(|t| article::ActiveModel {
+    title: Set(t.into()),
+    status: Set(Status::Draft),
+    views: Set(0),
+    metadata: Set(serde_json::json!({})),
+    ..Default::default()
+});
+article::Entity::insert_many(rows).exec(db).await?;
+```
+
+### The builder API (2.0)
+
+The dense entity format also generates a fluent builder:
+
+```rust
+let post = post::ActiveModel::builder()
+    .set_author_id(1)
+    .set_title("Built with builder")
+    .set_body("…")
+    .set_published(false)
+    .insert(db)
+    .await?;
+```
+
+It shines for **nested** inserts: a user with a profile and posts in one call, inserted in the right order (see [Relations](/docs/sea-orm/relations#nested-inserts)).
+
+## Read
+
+```rust
+// All rows
+let all: Vec<article::Model> = article::Entity::find().all(db).await?;
+
+// By primary key → Option<Model>
+let one: Option<article::Model> = article::Entity::find_by_id(1).one(db).await?;
+
+// Filter, sort, limit
+let drafts = article::Entity::find()
+    .filter(article::COLUMN.status.eq(Status::Draft))
+    .filter(article::COLUMN.views.gte(100))      // chained filters are AND
+    .order_by_desc(article::COLUMN.created_at)
+    .limit(10)
+    .offset(20)
+    .all(db)
+    .await?;
+
+// Count
+let n: u64 = article::Entity::find()
+    .filter(article::COLUMN.status.eq(Status::Published))
+    .count(db)
+    .await?;
+```
+
+### Conditions
+
+| Rust | SQL |
+| --- | --- |
+| `COLUMN.title.eq("x")` / `.ne("x")` | `= 'x'` / `<> 'x'` |
+| `.gt(1)` `.gte(1)` `.lt(1)` `.lte(1)` | `>` `>=` `<` `<=` |
+| `.between(1, 10)` | `BETWEEN 1 AND 10` |
+| `.is_in([1, 2, 3])` / `.is_not_in(..)` | `IN (1, 2, 3)` |
+| `.is_null()` / `.is_not_null()` | `IS NULL` |
+| `.contains("rust")` | `LIKE '%rust%'` (case-sensitive) |
+| `.starts_with("Ru")` / `.ends_with("st")` | `LIKE 'Ru%'` / `LIKE '%st'` |
+| `.ilike("%rust%")` | `ILIKE '%rust%'` (Postgres, case-insensitive) |
+
+**OR** conditions use `Condition::any()`; **AND** groups use `Condition::all()`:
+
+```rust
+let rows = article::Entity::find()
+    .filter(
+        Condition::any()
+            .add(article::COLUMN.title.starts_with("Rust"))
+            .add(article::COLUMN.summary.is_null()),
+    )
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="conditions" />
+
+### Optional filters
+
+Build queries step by step, which is perfect for search endpoints with optional parameters:
+
+```rust
+let mut query = post::Entity::find().filter(post::COLUMN.published.eq(true));
+
+if let Some(q) = params.q.filter(|q| !q.is_empty()) {
+    query = query.filter(post::COLUMN.title.ilike(format!("%{q}%")));
+}
+```
+
+## Pagination
+
+```rust
+let paginator = query.paginate(db, per_page);          // page size
+let counts = paginator.num_items_and_pages().await?;    // total rows + pages
+let items = paginator.fetch_page(page - 1).await?;      // 0-based page index
+```
+
+<PlaygroundLink example="pagination" />
+
+Offset pagination gets slower on deep pages. For infinite scroll or large tables, use cursor pagination (see [Advanced Queries](/docs/sea-orm/advanced-queries#cursor-pagination)).
+
+## Update
+
+Load, convert, change, save:
+
+```rust
+let article = article::Entity::find_by_id(1).one(db).await?.ok_or(AppError::NotFound)?;
+
+let mut active = article.into_active_model(); // all fields Unchanged
+active.status = Set(Status::Published);       // only this becomes Set
+let updated: article::Model = active.update(db).await?;
+// UPDATE "articles" SET "status" = $1 WHERE "id" = $2 RETURNING …
+```
+
+Bulk update without loading rows:
+
+```rust
+use sea_orm::sea_query::Expr;
+
+let res = article::Entity::update_many()
+    .col_expr(article::COLUMN.views, Expr::col(article::COLUMN.views).add(1))
+    .filter(article::COLUMN.id.eq(id))
+    .exec(db)
+    .await?;
+println!("{} rows updated", res.rows_affected);
+```
+
+<PlaygroundLink example="update-views" />
+
+<Callout type="tip" title="Counters: update in SQL, not in Rust">
+`SET views = views + 1` is atomic in the database. Reading the value, adding one in Rust and saving it back loses increments when two requests race.
+</Callout>
+
+### save(): insert or update
+
+`save()` inserts when the primary key is `NotSet` and updates when it's set. It returns the `ActiveModel`.
+
+```rust
+let mut am = post::ActiveModel {
+    author_id: Set(1),
+    title: Set("Draft".into()),
+    body: Set("…".into()),
+    ..Default::default()
+}
+.save(db)      // INSERT (id is NotSet)
+.await?;
+
+am.title = Set("Renamed".into());
+let am = am.save(db).await?; // UPDATE (id is now Unchanged(…))
+```
+
+## Upsert
+
+```rust
+use sea_orm::sea_query::OnConflict;
+
+// INSERT … ON CONFLICT (name) DO NOTHING
+tag::Entity::insert(tag)
+    .on_conflict_do_nothing_on([tag::Column::Name])
+    .exec(db)
+    .await?;
+
+// INSERT … ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+tag::Entity::insert(tag2)
+    .on_conflict(
+        OnConflict::column(tag::Column::Name)
+            .update_column(tag::Column::Name)
+            .to_owned(),
+    )
+    .exec(db)
+    .await?;
+```
+
+<PlaygroundLink example="upsert" />
+
+## Delete
+
+```rust
+// By primary key
+article::Entity::delete_by_id(id).exec(db).await?;
+
+// A loaded model
+post.delete(db).await?;
+
+// Many, by condition
+article::Entity::delete_many()
+    .filter(article::COLUMN.title.is_in(["A", "B"]))
+    .exec(db)
+    .await?;
+```
+
+<Callout type="warning" title="delete_many() without a filter">
+`Entity::delete_many().exec(db)` deletes **every row**. Same for `update_many()`. Double-check the filter, and consider soft deletes (`deleted_at timestamptz`) for user data.
+</Callout>
+
+## See the SQL
+
+Build a query without running it:
+
+```rust
+use sea_orm::{DbBackend, QueryTrait};
+
+let sql = article::Entity::find()
+    .filter(article::COLUMN.views.gt(10))
+    .build(DbBackend::Postgres)
+    .to_string();
+// SELECT "articles"."id", "articles"."title", … FROM "articles" WHERE "articles"."views" > 10
+```
+
+Or log every statement at runtime with `ConnectOptions::sqlx_logging(true)` and `RUST_LOG=sqlx=debug`.
+
+## Quick comparison
+
+| Task | Prisma | SeaORM 2 |
+| --- | --- | --- |
+| Find many | `prisma.post.findMany({ where })` | `post::Entity::find().filter(..).all(db)` |
+| Find one | `findUnique({ where: { id } })` | `post::Entity::find_by_id(id).one(db)` |
+| Create | `create({ data })` | `ActiveModel { .. }.insert(db)` |
+| Update | `update({ where, data })` | `model.into_active_model()` → `Set` → `.update(db)` |
+| Delete | `delete({ where })` | `Entity::delete_by_id(id).exec(db)` |
+| Count | `count({ where })` | `.filter(..).count(db)` |

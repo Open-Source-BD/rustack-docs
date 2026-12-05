@@ -1,0 +1,105 @@
+---
+title: পরিচিতি
+description: Rustack Docs-এ কী আছে, কাদের জন্য, আর কীভাবে দরকারি জিনিস খুঁজে পাবেন — আপনি প্রথম Rust প্রোগ্রাম লিখছেন বা প্রোডাকশন API টিউন করছেন, যা-ই হোক।
+level: beginner
+---
+
+## এটা কী?
+
+Rustack Docs আপনাকে একটি ছোট, পরীক্ষিত স্ট্যাক দিয়ে **Rust-এ backend API** বানানো শেখায়:
+
+| লেয়ার | টুল | কাজ |
+| --- | --- | --- |
+| ভাষা | **Rust** (edition 2024) | মেমরি-নিরাপদ, দ্রুত, গারবেজ কালেক্টর নেই |
+| Async runtime | **Tokio** | অল্প কয়েকটি thread-এ হাজার হাজার concurrent task চালায় |
+| ওয়েব ফ্রেমওয়ার্ক | **Axum 0.8** | রাউটিং, extractor, middleware (Tower + Hyper-এর উপর তৈরি) |
+| ORM | **SeaORM 2.0** | Entity, query, relation, migration |
+| ডাটাবেস | **PostgreSQL** | নির্ভরযোগ্য রিলেশনাল স্টোরেজ |
+
+এখানকার সবকিছু ঠিক এই ভার্সনগুলো অনুযায়ী লেখা, আর প্রতিটি কোড উদাহরণ একটি আসল প্রজেক্ট থেকে নেওয়া, যেটা কম্পাইল হয় এবং সব টেস্ট পাস করে।
+
+## কাদের জন্য?
+
+<Cards>
+  <LinkCard href="/docs/installation" title="বিগিনার">
+    আপনি কিছুটা প্রোগ্রামিং জানেন (যেকোনো ভাষায়), কিন্তু Rust বা backend-এ নতুন। Installation দিয়ে শুরু করুন এবং বিগিনার পাথ ক্রম অনুযায়ী পড়ুন।
+  </LinkCard>
+  <LinkCard href="/docs/tutorial/auth" title="ইন্টারমিডিয়েট">
+    বেসিক Rust লিখতে পারেন, এখন প্রোডাকশন প্যাটার্ন চান: auth, validation, error, relation, test।
+  </LinkCard>
+  <LinkCard href="/docs/production/deployment" title="সিনিয়র">
+    দ্রুত উত্তর দরকার: middleware ডিজাইন, query পারফরম্যান্স, deployment ও security। সার্চ (<Kbd>Ctrl</Kbd> <Kbd>K</Kbd>) বা Reference ব্যবহার করুন।
+  </LinkCard>
+  <LinkCard href="/docs/reference/cheatsheet" title="সবার জন্য">
+    সবচেয়ে বেশি কপি করা snippet-গুলো এক পেজে চিটশিটে রাখা আছে।
+  </LinkCard>
+</Cards>
+
+## ডকুমেন্টেশন কীভাবে সাজানো
+
+কাঠামোটা NestJS, Prisma ও Rust-এর ডকসের মতো একই ধারণা অনুসরণ করে: আলাদা কাজের জন্য আলাদা পেজ।
+
+- **শুরু করা**: টুল ইনস্টল করে কয়েক মিনিটে প্রথম সার্ভার চালান।
+- **Rust-এর মূল বিষয়**: backend-এর জন্য যতটুকু Rust দরকার ঠিক ততটুকু: ownership, `Result`, trait, `async`।
+- **টিউটোরিয়াল**: ধাপে ধাপে একটি পূর্ণাঙ্গ Blog API বানান। প্রতিটি চ্যাপ্টার শেষ হয় কাজ করা কোড দিয়ে।
+- **Axum / SeaORM / PostgreSQL গাইড**: প্রতি পেজে একটি ধারণা, গভীরভাবে বোঝানো। যখন দরকার তখন পড়ুন।
+- **প্রোডাকশন**: কনফিগারেশন, লগিং, ডিপ্লয়মেন্ট ও সিকিউরিটি।
+- **রেফারেন্স**: দ্রুত দেখার জন্য চিটশিট ও FAQ।
+
+প্রতিটি পেজের শিরোনামের নিচে একটি **লেভেল ব্যাজ** (বিগিনার, ইন্টারমিডিয়েট, অ্যাডভান্সড) আছে, আর সাইডবারের ডট একই রঙ ব্যবহার করে। ক্রম অনুযায়ী পড়া বাধ্যতামূলক নয়, তবে বিগিনার পেজগুলো ধরে নেয় না যে আপনি আগে থেকে কিছু জানেন।
+
+<Callout type="tip" title="কোড চালিয়ে শিখুন">
+পড়ার সময় একটা টার্মিনাল খোলা রাখুন। উদাহরণগুলো নিজে টাইপ করা, আর ইচ্ছা করে ভুল করে কম্পাইলারের এরর পড়া — Rust শেখার সবচেয়ে দ্রুত উপায় এটাই।
+</Callout>
+
+## Backend-এর জন্য Rust কেন?
+
+- **প্রোডাকশনে কম বাগ।** Null pointer error, data race আর use-after-free বাগ কম্পাইল টাইমেই আটকে যায়।
+- **নির্ভরযোগ্য পারফরম্যান্স।** গারবেজ কালেক্টরের বিরতি নেই; মেমরি ব্যবহার কম ও স্থির। ছোট একটা VPS-এও অনেক দূর যাওয়া যায়।
+- **ডিপ্লয় করতে একটাই binary।** `cargo build --release` একটিমাত্র executable তৈরি করে। সার্ভারে কোনো runtime ইনস্টল করতে হয় না।
+- **এরর হলো ভ্যালু।** যে ফাংশন ফেইল করতে পারে সেটা `Result` রিটার্ন করে, তাই টাইপ সিগনেচারেই প্রতিটি ফেইলিউরের পথ দেখা যায়।
+
+এর বিনিময়ে শেখার কার্ভ একটু খাড়া এবং কম্পাইল টাইম বেশি। এই ডকস সেই কার্ভটা সহজ করার জন্যই বানানো।
+
+## Node.js থেকে আসছেন?
+
+NestJS, Express, Prisma বা TypeORM ব্যবহার করে থাকলে বেশিরভাগ ধারণা একই। এই টেবিলে মিলিয়ে দেখুন:
+
+| ধারণা | Node.js জগৎ | এই স্ট্যাক |
+| --- | --- | --- |
+| HTTP ফ্রেমওয়ার্ক | Express / NestJS / Fastify | Axum |
+| Route handler | `(req, res) => {}` / `@Get()` মেথড | `async fn` যা `impl IntoResponse` রিটার্ন করে |
+| Request পার্সিং | `req.body`, `@Body()`, pipes | Extractor: `Json<T>`, `Path<T>`, `Query<T>` |
+| Dependency injection | NestJS providers | `State<AppState>` (স্পষ্ট, টাইপড) |
+| Middleware / guard | `app.use()`, Guards, Interceptors | Tower layer, কাস্টম extractor |
+| ORM | Prisma / TypeORM | SeaORM |
+| Schema ফাইল / entity | `schema.prisma`, `@Entity()` ক্লাস | `#[sea_orm::model]` struct |
+| Migration | `prisma migrate`, TypeORM migrations | `sea-orm-migration` + `sea-orm-cli` |
+| Validation | `class-validator`, Zod | `validator` crate + `serde` |
+| Runtime | Node.js event loop | Tokio multi-threaded runtime |
+| প্যাকেজ ম্যানেজার | npm / pnpm | Cargo |
+
+<Callout type="note" title="সবচেয়ে বড় মানসিক পরিবর্তন">
+Node.js-এ কোনো ফিল্ড না থাকলে বা exception throw হলে সেটা রানটাইমে ধরা পড়ে। Rust-এ প্রোগ্রাম বিল্ড হওয়ার আগেই কম্পাইলার আপনাকে `None` আর `Err` হ্যান্ডল করতে বাধ্য করে। শুরুতে এটা ধীর মনে হয়, কিন্তু পরে ডিবাগিংয়ের অনেক ঘণ্টা বাঁচায়।
+</Callout>
+
+## ব্যবহৃত ভার্সন
+
+| Crate / টুল | ভার্সন |
+| --- | --- |
+| Rust | 1.97 (edition 2024) |
+| axum | 0.8 |
+| tokio | 1.x |
+| sea-orm / sea-orm-migration | 2.0 |
+| tower-http | 0.7 |
+| jsonwebtoken | 12 |
+| argon2 | 0.6 |
+| PostgreSQL | 16 বা নতুন (18 বা 19 সুপারিশকৃত) |
+
+## পরবর্তী ধাপ
+
+<Cards>
+  <LinkCard href="/docs/installation" title="টুলচেইন ইনস্টল করুন">Rust, PostgreSQL আর SeaORM CLI।</LinkCard>
+  <LinkCard href="/docs/quickstart" title="কুইকস্টার্ট">পাঁচ মিনিটে একটি চালু Axum সার্ভার।</LinkCard>
+  <LinkCard href="/playground" title="Query প্লেগ্রাউন্ড">ব্রাউজারেই আসল PostgreSQL, প্রতিটি query-র SeaORM সংস্করণসহ।</LinkCard>
+</Cards>

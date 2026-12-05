@@ -1,0 +1,214 @@
+---
+title: Rust for Backend Developers
+description: The parts of Rust you use every day in a web API, ownership, structs, enums, Option, Result, traits and derive macros, explained with backend examples.
+level: beginner
+prerequisites:
+  - Experience with any programming language
+---
+
+This page is not a full Rust course. It covers the concepts you'll meet in every handler. For depth, read [The Rust Book](https://doc.rust-lang.org/book/), especially chapters 4 to 10.
+
+## Variables and mutability
+
+Variables are immutable by default. Use `mut` when you need to change one.
+
+```rust
+let page = 1;          // can't change
+let mut total = 0;     // can change
+total += 10;
+
+let name: String = "Khan".to_string(); // explicit type (usually inferred)
+```
+
+## Ownership in one minute
+
+Every value has exactly one **owner**. When the owner goes out of scope, the value is freed. This is how Rust manages memory without a garbage collector.
+
+```rust
+let title = String::from("Hello");
+let moved = title;          // ownership moves to `moved`
+// println!("{title}");     // ❌ compile error: `title` was moved
+
+let a = String::from("Hi");
+let b = a.clone();          // explicit copy: both are usable
+```
+
+**Borrowing** lets you use a value without taking ownership:
+
+```rust
+fn shout(text: &str) -> String {   // `&str` = borrowed string slice
+    text.to_uppercase()
+}
+
+let msg = String::from("hello");
+let loud = shout(&msg);            // lend `msg`, still usable afterwards
+println!("{msg} -> {loud}");
+```
+
+| You write | It means |
+| --- | --- |
+| `T` | I own it (moved in) |
+| `&T` | I'm borrowing it to read (many readers allowed) |
+| `&mut T` | I'm borrowing it to change (only one at a time) |
+
+<Callout type="tip" title="Rule of thumb for APIs">
+Take `&str` / `&T` in function arguments when you only read. Return owned values (`String`, `Vec<T>`, your structs) from functions. You'll rarely need to write lifetimes (`'a`) in handler code.
+</Callout>
+
+## Structs: your data shapes
+
+```rust
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreatePost {
+    pub title: String,
+    pub body: String,
+    pub published: bool,
+}
+```
+
+`#[derive(...)]` generates code for you:
+
+- `Debug`: print with `{:?}`
+- `Clone`: `.clone()`
+- `Serialize` / `Deserialize`: JSON conversion via serde (like `class-transformer`, but checked at compile time)
+
+## Enums are more powerful than you think
+
+Rust enums can carry data. This is how errors and states are modeled:
+
+```rust
+enum PostStatus {
+    Draft,
+    Published { at: chrono::DateTime<chrono::Utc> },
+    Archived(String), // reason
+}
+
+fn label(status: &PostStatus) -> &'static str {
+    // `match` must handle every variant, or it won't compile
+    match status {
+        PostStatus::Draft => "draft",
+        PostStatus::Published { .. } => "published",
+        PostStatus::Archived(_) => "archived",
+    }
+}
+```
+
+## Option: no more null
+
+A value that might be missing is an `Option<T>`: either `Some(value)` or `None`.
+
+```rust
+fn find_name(id: i32) -> Option<String> {
+    if id == 1 { Some("Khan".into()) } else { None }
+}
+
+// Handle both cases
+match find_name(1) {
+    Some(name) => println!("found {name}"),
+    None => println!("not found"),
+}
+
+// Or use combinators
+let name = find_name(2).unwrap_or_else(|| "anonymous".to_string());
+```
+
+SeaORM's `find_by_id(..).one(db)` returns `Option<Model>`, because the row might not exist. The compiler makes you handle the 404 case.
+
+## Result and the `?` operator
+
+Anything that can fail returns `Result<T, E>`: `Ok(value)` or `Err(error)`.
+
+```rust
+use std::num::ParseIntError;
+
+fn parse_page(input: &str) -> Result<u64, ParseIntError> {
+    let n: u64 = input.parse()?; // on Err, return early with that error
+    Ok(n.max(1))
+}
+```
+
+The `?` operator is the most important piece of syntax in backend Rust. It means "if this is an error, return it from the current function; otherwise give me the value". Handler code looks like this:
+
+```rust
+async fn show(/* ... */) -> Result<Json<PostResponse>, AppError> {
+    let post = post::Entity::find_by_id(id)
+        .one(&state.db)
+        .await?                     // DbErr -> AppError (via From)
+        .ok_or(AppError::NotFound)?; // None -> 404
+    Ok(Json(post.into()))
+}
+```
+
+`?` converts error types automatically when there's a `From` implementation. That's how one `AppError` type can absorb database, validation and JWT errors. See [Error Handling](/docs/axum/error-handling).
+
+<Callout type="warning" title="Avoid unwrap() in handlers">
+`.unwrap()` crashes the task when it sees `None` or `Err`. It's fine in tests and in `main` during startup, but in request handlers return an error with `?` instead.
+</Callout>
+
+## Traits: shared behavior
+
+A trait is like an interface. Axum and SeaORM are built on traits:
+
+```rust
+trait Describe {
+    fn describe(&self) -> String;
+}
+
+struct User { name: String }
+
+impl Describe for User {
+    fn describe(&self) -> String {
+        format!("User {}", self.name)
+    }
+}
+```
+
+You'll implement a few traits yourself:
+
+| Trait | You implement it to… |
+| --- | --- |
+| `IntoResponse` (Axum) | turn your error type into an HTTP response |
+| `FromRequestParts` (Axum) | build a custom extractor like `AuthUser` |
+| `From<X>` (std) | let `?` convert errors |
+| `ActiveModelBehavior` (SeaORM) | hook into insert/update (empty impl is fine) |
+
+## Modules and visibility
+
+Each file is a module. Items are private unless marked `pub`.
+
+```rust title="src/lib.rs"
+pub mod routes;   // loads src/routes/mod.rs or src/routes.rs
+mod helpers;      // private to this crate
+```
+
+```rust
+use crate::error::AppError;        // absolute path from crate root
+use super::user;                   // sibling module
+```
+
+## Closures and iterators
+
+You'll use these to transform query results:
+
+```rust
+let titles: Vec<String> = posts
+    .into_iter()
+    .filter(|p| p.published)
+    .map(|p| p.title)
+    .collect();
+```
+
+## Summary
+
+| Concept | Backend use |
+| --- | --- |
+| Ownership & borrowing | Pass `&state.db`, return owned models |
+| Structs + derive | Request/response DTOs, entities |
+| Enums + `match` | Error types, statuses |
+| `Option` | "Row may not exist" |
+| `Result` + `?` | Every fallible call |
+| Traits | Extractors, responses, conversions |
+
+Next: [Async & Tokio](/docs/rust/async-tokio), the other half of backend Rust.

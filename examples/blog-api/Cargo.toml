@@ -1,0 +1,32 @@
+[workspace]
+members = [".", "migration"]
+
+[package]
+name = "blog-api"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+migration = { path = "migration" }
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tower-http = { version = "0.7", features = ["trace", "cors", "timeout"] }
+dotenvy = "0.15"
+chrono = { version = "0.4", features = ["serde"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+argon2 = "0.6"
+validator = { version = "0.21", features = ["derive"] }
+anyhow = "1.0.105"
+
+[dev-dependencies]
+sea-orm-migration = { version = "2", features = ["runtime-tokio-rustls", "sqlx-postgres"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+futures-util = "0.3.34"
+async-trait = "0.1.92"

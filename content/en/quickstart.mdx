@@ -1,0 +1,140 @@
+---
+title: Quickstart
+description: Create an Axum project, add two routes, and return JSON, all in about five minutes.
+level: beginner
+prerequisites:
+  - Rust installed (see Installation)
+---
+
+## Create the project
+
+```bash
+cargo new hello-axum
+cd hello-axum
+```
+
+`cargo new` creates a `Cargo.toml` (the manifest, like `package.json`) and `src/main.rs`.
+
+## Add dependencies
+
+```bash
+cargo add axum@0.8
+cargo add tokio@1 --features full
+cargo add serde --features derive
+cargo add serde_json
+```
+
+Your `Cargo.toml` now looks like this:
+
+```toml title="Cargo.toml"
+[package]
+name = "hello-axum"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
+| Crate | Why |
+| --- | --- |
+| `axum` | The web framework |
+| `tokio` | The async runtime that actually runs your server |
+| `serde` | Turns Rust structs into JSON and back (`Serialize`, `Deserialize`) |
+| `serde_json` | The JSON format for serde, plus the `json!` macro |
+
+## Write the server
+
+Replace `src/main.rs`:
+
+```rust title="src/main.rs" showLineNumbers
+use axum::{Json, Router, extract::Path, routing::get};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+// A response type. `Serialize` lets Axum turn it into JSON.
+#[derive(Serialize)]
+struct Greeting {
+    message: String,
+}
+
+// GET /health -> {"status":"ok"}
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+// GET /hello/{name} -> {"message":"Hello, Khan!"}
+async fn hello(Path(name): Path<String>) -> Json<Greeting> {
+    Json(Greeting { message: format!("Hello, {name}!") })
+}
+
+#[tokio::main]
+async fn main() {
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/hello/{name}", get(hello));
+
+    let listener = TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    println!("listening on http://localhost:3000");
+    axum::serve(listener, app).await.unwrap();
+}
+```
+
+What's going on:
+
+- `#[tokio::main]` turns `main` into an async function and starts the Tokio runtime.
+- `Router::new().route(path, get(handler))` maps a path and an HTTP method to a handler.
+- A **handler** is just an `async fn`. Its arguments are **extractors** (here `Path`), and its return type must implement `IntoResponse` (here `Json`).
+- `{name}` is a path parameter. Axum 0.8 uses `{param}` (older versions used `:param`).
+
+## Run it
+
+```bash
+cargo run
+```
+
+The first build downloads and compiles dependencies, so it takes a minute. Later builds are incremental and much faster.
+
+<CodeGroup sync="http-client">
+```bash title="cURL"
+curl http://localhost:3000/health
+curl http://localhost:3000/hello/Khan
+```
+```bash title="HTTPie"
+http :3000/health
+http :3000/hello/Khan
+```
+</CodeGroup>
+
+```json
+{"status":"ok"}
+{"message":"Hello, Khan!"}
+```
+
+<Callout type="tip" title="Auto-reload while you work">
+`cargo install cargo-watch`, then run `cargo watch -x run`. The server restarts every time you save a file.
+</Callout>
+
+## Make a mistake on purpose
+
+Change `hello` to return a number instead of `Json<Greeting>`:
+
+```rust
+async fn hello(Path(name): Path<String>) -> u32 {
+    42
+}
+```
+
+`cargo run` fails with an error saying `u32` doesn't implement `IntoResponse`. This is the Rust experience in a nutshell: the type system catches the mistake before a single request is served. Undo the change.
+
+## What you learned
+
+- A project is a `Cargo.toml` plus `src/`.
+- Handlers are async functions; extractors are their arguments.
+- Return types decide the HTTP response.
+
+Next: how a real project is laid out, in [Project Structure](/docs/project-structure).

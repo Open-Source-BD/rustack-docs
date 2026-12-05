@@ -1,0 +1,184 @@
+---
+title: Entity
+description: Dense ফরম্যাটে SeaORM 2.0 entity ডিফাইন করুন, Rust টাইপকে PostgreSQL কলামে ম্যাপ করুন, enum ও JSON ব্যবহার করুন, আর বিদ্যমান ডাটাবেস থেকে entity জেনারেট করুন।
+level: beginner
+prerequisites:
+  - কানেকশন ও মাইগ্রেশন
+---
+
+## একটি entity-র গঠন
+
+প্রতি টেবিলে একটি ফাইল। `#[sea_orm::model]` attribute আর `DeriveEntityModel` বাকি সব তৈরি করে:
+
+```rust title="src/entities/post.rs"
+use sea_orm::entity::prelude::*;
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "posts")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    pub author_id: i32,
+    pub title: String,
+    #[sea_orm(column_type = "Text")]
+    pub body: String,
+    pub published: bool,
+    pub created_at: DateTimeWithTimeZone,
+    #[sea_orm(belongs_to, from = "author_id", to = "id")]
+    pub author: BelongsTo<super::user::Entity>,
+}
+
+impl ActiveModelBehavior for ActiveModel {}
+```
+
+যে জেনারেটেড item-গুলো আপনি ব্যবহার করবেন:
+
+| Item | উদ্দেশ্য |
+| --- | --- |
+| `post::Entity` | Query-এর শুরু: `post::Entity::find()`, `insert`, `delete_many`… |
+| `post::Model` | একটি লোড করা row (সাধারণ ডাটা, আপনার derive-গুলো implement করে) |
+| `post::ActiveModel` | যে row তৈরি/আপডেট হচ্ছে |
+| `post::COLUMN` | Filter-এর জন্য strongly typed কলাম: `post::COLUMN.title.contains("x")` |
+| `post::Column` | `select`, `group_by`, cursor-এর জন্য কলাম enum (`post::Column::Title`) |
+| `post::ModelEx` / `post::ActiveModelEx` | লোড করা relation সহ model, entity loader ও nested builder ব্যবহার করে |
+
+<Callout type="note" title="SeaORM 2.0 বনাম 1.x">
+1.x-এ relation থাকত আলাদা `enum Relation`-এ `impl Related<…>` ব্লকসহ, আর filter-এ ব্যবহার হতো `Column::Title.contains(..)`। 2.0-এর "dense" ফরম্যাট relation-কে `Model`-এ রাখে আর টাইপড `COLUMN` constant যোগ করে। পুরনো ফরম্যাটও কাজ করে, তাই পুরনো টিউটোরিয়াল ভুল নয়, শুধু বেশি লম্বা।
+</Callout>
+
+## Attribute রেফারেন্স
+
+| Attribute | কোথায় | অর্থ |
+| --- | --- | --- |
+| `#[sea_orm(table_name = "posts")]` | struct | টেবিলের নাম |
+| `#[sea_orm(primary_key)]` | ফিল্ড | Primary key (integer হলে auto-increment) |
+| `#[sea_orm(primary_key, auto_increment = false)]` | ফিল্ড | Natural বা composite key, UUID key |
+| `#[sea_orm(unique)]` | ফিল্ড | Unique কলাম; `find_by_<field>` helper-ও তৈরি করে |
+| `#[sea_orm(column_type = "Text")]` | ফিল্ড | অনুমান করা SQL টাইপ বদলানো |
+| `#[sea_orm(column_name = "createdAt")]` | ফিল্ড | কলামের নাম ফিল্ডের নাম থেকে আলাদা |
+| `#[sea_orm(nullable)]` + `Option<T>` | ফিল্ড | Nullable কলাম |
+| `#[sea_orm(default_value = "…")]` | ফিল্ড | Schema sync-এ ব্যবহৃত default |
+| `#[sea_orm(ignore)]` | ফিল্ড | কলাম নয় |
+
+## Rust ↔ PostgreSQL টাইপ
+
+| Rust টাইপ | PostgreSQL | নোট |
+| --- | --- | --- |
+| `i32` / `i64` | `integer` / `bigint` | বড় টেবিল ও counter-এ `i64` |
+| `String` | `varchar` | লম্বা টেক্সটে `column_type = "Text"` যোগ করুন |
+| `bool` | `boolean` | |
+| `f64` | `double precision` | টাকা-পয়সার জন্য কখনো নয় |
+| `Decimal` (rust_decimal) | `numeric` | টাকা-পয়সা ও নির্ভুল ভ্যালু |
+| `Uuid` | `uuid` | `uuid` crate |
+| `DateTimeWithTimeZone` | `timestamptz` | `chrono::DateTime<FixedOffset>`-এর alias |
+| `DateTimeUtc` | `timestamptz` | `chrono::DateTime<Utc>` |
+| `Date` | `date` | `chrono::NaiveDate` |
+| `Json` | `jsonb` | `serde_json::Value`-এর alias |
+| `Vec<T>` | `T[]` | Postgres array |
+| `Option<T>` | nullable `T` | |
+
+## Enum
+
+একটি Rust enum-কে string কলাম হিসেবে রাখুন:
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
+#[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    #[sea_orm(string_value = "draft")]
+    Draft,
+    #[sea_orm(string_value = "published")]
+    Published,
+    #[sea_orm(string_value = "archived")]
+    Archived,
+}
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "articles")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    pub title: String,
+    pub status: Status,           // ← the enum
+    pub views: i64,
+    #[sea_orm(nullable)]
+    pub summary: Option<String>,
+    pub metadata: Json,           // ← jsonb
+    pub created_at: DateTimeWithTimeZone,
+}
+```
+
+অন্য কলামের মতোই এতে filter করুন: `.filter(article::COLUMN.status.eq(Status::Published))`।
+
+<Callout type="tip" title="String enum বনাম native Postgres enum">
+SeaORM native `CREATE TYPE … AS ENUM`-ও সাপোর্ট করে (`db_type = "Enum"`), তবে string কলাম (প্রয়োজনে `CHECK` constraint সহ) পরিবর্তন করা সহজ: নতুন ভ্যালু যোগ করা শুধু কোড পরিবর্তন, স্কিমা migration নয়।
+</Callout>
+
+## Entity-কে API-এর বাইরে রাখুন \{#keep-entities-out-of-your-api}
+
+Entity **ডাটাবেস**-কে বর্ণনা করে। Handler থেকে সরাসরি এগুলো রিটার্ন করবেন না: `password_hash`-এর মতো কলাম ফাঁস হবে, আর প্রতিটি স্কিমা পরিবর্তন API পরিবর্তন হয়ে যাবে। বরং response DTO-তে ম্যাপ করুন:
+
+```rust
+#[derive(Serialize)]
+pub struct UserResponse {
+    pub id: i32,
+    pub email: String,
+    pub name: String,
+}
+
+impl From<user::Model> for UserResponse {
+    fn from(u: user::Model) -> Self {
+        Self { id: u.id, email: u.email, name: u.name }
+    }
+}
+```
+
+## ডাটাবেস থেকে entity জেনারেট
+
+স্কিমা আগে থেকে থাকলে (বা migration চালানোর পরে) `sea-orm-cli`-কে entity লিখতে দিন:
+
+```bash
+sea-orm-cli generate entity \
+  --database-url postgres://postgres:postgres@localhost:5432/blog \
+  --output-dir src/entities \
+  --entity-format dense \
+  --with-serde both \
+  --ignore-tables seaql_migrations
+```
+
+| Flag | প্রভাব |
+| --- | --- |
+| `--entity-format dense` | এই সাইটে ব্যবহৃত 2.0 ফরম্যাট (`compact` ও `expanded` পুরনো ফরম্যাট) |
+| `--with-serde both` | Model-এ `Serialize` + `Deserialize` derive |
+| `--tables users,posts` | শুধু এই টেবিলগুলো |
+| `--date-time-crate chrono` | `chrono` (ডিফল্ট) বা `time` টাইপ |
+| `--lib` | `mod.rs`-এর বদলে `lib.rs` লেখে (entity crate-এর জন্য) |
+
+প্রতিটি migration-এর পরে আবার জেনারেট করুন। হাতে লেখা লজিক জেনারেটেড ফাইলের বাইরে রাখুন (অন্য module-এ আলাদা `impl` ব্লকে), যাতে আবার জেনারেট করলে মুছে না যায়।
+
+## ActiveModelBehavior hook
+
+খালি `impl ActiveModelBehavior for ActiveModel {}` থাকা বাধ্যতামূলক। Save-এর সময় লজিক চালাতে এর মেথডগুলো override করুন, যেমন ডাটা normalize করতে:
+
+```rust title="src/entities/user.rs"
+use sea_orm::entity::prelude::*; // also re-exports `async_trait`
+use sea_orm::ActiveValue::{self, Set};
+
+#[async_trait::async_trait]
+impl ActiveModelBehavior for ActiveModel {
+    async fn before_save<C>(mut self, _db: &C, _insert: bool) -> Result<Self, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        if let ActiveValue::Set(email) = &self.email {
+            self.email = Set(email.trim().to_lowercase());
+        }
+        Ok(self)
+    }
+}
+```
+
+Hook চলে ActiveModel-এর `insert`/`update`/`save`/`delete`-এ, কিন্তু `update_many`-এর মতো bulk অপারেশনে **চলে না**।

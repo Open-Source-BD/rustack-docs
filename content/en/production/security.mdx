@@ -1,0 +1,92 @@
+---
+title: Security Checklist
+description: A practical security review for Rust APIs covering authentication, authorization, input handling, secrets, transport, dependencies and the database.
+level: advanced
+---
+
+Rust removes whole classes of memory bugs, but **logic** vulnerabilities are language-independent. Use this list before every launch and in code review. The categories follow the OWASP API Security Top 10.
+
+## Authentication
+
+- [ ] Passwords hashed with **Argon2id** (default `argon2` params are OWASP-compliant), inside `spawn_blocking`.
+- [ ] Login returns the **same error** for unknown email and wrong password.
+- [ ] **Rate limit** `/login`, `/register` and password reset per IP and per account (`tower_governor`, or a counter in Redis).
+- [ ] JWT secret is **long and random** (`openssl rand -base64 48`), loaded from the environment, and different per environment.
+- [ ] Tokens **expire** (`exp`), and access tokens are short-lived (15 min – 24 h). Use refresh tokens for long sessions.
+- [ ] You can **revoke** sessions (refresh tokens stored server-side, or a `token_version` column checked on use).
+- [ ] Pin the JWT algorithm on decode (`Validation::new(Algorithm::HS256)`) to prevent algorithm confusion.
+
+## Authorization
+
+The #1 API vulnerability (OWASP API1, "Broken Object Level Authorization") is forgetting to check **ownership**.
+
+- [ ] Every handler that touches a resource by id checks the caller **owns or may access** it, like the tutorial's `find_owned`.
+- [ ] The owner/author id comes from the **token**, never from the request body.
+- [ ] Admin-only routes are grouped behind one `route_layer`, so a new route can't accidentally skip the check.
+- [ ] Return 404 (not 403) when revealing existence would leak information.
+
+```rust
+// ✅ ownership enforced in one helper used by update and delete
+async fn find_owned(state: &AppState, id: i32, user_id: i32) -> Result<post::Model, AppError> {
+    let post = post::Entity::find_by_id(id).one(&state.db).await?.ok_or(AppError::NotFound)?;
+    if post.author_id != user_id {
+        return Err(AppError::Forbidden);
+    }
+    Ok(post)
+}
+```
+
+## Input handling
+
+- [ ] Every request body is a typed struct (no `serde_json::Value` passed through to the database).
+- [ ] **Mass assignment** is impossible: DTOs list exactly which fields clients may set. Never deserialize straight into an `ActiveModel`.
+- [ ] Validation on length, format and ranges (`validator`), plus database constraints.
+- [ ] Pagination has a **max page size**.
+- [ ] Body size limited (`DefaultBodyLimit`, Nginx `client_max_body_size`).
+- [ ] No SQL built with `format!`: only the query builder, `raw_sql!` or `$1` parameters.
+- [ ] Untrusted HTML (if you store any) is sanitized on output (e.g. `ammonia`).
+
+## Errors and logging
+
+- [ ] 500 responses contain a generic message; details go to logs only (see [Error Handling](/docs/axum/error-handling)).
+- [ ] Passwords, tokens, secrets and full card numbers are **never logged**. Check `Debug` impls on config and request structs.
+- [ ] Request IDs in logs and responses for incident tracing.
+
+## Transport and headers
+
+- [ ] HTTPS only; HTTP redirects to HTTPS. HSTS enabled at the proxy.
+- [ ] CORS lists explicit origins (no `permissive()` in production).
+- [ ] Security headers at the proxy or with `tower-http`'s `SetResponseHeaderLayer`: `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and a `Content-Security-Policy` if you serve HTML.
+- [ ] App listens on `127.0.0.1` (or a private network), not directly on the internet.
+
+## Secrets and configuration
+
+- [ ] `.env` in `.gitignore`; secrets scanned in CI (e.g. `gitleaks`).
+- [ ] Production secrets in env files with `chmod 600`, Docker/K8s secrets, or a secret manager (AWS Secrets Manager / SSM).
+- [ ] Database user for the app has only the privileges it needs (no superuser). Use a separate, more privileged user for migrations.
+
+## Dependencies
+
+- [ ] `cargo audit` (RustSec advisories) runs in CI and fails the build on known vulnerabilities.
+- [ ] `cargo deny check` for licenses, banned crates and duplicate versions.
+- [ ] `Cargo.lock` is committed for binaries, and builds use `--locked`.
+- [ ] Dependencies updated regularly (`cargo update`, Dependabot/Renovate).
+
+```bash
+cargo install cargo-audit cargo-deny
+cargo audit
+cargo deny init && cargo deny check
+```
+
+## Database
+
+- [ ] PostgreSQL is not reachable from the internet (security group / firewall).
+- [ ] Connections use TLS when the database is on another host (`?sslmode=require` in `DATABASE_URL`).
+- [ ] Automated **backups**, and you have **tested a restore**.
+- [ ] `password_encryption = scram-sha-256` (md5 is deprecated since PostgreSQL 18 and warns on use in 19).
+
+## unsafe and panics
+
+- [ ] No `unsafe` in application code (add `#![forbid(unsafe_code)]` to `main.rs`/`lib.rs`).
+- [ ] No `unwrap()`/`expect()` on request data in handlers; `CatchPanicLayer` as a safety net.
+- [ ] `cargo clippy -- -D warnings` in CI.

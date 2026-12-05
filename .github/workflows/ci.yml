@@ -1,0 +1,38 @@
+# Lint, verify and build on every push / PR. Uploads the static site as an artifact.
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  site:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run verify:playground
+      - run: npm run verify:schema-designer
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustack-docs-static
+          path: out/
+
+  examples:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/blog-api
+      - name: Build the tutorial project and doc snippets
+        working-directory: examples/blog-api
+        run: cargo build --locked --all-targets --examples

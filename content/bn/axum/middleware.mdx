@@ -1,0 +1,162 @@
+---
+title: মিডলওয়্যার
+description: tower-http layer দিয়ে cross-cutting আচরণ যোগ করুন (tracing, CORS, timeout, compression, request ID, body limit), middleware::from_fn দিয়ে নিজেরটা লিখুন, আর layer-এর ক্রম বুঝুন।
+level: advanced
+prerequisites:
+  - শেয়ার্ড স্টেট
+  - এরর হ্যান্ডলিং
+---
+
+## Axum middleware মানেই Tower middleware
+
+Axum-এর নিজস্ব middleware সিস্টেম নেই। এটা **Tower** ব্যবহার করে: একটি `Layer` একটি `Service`-কে মুড়ে একটি নতুন `Service` রিটার্ন করে। ফলে পুরো `tower` আর `tower-http` ইকোসিস্টেম কোনো ঝামেলা ছাড়াই কাজ করে।
+
+| প্রয়োজন | Layer | Crate feature |
+| --- | --- | --- |
+| Request logging / tracing | `TraceLayer` | `tower-http/trace` |
+| CORS | `CorsLayer` | `tower-http/cors` |
+| Request timeout | `TimeoutLayer` | `tower-http/timeout` |
+| gzip / br / zstd response | `CompressionLayer` | `tower-http/compression-*` |
+| Request ID | `SetRequestIdLayer`, `PropagateRequestIdLayer` | `tower-http/request-id` |
+| Panic-কে 500 বানানো | `CatchPanicLayer` | `tower-http/catch-panic` |
+| সর্বোচ্চ body সাইজ | `DefaultBodyLimit` | axum-এ বিল্ট-ইন |
+| Rate limiting | `tower_governor` | আলাদা crate |
+
+## একটি প্রোডাকশন স্ট্যাক
+
+```rust title="src/lib.rs"
+use std::time::Duration;
+
+use axum::{extract::DefaultBodyLimit, http::{HeaderValue, Method, StatusCode, header}};
+use tower::ServiceBuilder;
+use tower_http::{
+    catch_panic::CatchPanicLayer,
+    compression::CompressionLayer,
+    cors::CorsLayer,
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+    timeout::TimeoutLayer,
+    trace::TraceLayer,
+};
+
+let cors = CorsLayer::new()
+    .allow_origin(["https://app.example.com".parse::<HeaderValue>().unwrap()])
+    .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
+    .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+    .max_age(Duration::from_secs(3600));
+
+let app = Router::new()
+    .route("/", get(|| async { "hi" }))
+    .layer(
+        ServiceBuilder::new()
+            .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+            .layer(TraceLayer::new_for_http())
+            .layer(PropagateRequestIdLayer::x_request_id())
+            .layer(CatchPanicLayer::new())
+            .layer(TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                Duration::from_secs(10),
+            ))
+            .layer(CompressionLayer::new())
+            .layer(DefaultBodyLimit::max(1024 * 1024)) // 1 MiB
+            .layer(cors),
+    )
+    .with_state(state);
+```
+
+```toml title="Cargo.toml"
+tower = "0.5"
+tower-http = { version = "0.7", features = [
+  "trace", "cors", "timeout", "compression-gzip", "request-id", "catch-panic",
+] }
+```
+
+## ক্রম: যেখানে সবাই ভুল করে
+
+Layer-গুলো পেঁয়াজের মতো একটার উপর আরেকটা মোড়ানো।
+
+- `ServiceBuilder`-এ ভেতরে যাওয়ার পথে layer চলে **উপর থেকে নিচে** (প্রথমটা সবচেয়ে বাইরের)।
+- বারবার `Router::layer(...)` কল করলে **শেষ** কলটা সবচেয়ে বাইরের। এটা উল্টো ক্রম, তাই `ServiceBuilder` পড়া সহজ।
+
+```text
+request ──► SetRequestId ─► Trace ─► PropagateRequestId ─► … ─► CORS ─► handler
+response ◄── SetRequestId ◄─ Trace ◄─ PropagateRequestId ◄─ … ◄─ CORS ◄──┘
+```
+
+এ কারণেই `SetRequestIdLayer` আসে `TraceLayer`-এর **আগে** (যাতে trace span-এ id থাকে), আর `PropagateRequestIdLayer` সেটা response header-এ কপি করে।
+
+<Callout type="warning" title="প্রোডাকশনে CORS">
+`CorsLayer::permissive()` যেকোনো origin অনুমোদন করে। ডেভেলপমেন্টে ঠিক আছে। প্রোডাকশনে উপরের মতো আপনার frontend origin-গুলো স্পষ্টভাবে লিখুন। API cookie ব্যবহার করলে `.allow_credentials(true)`-ও লাগবে, যেটা wildcard origin-এর সাথে **একসাথে চলে না**।
+</Callout>
+
+## from_fn দিয়ে middleware লেখা
+
+কাস্টম লজিকের জন্য এমন একটি async ফাংশন লিখুন যা request আর একটি `Next` নেয়:
+
+```rust
+use axum::{extract::Request, middleware::{self, Next}, response::Response};
+
+async fn log_latency(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let start = std::time::Instant::now();
+
+    let res = next.run(req).await; // call the next layer / handler
+
+    tracing::info!(
+        %method, %path,
+        status = res.status().as_u16(),
+        ms = start.elapsed().as_millis() as u64,
+        "request"
+    );
+    res
+}
+
+let app = Router::new()
+    .route("/", get(handler))
+    .layer(middleware::from_fn(log_latency));
+```
+
+ফাংশনটা handler-এর মতো `Request` আর্গুমেন্টের আগে extractor-ও নিতে পারে।
+
+### State সহ, কিছু route-এর জন্য
+
+```rust
+async fn require_api_key(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let ok = req.headers().get("x-api-key").and_then(|v| v.to_str().ok())
+        == Some(state.config.jwt_secret.as_str());
+    if !ok {
+        return Err(StatusCode::UNAUTHORIZED); // short-circuit: handler never runs
+    }
+    Ok(next.run(req).await)
+}
+
+let admin = Router::new()
+    .route("/stats", get(|| async { "stats" }))
+    .route_layer(middleware::from_fn_with_state(state.clone(), require_api_key));
+
+let app = Router::new().nest("/admin", admin);
+```
+
+<Callout type="note" title="layer বনাম route_layer">
+`.layer()` router-এর fallback-কেও মুড়ে দেয়, ফলে অজানা path-এ 404-এর বদলে 401 আসবে। `.route_layer()` শুধু মেলা route-গুলোতে চলে, auth-এর জন্য আপনি ঠিক এটাই চান।
+</Callout>
+
+## Middleware না extractor?
+
+দুটো দিয়েই auth করা যায়। সহজ নিয়ম:
+
+| **Extractor** (যেমন `AuthUser`) ব্যবহার করুন যখন… | **Middleware** ব্যবহার করুন যখন… |
+| --- | --- |
+| Handler-এর ফলাফলটা লাগবে (user id) | পরের কারো এর থেকে কোনো ডাটা লাগবে না |
+| শুধু কিছু handler-এর দরকার | পুরো এক গ্রুপ route-এর দরকার |
+| Handler signature-এ এটা দেখা যাক চান | এটা cross-cutting (logging, metrics, header) |
+
+টিউটোরিয়ালে auth-এর জন্য extractor ব্যবহার করা হয়েছে কারণ handler-এর `auth.id` লাগে।
+
+## Rate limiting
+
+`/api/auth/login`-এর মতো সংবেদনশীল route-এ প্রতি-IP সীমা দিতে [`tower_governor`](https://crates.io/crates/tower_governor) ব্যবহার করুন। Reverse proxy-এর পেছনে থাকলে client IP `X-Forwarded-For` থেকে পড়তে কনফিগার করুন (এবং নিশ্চিত করুন শুধু আপনার proxy-ই সেই header সেট করতে পারে)।

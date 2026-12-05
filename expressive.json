@@ -1,0 +1,30 @@
+{
+  "$schema": "https://expressive.grenishrai.pro/schema.json",
+  "registry": "https://expressive.grenishrai.pro/r",
+  "framework": "next",
+  "rsc": true,
+  "css": "app/globals.css",
+  "motion": "css",
+  "theme": {
+    "seed": "#C2410C",
+    "variant": "tonal-spot",
+    "contrast": 0,
+    "font": {
+      "brand": "var(--font-sans)",
+      "plain": "var(--font-sans)"
+    },
+    "shape": "expressive",
+    "motionScheme": "expressive"
+  },
+  "dirs": {
+    "components": "components/expressive",
+    "lib": "lib/expressive",
+    "tokens": "lib/expressive/tokens",
+    "styles": "app"
+  },
+  "aliases": {
+    "components": "@/components/expressive",
+    "lib": "@/lib/expressive",
+    "tokens": "@/lib/expressive/tokens"
+  }
+}

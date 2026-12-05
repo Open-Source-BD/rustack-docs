@@ -1,0 +1,184 @@
+---
+title: Entities
+description: Define SeaORM 2.0 entities with the dense format, map Rust types to PostgreSQL columns, use enums and JSON, and generate entities from an existing database.
+level: beginner
+prerequisites:
+  - Connection & Migrations
+---
+
+## Anatomy of an entity
+
+One file per table. The `#[sea_orm::model]` attribute plus `DeriveEntityModel` generate everything else:
+
+```rust title="src/entities/post.rs"
+use sea_orm::entity::prelude::*;
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "posts")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    pub author_id: i32,
+    pub title: String,
+    #[sea_orm(column_type = "Text")]
+    pub body: String,
+    pub published: bool,
+    pub created_at: DateTimeWithTimeZone,
+    #[sea_orm(belongs_to, from = "author_id", to = "id")]
+    pub author: BelongsTo<super::user::Entity>,
+}
+
+impl ActiveModelBehavior for ActiveModel {}
+```
+
+Generated items you'll use:
+
+| Item | Purpose |
+| --- | --- |
+| `post::Entity` | Query entry point: `post::Entity::find()`, `insert`, `delete_many`… |
+| `post::Model` | A loaded row (plain data, implements your derives) |
+| `post::ActiveModel` | A row being created/updated |
+| `post::COLUMN` | Strongly typed columns for filters: `post::COLUMN.title.contains("x")` |
+| `post::Column` | Column enum (`post::Column::Title`) for `select`, `group_by`, cursors |
+| `post::ModelEx` / `post::ActiveModelEx` | Model with loaded relations, used by the entity loader and nested builders |
+
+<Callout type="note" title="SeaORM 2.0 vs 1.x">
+In 1.x, relations lived in a separate `enum Relation` with `impl Related<…>` blocks, and filters used `Column::Title.contains(..)`. The 2.0 "dense" format puts relations on the `Model` and adds the typed `COLUMN` constant. The old format still works, so older tutorials aren't wrong, just more verbose.
+</Callout>
+
+## Attributes reference
+
+| Attribute | Where | Meaning |
+| --- | --- | --- |
+| `#[sea_orm(table_name = "posts")]` | struct | Table name |
+| `#[sea_orm(primary_key)]` | field | Primary key (auto-increment for integers) |
+| `#[sea_orm(primary_key, auto_increment = false)]` | field | Natural or composite key, UUID key |
+| `#[sea_orm(unique)]` | field | Unique column; also generates `find_by_<field>` helpers |
+| `#[sea_orm(column_type = "Text")]` | field | Override the inferred SQL type |
+| `#[sea_orm(column_name = "createdAt")]` | field | Column name differs from field name |
+| `#[sea_orm(nullable)]` + `Option<T>` | field | Nullable column |
+| `#[sea_orm(default_value = "…")]` | field | Default used by schema sync |
+| `#[sea_orm(ignore)]` | field | Not a column |
+
+## Rust ↔ PostgreSQL types
+
+| Rust type | PostgreSQL | Notes |
+| --- | --- | --- |
+| `i32` / `i64` | `integer` / `bigint` | Use `i64` for big tables and counters |
+| `String` | `varchar` | Add `column_type = "Text"` for long text |
+| `bool` | `boolean` | |
+| `f64` | `double precision` | Never for money |
+| `Decimal` (rust_decimal) | `numeric` | Money and exact values |
+| `Uuid` | `uuid` | `uuid` crate |
+| `DateTimeWithTimeZone` | `timestamptz` | Alias for `chrono::DateTime<FixedOffset>` |
+| `DateTimeUtc` | `timestamptz` | `chrono::DateTime<Utc>` |
+| `Date` | `date` | `chrono::NaiveDate` |
+| `Json` | `jsonb` | Alias for `serde_json::Value` |
+| `Vec<T>` | `T[]` | Postgres arrays |
+| `Option<T>` | nullable `T` | |
+
+## Enums
+
+Store a Rust enum as a string column:
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
+#[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    #[sea_orm(string_value = "draft")]
+    Draft,
+    #[sea_orm(string_value = "published")]
+    Published,
+    #[sea_orm(string_value = "archived")]
+    Archived,
+}
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "articles")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    pub title: String,
+    pub status: Status,           // ← the enum
+    pub views: i64,
+    #[sea_orm(nullable)]
+    pub summary: Option<String>,
+    pub metadata: Json,           // ← jsonb
+    pub created_at: DateTimeWithTimeZone,
+}
+```
+
+Filter on it like any column: `.filter(article::COLUMN.status.eq(Status::Published))`.
+
+<Callout type="tip" title="String enums vs native Postgres enums">
+SeaORM also supports native `CREATE TYPE … AS ENUM` (`db_type = "Enum"`), but string columns (optionally with a `CHECK` constraint) are easier to evolve: adding a value is a code change, not a schema migration.
+</Callout>
+
+## Keep entities out of your API
+
+Entities describe the **database**. Don't return them straight from handlers: you'd leak columns like `password_hash`, and every schema change would become an API change. Map to response DTOs instead:
+
+```rust
+#[derive(Serialize)]
+pub struct UserResponse {
+    pub id: i32,
+    pub email: String,
+    pub name: String,
+}
+
+impl From<user::Model> for UserResponse {
+    fn from(u: user::Model) -> Self {
+        Self { id: u.id, email: u.email, name: u.name }
+    }
+}
+```
+
+## Generating entities from the database
+
+If the schema already exists (or after running migrations), let `sea-orm-cli` write the entities:
+
+```bash
+sea-orm-cli generate entity \
+  --database-url postgres://postgres:postgres@localhost:5432/blog \
+  --output-dir src/entities \
+  --entity-format dense \
+  --with-serde both \
+  --ignore-tables seaql_migrations
+```
+
+| Flag | Effect |
+| --- | --- |
+| `--entity-format dense` | The 2.0 format used on this site (`compact` and `expanded` are the older formats) |
+| `--with-serde both` | Derive `Serialize` + `Deserialize` on models |
+| `--tables users,posts` | Only these tables |
+| `--date-time-crate chrono` | `chrono` (default) or `time` types |
+| `--lib` | Write `lib.rs` instead of `mod.rs` (for an entity crate) |
+
+Regenerate after each migration. Keep hand-written logic out of generated files (put it in separate `impl` blocks in another module) so regenerating doesn't overwrite it.
+
+## ActiveModelBehavior hooks
+
+The empty `impl ActiveModelBehavior for ActiveModel {}` is required. Override its methods to run logic on save, for example to normalize data:
+
+```rust title="src/entities/user.rs"
+use sea_orm::entity::prelude::*; // also re-exports `async_trait`
+use sea_orm::ActiveValue::{self, Set};
+
+#[async_trait::async_trait]
+impl ActiveModelBehavior for ActiveModel {
+    async fn before_save<C>(mut self, _db: &C, _insert: bool) -> Result<Self, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        if let ActiveValue::Set(email) = &self.email {
+            self.email = Set(email.trim().to_lowercase());
+        }
+        Ok(self)
+    }
+}
+```
+
+Hooks run for ActiveModel `insert`/`update`/`save`/`delete`, but **not** for bulk operations like `update_many`.

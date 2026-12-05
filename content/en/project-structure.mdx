@@ -1,0 +1,129 @@
+---
+title: Project Structure
+description: How the tutorial's Blog API is organized into a Cargo workspace with a library crate, a binary, a migration crate and integration tests.
+level: beginner
+---
+
+## The layout
+
+This is the structure of the Blog API you'll build in the tutorial. It scales from a weekend project to a team codebase without restructuring.
+
+```text
+blog-api/
+├── Cargo.toml              # workspace + app manifest
+├── .env                    # local config (never commit)
+├── .env.example            # documented config (commit this)
+├── Dockerfile
+├── migration/              # separate crate: schema migrations
+│   ├── Cargo.toml
+│   └── src/
+│       ├── lib.rs          # the Migrator: list of migrations
+│       ├── main.rs         # CLI: `cargo run -p migration -- up`
+│       ├── m20260101_000001_create_users.rs
+│       └── m20260101_000002_create_posts.rs
+├── src/
+│   ├── main.rs             # startup: config, logging, DB pool, serve
+│   ├── lib.rs              # builds the Router; used by main and tests
+│   ├── config.rs           # env vars -> Config struct
+│   ├── state.rs            # AppState shared by handlers
+│   ├── error.rs            # AppError -> HTTP responses
+│   ├── extract.rs          # custom extractors (ValidatedJson)
+│   ├── entities/           # SeaORM entities (one file per table)
+│   │   ├── mod.rs
+│   │   ├── user.rs
+│   │   └── post.rs
+│   ├── auth/               # password hashing, JWT, AuthUser extractor
+│   └── routes/             # HTTP handlers grouped by feature
+│       ├── mod.rs          # mounts every sub-router
+│       ├── health.rs
+│       ├── auth.rs
+│       └── posts.rs
+└── tests/
+    └── api.rs              # integration tests against the real router
+```
+
+## Why a library and a binary?
+
+`src/lib.rs` exposes a function that builds the whole app:
+
+```rust title="src/lib.rs"
+pub fn app(state: AppState) -> Router {
+    routes::router()
+        // ...middleware layers...
+        .with_state(state)
+}
+```
+
+`src/main.rs` is tiny: it reads config, connects to the database and calls `app(...)`. Integration tests in `tests/` call the **same** `app(...)` function, so they exercise exactly what production runs. NestJS does the same thing with `Test.createTestingModule`; here it's just a function.
+
+## Why a separate migration crate?
+
+This is the layout `sea-orm-cli migrate init` generates and SeaORM's docs recommend:
+
+- Migrations compile on their own and can run as a CLI (`up`, `down`, `status`, `fresh`).
+- The app can also run them on startup with `Migrator::up(&db, None)`.
+- Keeping them separate means changing a migration doesn't recompile your whole app.
+
+The root `Cargo.toml` declares a **workspace** so both crates share one `target/` folder and one `Cargo.lock`:
+
+```toml title="Cargo.toml"
+[workspace]
+members = [".", "migration"]
+
+[package]
+name = "blog-api"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+migration = { path = "migration" }
+# ...
+```
+
+## Group by feature, not by layer
+
+Inside `routes/`, each file owns one feature: its request/response types (DTOs), its handlers and its sub-router. Compare:
+
+<Compare>
+<div>
+
+**By layer** (harder to navigate)
+
+```text
+src/
+├── controllers/posts.rs
+├── dtos/posts.rs
+├── services/posts.rs
+└── repositories/posts.rs
+```
+
+</div>
+<div>
+
+**By feature** (used here)
+
+```text
+src/routes/
+├── posts.rs    # DTOs + handlers + router
+├── auth.rs
+└── health.rs
+```
+
+</div>
+</Compare>
+
+When a feature grows, turn the file into a folder (`routes/posts/mod.rs`, `routes/posts/service.rs`) without touching the rest of the app.
+
+<Callout type="note" title="Where's the service layer?">
+For a small API, handlers can call SeaORM directly. Add a service module when the same business logic is needed by several handlers, or when you want to unit-test logic without HTTP. Don't start with layers you don't need yet.
+</Callout>
+
+## Naming conventions
+
+| Thing | Convention | Example |
+| --- | --- | --- |
+| Files, modules, functions | `snake_case` | `find_owned`, `routes/posts.rs` |
+| Types, traits, enums | `PascalCase` | `AppState`, `CreatePost` |
+| Constants | `SCREAMING_SNAKE_CASE` | `MAX_PAGE_SIZE` |
+| Database tables | plural `snake_case` | `users`, `posts` |
+| Migrations | `mYYYYMMDD_HHMMSS_description` | `m20260101_000001_create_users` |

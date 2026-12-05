@@ -1,0 +1,51 @@
+# Rustack: docs site, plus (optionally) the tutorial Blog API with PostgreSQL.
+#
+#   docker compose up -d --build                 # docs only   -> http://localhost:8080
+#   docker compose --profile api up -d --build   # + Blog API  -> http://localhost:3000/health
+#
+# Settings come from .env (copy .env.example).
+services:
+  docs:
+    build: .
+    image: rustack-docs:latest
+    restart: unless-stopped
+    ports:
+      - "${DOCS_PORT:-8080}:80"
+
+  db:
+    profiles: ["api"]
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: blog
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d blog"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    profiles: ["api"]
+    build: ./examples/blog-api
+    image: rustack-blog-api:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    # JWT_SECRET comes from .env (the API refuses to start without it).
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-postgres}@db:5432/blog
+      APP_ADDR: 0.0.0.0:3000
+      RUST_LOG: ${RUST_LOG:-blog_api=info,tower_http=info}
+    ports:
+      - "${API_PORT:-3000}:3000"
+
+volumes:
+  pgdata:

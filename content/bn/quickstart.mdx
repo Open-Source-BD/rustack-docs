@@ -1,0 +1,140 @@
+---
+title: কুইকস্টার্ট
+description: একটি Axum প্রজেক্ট বানান, দুটি route যোগ করুন, আর JSON রিটার্ন করুন — সব মিলিয়ে প্রায় পাঁচ মিনিটে।
+level: beginner
+prerequisites:
+  - Rust ইনস্টল করা (ইনস্টলেশন পেজ দেখুন)
+---
+
+## প্রজেক্ট বানান
+
+```bash
+cargo new hello-axum
+cd hello-axum
+```
+
+`cargo new` একটি `Cargo.toml` (manifest, `package.json`-এর মতো) আর `src/main.rs` তৈরি করে।
+
+## Dependency যোগ করুন
+
+```bash
+cargo add axum@0.8
+cargo add tokio@1 --features full
+cargo add serde --features derive
+cargo add serde_json
+```
+
+আপনার `Cargo.toml` এখন এরকম দেখাবে:
+
+```toml title="Cargo.toml"
+[package]
+name = "hello-axum"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
+| Crate | কেন |
+| --- | --- |
+| `axum` | ওয়েব ফ্রেমওয়ার্ক |
+| `tokio` | async runtime, যেটা আসলে আপনার সার্ভার চালায় |
+| `serde` | Rust struct-কে JSON-এ আর JSON-কে struct-এ রূপান্তর করে (`Serialize`, `Deserialize`) |
+| `serde_json` | serde-এর JSON ফরম্যাট, সাথে `json!` macro |
+
+## সার্ভার লিখুন
+
+`src/main.rs` বদলে দিন:
+
+```rust title="src/main.rs" showLineNumbers
+use axum::{Json, Router, extract::Path, routing::get};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+// A response type. `Serialize` lets Axum turn it into JSON.
+#[derive(Serialize)]
+struct Greeting {
+    message: String,
+}
+
+// GET /health -> {"status":"ok"}
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+// GET /hello/{name} -> {"message":"Hello, Khan!"}
+async fn hello(Path(name): Path<String>) -> Json<Greeting> {
+    Json(Greeting { message: format!("Hello, {name}!") })
+}
+
+#[tokio::main]
+async fn main() {
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/hello/{name}", get(hello));
+
+    let listener = TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    println!("listening on http://localhost:3000");
+    axum::serve(listener, app).await.unwrap();
+}
+```
+
+এখানে যা হচ্ছে:
+
+- `#[tokio::main]` `main`-কে async ফাংশনে পরিণত করে এবং Tokio runtime চালু করে।
+- `Router::new().route(path, get(handler))` একটি path আর HTTP মেথডকে একটি handler-এর সাথে যুক্ত করে।
+- **Handler** শুধুই একটি `async fn`। এর আর্গুমেন্টগুলো হলো **extractor** (এখানে `Path`), আর রিটার্ন টাইপকে অবশ্যই `IntoResponse` implement করতে হবে (এখানে `Json`)।
+- `{name}` একটি path parameter। Axum 0.8 `{param}` ব্যবহার করে (পুরনো ভার্সনে ছিল `:param`)।
+
+## চালান
+
+```bash
+cargo run
+```
+
+প্রথম বিল্ডে dependency ডাউনলোড ও কম্পাইল হয়, তাই এক মিনিটের মতো লাগে। পরের বিল্ডগুলো incremental, অনেক দ্রুত।
+
+<CodeGroup sync="http-client">
+```bash title="cURL"
+curl http://localhost:3000/health
+curl http://localhost:3000/hello/Khan
+```
+```bash title="HTTPie"
+http :3000/health
+http :3000/hello/Khan
+```
+</CodeGroup>
+
+```json
+{"status":"ok"}
+{"message":"Hello, Khan!"}
+```
+
+<Callout type="tip" title="কাজ করতে করতে অটো-রিলোড">
+`cargo install cargo-watch`, তারপর `cargo watch -x run` চালান। প্রতিবার ফাইল save করলেই সার্ভার রিস্টার্ট হবে।
+</Callout>
+
+## ইচ্ছা করে একটা ভুল করুন
+
+`hello`-কে `Json<Greeting>`-এর বদলে একটা সংখ্যা রিটার্ন করান:
+
+```rust
+async fn hello(Path(name): Path<String>) -> u32 {
+    42
+}
+```
+
+`cargo run` ফেইল করবে, এরর বলবে `u32` `IntoResponse` implement করে না। সংক্ষেপে এটাই Rust-এর অভিজ্ঞতা: একটা request সার্ভ হওয়ার আগেই টাইপ সিস্টেম ভুলটা ধরে ফেলে। পরিবর্তনটা ফিরিয়ে নিন।
+
+## যা শিখলেন
+
+- একটি প্রজেক্ট = একটি `Cargo.toml` + `src/`।
+- Handler হলো async ফাংশন; extractor হলো তাদের আর্গুমেন্ট।
+- রিটার্ন টাইপ ঠিক করে দেয় HTTP response কী হবে।
+
+এরপর: একটি আসল প্রজেক্ট কীভাবে সাজানো হয়, দেখুন [প্রজেক্ট স্ট্রাকচার](/docs/project-structure)-এ।

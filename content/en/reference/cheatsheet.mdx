@@ -1,0 +1,140 @@
+---
+title: Cheatsheet
+description: The commands and snippets you'll reach for most often, Cargo, sea-orm-cli, Axum and SeaORM, on one page.
+level: beginner
+---
+
+## Cargo
+
+| Command | Does |
+| --- | --- |
+| `cargo new app` | New binary project |
+| `cargo add axum@0.8` | Add a dependency |
+| `cargo add tokio --features full` | Add with features |
+| `cargo run` / `cargo run -p migration -- up` | Run (a workspace member) |
+| `cargo watch -x run` | Re-run on save (`cargo-watch`) |
+| `cargo check` | Type-check fast, no binary |
+| `cargo test` / `cargo test name` | Run tests (filter by name) |
+| `cargo fmt` / `cargo clippy` | Format / lint |
+| `cargo build --release` | Optimized binary in `target/release/` |
+| `cargo tree -i crate` | Why is this crate in my build? |
+| `cargo update` | Update `Cargo.lock` within semver ranges |
+
+## sea-orm-cli
+
+| Command | Does |
+| --- | --- |
+| `sea-orm-cli migrate init` | Create `migration/` crate |
+| `sea-orm-cli migrate generate add_x` | New migration file |
+| `sea-orm-cli migrate up` / `down` | Apply all / roll back one |
+| `sea-orm-cli migrate status` | What's applied |
+| `sea-orm-cli migrate fresh` | Drop everything, re-apply (dev only!) |
+| `sea-orm-cli generate entity -o src/entities --entity-format dense` | Entities from DB |
+
+## Axum
+
+```rust
+// Router
+Router::new()
+    .route("/items", get(list).post(create))
+    .route("/items/{id}", get(show).patch(update).delete(remove))
+    .nest("/api", api_router)
+    .fallback(not_found)
+    .layer(TraceLayer::new_for_http())
+    .with_state(state);
+
+// Handler signature: extractors in, IntoResponse out (body extractor last)
+async fn create(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<i32>,
+    Query(q): Query<ListParams>,
+    Json(body): Json<CreateItem>,
+) -> Result<(StatusCode, Json<Item>), AppError> { todo!() }
+
+// Responses
+Json(value)                                   // 200 + JSON
+(StatusCode::CREATED, Json(value))            // custom status
+StatusCode::NO_CONTENT                        // empty
+(StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], body)
+
+// Serve
+let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
+axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+```
+
+## SeaORM
+
+```rust
+// Read
+Entity::find().all(db).await?;                          // Vec<Model>
+Entity::find_by_id(id).one(db).await?;                  // Option<Model>
+Entity::find()
+    .filter(COLUMN.title.ilike("%rust%"))
+    .filter(COLUMN.views.gte(10))
+    .order_by_desc(COLUMN.created_at)
+    .limit(20)
+    .all(db).await?;
+Entity::find().count(db).await?;                        // u64
+let p = Entity::find().paginate(db, 20);
+p.fetch_page(0).await?; p.num_items_and_pages().await?;
+
+// Create
+ActiveModel { title: Set(t), ..Default::default() }.insert(db).await?;
+Entity::insert_many(models).exec(db).await?;
+
+// Update
+let mut am = model.into_active_model();
+am.title = Set(new_title);
+am.update(db).await?;
+Entity::update_many().col_expr(COLUMN.views, Expr::col(COLUMN.views).add(1))
+    .filter(COLUMN.id.eq(id)).exec(db).await?;
+
+// Delete
+Entity::delete_by_id(id).exec(db).await?;
+model.delete(db).await?;
+
+// Relations
+model.find_related(post::Entity).all(db).await?;            // lazy
+post::Entity::find().find_also_related(user::Entity).all(db).await?; // (post, Option<user>)
+user::Entity::load().with(post::Entity).all(db).await?;     // no N+1
+
+// Transaction
+let txn = db.begin().await?;  /* … &txn … */  txn.commit().await?;
+```
+
+## Common traits to import
+
+```rust
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityLoaderTrait, EntityTrait, ExprTrait,
+    IntoActiveModel, ModelTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
+};
+```
+
+## HTTP status codes for APIs
+
+| Code | When |
+| --- | --- |
+| 200 OK | Successful read/update |
+| 201 Created | Resource created |
+| 204 No Content | Successful delete |
+| 400 Bad Request | Malformed request |
+| 401 Unauthorized | Missing/invalid credentials |
+| 403 Forbidden | Authenticated but not allowed |
+| 404 Not Found | No such resource |
+| 409 Conflict | Duplicate / state conflict |
+| 422 Unprocessable Entity | Validation failed |
+| 429 Too Many Requests | Rate limited |
+| 500 Internal Server Error | Bug or dependency failure |
+
+## psql
+
+| Command | Does |
+| --- | --- |
+| `\l` / `\c blog` | List databases / connect |
+| `\dt` / `\d posts` | List tables / describe table |
+| `\di` | List indexes |
+| `\x` | Toggle expanded output |
+| `\timing` | Show query time |

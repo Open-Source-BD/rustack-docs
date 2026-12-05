@@ -1,0 +1,150 @@
+---
+title: Error Handling
+description: Design one application error type with thiserror, convert library errors with From, map them to HTTP status codes, and keep internal details out of responses.
+level: intermediate
+prerequisites:
+  - Rust for Backend Developers (Result and ?)
+  - Extractors
+---
+
+## The goal
+
+1. Handlers return `Result<T, AppError>` and use `?` everywhere.
+2. Every error becomes a **consistent JSON body** with the right status code.
+3. Internal details (SQL, stack traces) are **logged**, never sent to clients.
+
+This is the Rust version of NestJS exception filters, minus the magic: an enum plus two trait impls.
+
+## Define the error enum
+
+`thiserror` derives `std::error::Error` and `Display` for you:
+
+```rust title="src/error.rs"
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error("resource not found")]
+    NotFound,
+    #[error("invalid credentials")]
+    Unauthorized,
+    #[error("forbidden")]
+    Forbidden,
+    #[error("{0}")]
+    Conflict(String),
+    #[error(transparent)]
+    Validation(#[from] validator::ValidationErrors),
+    #[error(transparent)]
+    Database(DbErr),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+```
+
+- `#[from]` generates `impl From<ThatError> for AppError`, so `?` converts automatically.
+- `#[error(transparent)]` reuses the inner error's message.
+- `Internal(anyhow::Error)` is the catch-all: anything that implements `std::error::Error` converts into `anyhow::Error`, which converts into `AppError::Internal`.
+
+## Turn it into a response
+
+```rust title="src/error.rs"
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let (status, message) = match &self {
+            AppError::NotFound => (StatusCode::NOT_FOUND, self.to_string()),
+            AppError::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
+            AppError::Forbidden => (StatusCode::FORBIDDEN, self.to_string()),
+            AppError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
+            AppError::Validation(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+            AppError::Database(e) => {
+                // Log the real cause, but never leak SQL details to the client.
+                tracing::error!(error = %e, "database error");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error".into())
+            }
+            AppError::Internal(e) => {
+                tracing::error!(error = %e, "internal error");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error".into())
+            }
+        };
+
+        (status, Json(json!({ "error": message }))).into_response()
+    }
+}
+```
+
+## Translate database errors
+
+Some database errors are really client errors. A unique-constraint violation on `users.email` means "this email is taken" (409), not "server broke" (500). SeaORM 2 classifies them with `DbErr::sql_err()`:
+
+```rust title="src/error.rs"
+impl From<DbErr> for AppError {
+    fn from(err: DbErr) -> Self {
+        match err.sql_err() {
+            Some(SqlErr::UniqueConstraintViolation(_)) => {
+                AppError::Conflict("resource already exists".into())
+            }
+            _ => AppError::Database(err),
+        }
+    }
+}
+```
+
+`SqlErr` also has `ForeignKeyConstraintViolation`, useful for mapping "author doesn't exist" to a 400 or 422.
+
+## Using it in handlers
+
+```rust
+async fn show(
+    State(state): State<AppState>,
+    Path(id): Path<i32>,
+) -> Result<Json<PostResponse>, AppError> {
+    let post = post::Entity::find_by_id(id)
+        .one(&state.db)
+        .await?                      // DbErr → AppError (via From)
+        .ok_or(AppError::NotFound)?; // Option::None → 404
+    Ok(Json(post.into()))
+}
+```
+
+## Choosing status codes
+
+| Situation | Status | Variant |
+| --- | --- | --- |
+| Malformed JSON, wrong types | 400 / 422 | Axum's `JsonRejection` |
+| Business validation failed | 422 | `Validation` |
+| Not logged in / bad token | 401 | `Unauthorized` |
+| Logged in, but not allowed | 403 | `Forbidden` |
+| Row doesn't exist | 404 | `NotFound` |
+| Duplicate / state conflict | 409 | `Conflict` |
+| Anything unexpected | 500 | `Database`, `Internal` |
+
+<Callout type="tip" title="401 vs 404 for private resources">
+If revealing that a resource exists is itself a leak (e.g. another user's private document), return **404** instead of 403.
+</Callout>
+
+## A richer error body
+
+For public APIs, consider a machine-readable `code` and field-level details. A common shape (inspired by RFC 9457 "Problem Details"):
+
+```json
+{
+  "error": {
+    "code": "validation_failed",
+    "message": "Request body is invalid",
+    "fields": { "email": ["must be a valid email"] }
+  }
+}
+```
+
+`validator::ValidationErrors` exposes `field_errors()`, which you can map into that `fields` object inside `into_response`.
+
+## Panics
+
+A panic in a handler doesn't crash the server: Tokio catches it per task and the client's connection is dropped. To return a proper `500` instead, add `CatchPanicLayer` from tower-http (see [Middleware](/docs/axum/middleware)). Still: treat panics as bugs, and don't use them for control flow.
+
+## anyhow vs thiserror
+
+| | `thiserror` | `anyhow` |
+| --- | --- | --- |
+| For | Errors you **match on** (library or domain errors) | Errors you only **report** |
+| Where | `AppError`, domain modules | `main`, startup, scripts, the `Internal` variant |
+
+Using both together, as above, is the common idiom.

@@ -1,0 +1,217 @@
+---
+title: Config & Logging
+description: Twelve-factor configuration, structured JSON logs with tracing, request IDs in every log line, and Prometheus metrics for Grafana dashboards.
+level: intermediate
+prerequisites:
+  - Middleware
+---
+
+## Configuration
+
+Follow the twelve-factor rule: **config comes from the environment**, code stays the same in every environment.
+
+- Development: a `.env` file loaded by `dotenvy` (never committed).
+- Production: real environment variables from systemd, Docker, Kubernetes or your secret manager.
+- Read everything **once at startup** into a typed `Config`, and fail immediately if something is missing:
+
+```rust title="src/config.rs"
+use anyhow::Context;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub database_url: String,
+    pub jwt_secret: String,
+    pub app_addr: String,
+}
+
+impl Config {
+    pub fn from_env() -> anyhow::Result<Self> {
+        dotenvy::dotenv().ok();
+        Ok(Self {
+            database_url: std::env::var("DATABASE_URL").context("DATABASE_URL must be set")?,
+            jwt_secret: std::env::var("JWT_SECRET").context("JWT_SECRET must be set")?,
+            app_addr: std::env::var("APP_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string()),
+        })
+    }
+}
+```
+
+<Callout type="tip" title="Larger configs">
+When you have many settings, the `figment` or `config` crates can layer files and env vars and deserialize into nested structs with serde. Keep secrets in env vars or a secret manager either way.
+</Callout>
+
+<Callout type="warning" title="Don't log secrets">
+`#[derive(Debug)]` on `Config` prints `jwt_secret` and the database password if you ever `tracing::info!("{config:?}")`. Implement `Debug` by hand to redact them, or wrap secrets in a type like `secrecy::SecretString`.
+</Callout>
+
+## Structured logging with tracing
+
+`tracing` is the standard logging/instrumentation library in async Rust. Log **events with fields**, not formatted strings, so logs are searchable:
+
+```rust
+tracing::info!(user_id = user.id, "user registered");
+tracing::warn!(error = %e, post_id = id, "failed to send notification");
+```
+
+| Level | Use for |
+| --- | --- |
+| `error!` | Something failed and needs attention (500s, failed jobs) |
+| `warn!` | Unexpected but handled (retries, degraded dependencies) |
+| `info!` | Important business events, startup/shutdown |
+| `debug!` | Details for troubleshooting (off in production) |
+| `trace!` | Very verbose internals |
+
+### Human-readable in dev, JSON in production
+
+```rust title="src/telemetry.rs"
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+
+pub fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,tower_http=info".into());
+    let json = std::env::var("LOG_FORMAT").as_deref() == Ok("json");
+
+    let registry = tracing_subscriber::registry().with(filter);
+    if json {
+        registry.with(tracing_subscriber::fmt::layer().json().flatten_event(true)).init();
+    } else {
+        registry.with(tracing_subscriber::fmt::layer()).init();
+    }
+}
+```
+
+```toml title="Cargo.toml"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+```
+
+`RUST_LOG` controls verbosity per crate/module:
+
+```bash
+RUST_LOG=info                                   # everything at info
+RUST_LOG=blog_api=debug,tower_http=info,sqlx=warn
+```
+
+## Request IDs in every log line
+
+Give each request an id, put it in the tracing span, and return it to the client. When a user reports an error, they send you the id and you find every related log line.
+
+```rust title="src/lib.rs"
+use axum::{extract::Request, http::HeaderName};
+use tower::ServiceBuilder;
+use tower_http::{
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+    trace::TraceLayer,
+};
+
+let x_request_id = HeaderName::from_static("x-request-id");
+
+let app = Router::new()
+    // ...routes...
+    .layer(
+        ServiceBuilder::new()
+            .layer(SetRequestIdLayer::new(x_request_id.clone(), MakeRequestUuid))
+            .layer(TraceLayer::new_for_http().make_span_with(|req: &Request| {
+                let request_id = req
+                    .headers()
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-");
+                tracing::info_span!("http", method = %req.method(), uri = %req.uri(), request_id)
+            }))
+            .layer(PropagateRequestIdLayer::new(x_request_id)),
+    );
+```
+
+Every log inside a handler now carries the span's fields:
+
+```json
+{"timestamp":"2026-12-05T07:14:21.945091Z","level":"INFO","message":"finished processing request","latency":"0 ms","status":200,"span":{"method":"GET","request_id":"9dbd3924-c3c4-4708-8506-2e749afa5219","uri":"/hello","name":"http"}}
+```
+
+Ship these JSON lines to Loki, Elasticsearch or CloudWatch and filter by `request_id`.
+
+## Metrics for Prometheus & Grafana
+
+Logs tell you **what** happened; metrics tell you **how much and how fast**. Use the `metrics` facade with the Prometheus exporter:
+
+```toml title="Cargo.toml"
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
+```
+
+```rust title="src/telemetry.rs"
+use std::time::Instant;
+
+use axum::{extract::{MatchedPath, Request}, middleware::Next, response::Response};
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+
+pub fn init_metrics() -> PrometheusHandle {
+    // Explicit buckets => real Prometheus histograms (usable with histogram_quantile)
+    const BUCKETS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
+    PrometheusBuilder::new()
+        .set_buckets(BUCKETS)
+        .expect("valid buckets")
+        .install_recorder()
+        .expect("install Prometheus recorder")
+}
+
+/// Count requests and record latency, labelled by route pattern (not raw path).
+pub async fn track_metrics(req: Request, next: Next) -> Response {
+    let start = Instant::now();
+    let path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|| "unmatched".into());
+    let method = req.method().to_string();
+
+    let res = next.run(req).await;
+
+    let status = res.status().as_u16().to_string();
+    let labels = [("method", method), ("path", path), ("status", status)];
+    metrics::counter!("http_requests_total", &labels).increment(1);
+    metrics::histogram!("http_request_duration_seconds", &labels)
+        .record(start.elapsed().as_secs_f64());
+    res
+}
+```
+
+```rust title="src/main.rs"
+let handle = telemetry::init_metrics();
+
+let app = blog_api::app(state)
+    .route_layer(axum::middleware::from_fn(telemetry::track_metrics))
+    .route("/metrics", get(move || async move { handle.render() }));
+```
+
+<Callout type="warning" title="Label cardinality">
+Label by `MatchedPath` (`/api/posts/{id}`), **never** by the raw URI (`/api/posts/8812`). Every distinct label value creates a new time series, and raw paths will blow up Prometheus' memory.
+</Callout>
+
+<Callout type="note" title="Protect /metrics">
+Don't expose `/metrics` publicly. Bind it to an internal port, restrict it in Nginx (`allow 10.0.0.0/8; deny all;`), or serve it from a second listener.
+</Callout>
+
+Scrape it:
+
+```yaml title="prometheus.yml"
+scrape_configs:
+  - job_name: blog-api
+    static_configs:
+      - targets: ["10.0.1.12:3000"]
+```
+
+Useful Grafana panels (PromQL):
+
+```text
+# Requests per second by route
+sum by (path) (rate(http_requests_total[5m]))
+
+# p95 latency by route
+histogram_quantile(0.95, sum by (le, path) (rate(http_request_duration_seconds_bucket[5m])))
+
+# Error ratio
+sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))
+```
+
+Combine with `node_exporter` (host CPU/memory) and `postgres_exporter` (database) for a full picture.

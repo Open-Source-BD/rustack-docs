@@ -1,0 +1,137 @@
+---
+title: শেয়ার্ড স্টেট
+description: State, FromRef sub-state আর পরিবর্তনযোগ্য in-memory ডাটার নিরাপদ প্যাটার্ন দিয়ে প্রতিটি handler-এর সাথে ডাটাবেস pool, config ও service শেয়ার করুন।
+level: intermediate
+prerequisites:
+  - এক্সট্র্যাক্টর
+---
+
+## প্যাটার্ন
+
+Handler-গুলোর যা লাগে সব নিয়ে একটি struct বানান, `Clone` derive করুন, আর router-এ একবার যুক্ত করুন:
+
+```rust title="src/state.rs"
+#[derive(Clone)]
+pub struct AppState {
+    pub db: DatabaseConnection, // already a pool, cheap to clone
+    pub config: Config,
+}
+```
+
+```rust
+let app = Router::new()
+    .route("/api/posts", get(list))
+    .with_state(AppState { db, config });
+
+async fn list(State(state): State<AppState>) -> Result<Json<Vec<PostResponse>>, AppError> {
+    let posts = post::Entity::find().all(&state.db).await?;
+    Ok(Json(posts.into_iter().map(Into::into).collect()))
+}
+```
+
+Axum **প্রতিটি request-এ** state clone করে, তাই প্রতিটি ফিল্ড clone করা সস্তা হতে হবে:
+
+| ফিল্ড টাইপ | Clone সস্তা? |
+| --- | --- |
+| `DatabaseConnection` | ✅ (ভেতরে reference-counted pool) |
+| `Arc<T>` | ✅ (শুধু একটা counter বাড়ে) |
+| ছোট `Copy` টাইপ, `&'static str` | ✅ |
+| `String`, `Vec<T>`, `HashMap` | ⚠️ ডাটা কপি হয়, তাই `Arc`-এ মুড়ে দিন |
+
+```rust
+#[derive(Clone)]
+struct AppState {
+    db: sea_orm::DatabaseConnection,
+    config: Arc<Config>,   // Arc: shared, read-only, cheap to clone
+    mailer: Mailer,
+}
+```
+
+<Callout type="note" title="NestJS DI-এর সাথে তুলনা">
+NestJS রানটাইমে একটি container-এর মাধ্যমে dependency resolve করে। Axum-এর state সাধারণ, স্পষ্ট Rust: আপনি `main`-এ এটা বানান, আর কম্পাইলার যাচাই করে যে প্রতিটি handler-এর `State<T>` router যা দেয় তার সাথে মেলে। Decorator নেই, reflection নেই, রানটাইমে "provider not found" এরর নেই।
+</Callout>
+
+## FromRef দিয়ে sub-state
+
+যে handler-এর শুধু mailer দরকার, তাকে পুরো `AppState`-এর উপর নির্ভর করানো উচিত নয়। এর একটা অংশ বের করতে `FromRef` implement করুন:
+
+```rust
+#[derive(Clone)]
+struct Mailer;
+
+impl FromRef<AppState> for Mailer {
+    fn from_ref(state: &AppState) -> Self {
+        state.mailer.clone()
+    }
+}
+
+// This handler can be reused in any app whose state provides a Mailer.
+async fn send_mail(State(mailer): State<Mailer>) -> &'static str {
+    "sent"
+}
+```
+
+State struct-এ `#[derive(FromRef)]` দিলে প্রতিটি ফিল্ডের জন্য impl তৈরি হয় (`macros` feature লাগবে)।
+
+## পরিবর্তনযোগ্য শেয়ার্ড ডাটা
+
+State শেয়ার হয় **আলাদা thread-এ একসাথে চলা** request-গুলোর মধ্যে, তাই পরিবর্তনের জন্য synchronization লাগে।
+
+### Counter: atomic
+
+```rust
+#[derive(Clone, Default)]
+struct Counter {
+    hits: Arc<std::sync::atomic::AtomicU64>,
+}
+
+async fn hit(State(c): State<Counter>) -> String {
+    let n = c.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    n.to_string()
+}
+```
+
+### Map ও cache: একটি lock
+
+```rust
+#[derive(Clone, Default)]
+struct Cache {
+    inner: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
+}
+
+async fn cache_get(
+    State(cache): State<Cache>,
+    Path(key): Path<String>,
+) -> Result<String, StatusCode> {
+    cache.inner.read().await.get(&key).cloned().ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn cache_put(
+    State(cache): State<Cache>,
+    Path(key): Path<String>,
+    body: String,
+) -> StatusCode {
+    cache.inner.write().await.insert(key, body);
+    StatusCode::NO_CONTENT
+}
+```
+
+| Lock | কখন |
+| --- | --- |
+| `std::sync::Mutex` / `RwLock` | ছোট critical section, **ভেতরে কোনো `.await` নেই**। সবচেয়ে দ্রুত। |
+| `tokio::sync::Mutex` / `RwLock` | `.await`-এর মধ্য দিয়ে lock ধরে রাখতেই হবে |
+| আলাদা crate (`moka`, `dashmap`) | Eviction/TTL সহ আসল cache, বা বেশি contention |
+
+<Callout type="warning" title="In-memory state horizontally স্কেল করে না">
+`AppState`-এ রাখা যেকোনো কিছু একটি process-এ থাকে। Load balancer-এর পেছনে দুটি instance থাকলে প্রত্যেকের নিজস্ব কপি থাকে। একাধিক instance চালালে session, rate-limit counter আর শেয়ার্ড cache রাখুন PostgreSQL বা Redis-এ।
+</Callout>
+
+## State বনাম Extension
+
+Axum-এ `Extension<T>`-ও আছে, যা request-এর extension-এ ভ্যালু রাখে। `State` বেছে নিন:
+
+| | `State<T>` | `Extension<T>` |
+| --- | --- | --- |
+| কম্পাইল টাইমে টাইপ-চেক | ✅ | ❌ (না থাকলে রানটাইমে 500) |
+| কে সেট করে | `Router::with_state` | একটি layer, বা প্রতি request-এ middleware |
+| কাজে লাগে | অ্যাপ-জুড়ে dependency | Middleware-এর যোগ করা প্রতি-request ডাটা (যেমন request id) |

@@ -1,0 +1,140 @@
+---
+title: Async ও Tokio
+description: Rust-এ async/await কীভাবে কাজ করে, Tokio runtime কী করে, আর কোন নিয়মগুলো একটি ওয়েব সার্ভারকে দ্রুত রাখে — spawn_blocking কখন লাগবে তাও।
+level: beginner
+prerequisites:
+  - ব্যাকএন্ড ডেভেলপারদের জন্য Rust
+---
+
+## Async কেন?
+
+একটি ওয়েব সার্ভারের বেশিরভাগ সময় কাটে **অপেক্ষায়**: ডাটাবেসের জন্য, নেটওয়ার্কের জন্য, অন্য কোনো API-এর জন্য। Async কোডে একটি thread একটা request শুরু করে, অপেক্ষার সময় সেটাকে থামিয়ে রাখে, আর এর মধ্যে অন্য request সার্ভ করে। Tokio এরকম হাজার হাজার task অল্প কয়েকটি OS thread-এ চালায়।
+
+JavaScript-এর `async/await` জানলে সিনট্যাক্স পরিচিত লাগবে। দুটি পার্থক্য গুরুত্বপূর্ণ:
+
+1. **Future অলস (lazy)।** Async ফাংশন কল করলে `.await` (বা spawn) না করা পর্যন্ত কিছুই ঘটে না।
+2. **বিল্ট-ইন runtime নেই।** আপনি একটা বেছে নেন: এই স্ট্যাকে সেটা **Tokio**।
+
+## async fn ও .await
+
+```rust
+async fn fetch_user(id: i32) -> Option<String> {
+    // pretend this talks to a database
+    Some(format!("user-{id}"))
+}
+
+async fn handler() {
+    let fut = fetch_user(1);   // nothing has happened yet
+    let user = fut.await;      // now it runs
+    println!("{user:?}");
+}
+```
+
+## Tokio runtime
+
+`#[tokio::main]` একটি multi-threaded runtime চালু করে এবং তার ভেতরে আপনার `main` চালায়:
+
+```rust
+#[tokio::main]
+async fn main() {
+    // everything inside can .await
+}
+```
+
+Axum প্রতিটি আগত কানেকশন আলাদা **task** হিসেবে Tokio-কে দেয়। আপনার handler-গুলোই সেই task।
+
+## একসাথে একাধিক কাজ
+
+স্বাধীন async কাজগুলো একসাথে চালান `tokio::join!` বা `tokio::try_join!` দিয়ে:
+
+```rust
+// Both queries run concurrently; total time ≈ the slower one.
+let (users, posts) = tokio::try_join!(
+    user::Entity::find().all(&db),
+    post::Entity::find().all(&db),
+)?;
+```
+
+Request শেষ হওয়ার পরেও চলবে এমন background task শুরু করুন `tokio::spawn` দিয়ে:
+
+```rust
+tokio::spawn(async move {
+    // e.g. send a welcome email; errors must be logged here,
+    // because nobody awaits this task
+    if let Err(e) = send_welcome_email(user_id).await {
+        tracing::warn!(error = %e, "welcome email failed");
+    }
+});
+```
+
+<Callout type="note" title="`move` কেন?">
+Spawn করা task বর্তমান ফাংশন রিটার্ন করার পরেও চলতে পারে, তাই যা ব্যবহার করে তার **মালিক** তাকেই হতে হয়। `async move` ক্যাপচার করা variable-গুলো task-এর ভেতরে move করে দেয়। দুই জায়গায় একই ভ্যালু দরকার হলে আগে `.clone()` করুন। `DatabaseConnection` বা `Arc` clone করা সস্তা।
+</Callout>
+
+## সোনালি নিয়ম: runtime কখনো block করবেন না \{#the-golden-rule-never-block-the-runtime}
+
+Tokio-এর worker thread-গুলোকে ক্রমাগত task থেকে task-এ যেতে হয়। কোনো task যদি await না করে ধীর, **CPU-ভারী বা blocking** কাজ করে, তাহলে সেই thread-এর বাকি সব request অপেক্ষা করে।
+
+| Blocking কাজ | এর বদলে ব্যবহার করুন |
+| --- | --- |
+| `std::thread::sleep` | `tokio::time::sleep(..).await` |
+| `std::fs::read_to_string` (hot path-এ) | `tokio::fs::read_to_string(..).await` |
+| Password hashing (Argon2, bcrypt) | `tokio::task::spawn_blocking` |
+| Image processing, বড় JSON রূপান্তর | `spawn_blocking` বা worker queue |
+| Sync HTTP client (`reqwest::blocking`) | async client |
+
+Password hashing ক্লাসিক উদাহরণ। Argon2 **ইচ্ছাকৃতভাবে** ধীর (~৫০–১০০ ms), তাই এটা blocking thread pool-এ পাঠানো হয়:
+
+```rust title="src/auth/password.rs"
+pub async fn hash(password: String) -> anyhow::Result<String> {
+    tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(password.as_bytes())
+            .map(|h| h.to_string())
+            .map_err(|e| anyhow::anyhow!("hash failed: {e}"))
+    })
+    .await? // JoinError if the blocking task panicked
+}
+```
+
+## Timeout
+
+যেটা আটকে যেতে পারে সেটা মুড়ে দিন:
+
+```rust
+use std::time::Duration;
+use tokio::time::timeout;
+
+match timeout(Duration::from_secs(3), call_payment_api()).await {
+    Ok(Ok(resp)) => { /* success */ }
+    Ok(Err(e)) => { /* the call failed */ }
+    Err(_) => { /* timed out */ }
+}
+```
+
+HTTP handler-এর জন্য বরং একটি middleware layer দিয়ে প্রতিটি request-এ timeout দিন (দেখুন [মিডলওয়্যার](/docs/axum/middleware))।
+
+## Send + 'static: যে এরর আপনি দেখবেনই \{#send--static-the-error-you-will-meet}
+
+Tokio task-গুলোকে thread থেকে thread-এ সরাতে পারে, তাই `.await`-এর এপার-ওপার ধরে রাখা ডাটাকে `Send` হতে হয়। সাধারণ অপরাধী: `.await`-এর মধ্য দিয়ে একটা `std::sync::MutexGuard` (বা `Rc`) ধরে রাখা:
+
+```rust
+// ❌ guard is held across .await → "future is not Send"
+let guard = state.cache.lock().unwrap();
+save(&db, &guard).await;
+
+// ✅ copy what you need, drop the guard, then await
+let snapshot = state.cache.lock().unwrap().clone();
+save(&db, &snapshot).await;
+```
+
+সত্যিই যদি `.await`-এর মধ্য দিয়ে lock ধরে রাখতে হয়, `tokio::sync::Mutex` ব্যবহার করুন। বেশিরভাগ সময় ছোট একটা ভ্যালু clone করাই সহজ।
+
+## সারসংক্ষেপ
+
+- Async = দক্ষ অপেক্ষা। Await না করা পর্যন্ত future কিছুই করে না।
+- Tokio হলো runtime; `#[tokio::main]` সেটা চালু করে।
+- Concurrency-এর জন্য `join!`, background কাজের জন্য `spawn`।
+- কখনো worker thread block করবেন না: CPU-ভারী কাজে `spawn_blocking`।
+
+এখন আপনার কাছে [Blog API টিউটোরিয়াল](/docs/tutorial/setup) বানানোর মতো যথেষ্ট Rust আছে।

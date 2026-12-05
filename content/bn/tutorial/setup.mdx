@@ -1,0 +1,443 @@
+---
+title: "টিউটোরিয়াল ১: সেটআপ ও ডাটাবেস"
+description: Blog API শুরু করুন। একটি Cargo workspace বানান, PostgreSQL-এ কানেক্ট করুন, প্রথম migration লিখুন আর config ও logging সহ একটি Axum সার্ভার চালু করুন।
+level: beginner
+prerequisites:
+  - ইনস্টলেশন সম্পন্ন (Rust, চালু PostgreSQL, sea-orm-cli)
+  - কুইকস্টার্ট সম্পন্ন
+---
+
+## আমরা কী বানাচ্ছি
+
+চারটি চ্যাপ্টারে আপনি একটি **Blog API** বানাবেন:
+
+| মেথড | Path | Auth | বিবরণ |
+| --- | --- | --- | --- |
+| `GET` | `/health` | – | সার্ভার ও ডাটাবেস চালু আছে কিনা |
+| `POST` | `/api/auth/register` | – | অ্যাকাউন্ট খুলুন, JWT পান |
+| `POST` | `/api/auth/login` | – | লগইন করুন, JWT পান |
+| `GET` | `/api/auth/me` | ✅ | বর্তমান ইউজার |
+| `GET` | `/api/posts?page=&per_page=&q=` | – | প্রকাশিত পোস্টের পেজিনেটেড, সার্চযোগ্য লিস্ট |
+| `GET` | `/api/posts/{id}` | – | লেখকের নামসহ একটি পোস্ট |
+| `POST` | `/api/posts` | ✅ | পোস্ট তৈরি |
+| `PATCH` | `/api/posts/{id}` | ✅ মালিক | কিছু ফিল্ড আপডেট |
+| `DELETE` | `/api/posts/{id}` | ✅ মালিক | পোস্ট মুছে ফেলা |
+
+এই চ্যাপ্টারে প্রজেক্ট, ডাটাবেস স্কিমা আর সার্ভারের কাঠামো তৈরি হবে।
+
+## Workspace বানান
+
+<Steps>
+<Step title="অ্যাপ crate বানান">
+
+```bash
+cargo new blog-api
+cd blog-api
+```
+
+</Step>
+<Step title="Migration crate বানান">
+
+`sea-orm-cli` আপনার জন্য কাঠামো তৈরি করে দেয়:
+
+```bash
+sea-orm-cli migrate init
+```
+
+এটা `lib.rs`, `main.rs` আর একটি উদাহরণ migration সহ `migration/` ফোল্ডার তৈরি করে। উদাহরণটা আমরা বদলে দেব।
+
+</Step>
+<Step title="Cargo.toml লিখুন">
+
+```toml title="Cargo.toml"
+[workspace]
+members = [".", "migration"]
+
+[package]
+name = "blog-api"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+migration = { path = "migration" }
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tower-http = { version = "0.7", features = ["trace", "cors", "timeout"] }
+dotenvy = "0.15"
+chrono = { version = "0.4", features = ["serde"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+argon2 = "0.6"
+validator = { version = "0.21", features = ["derive"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+```
+
+আর migration crate-এর manifest:
+
+```toml title="migration/Cargo.toml"
+[package]
+name = "migration"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "migration"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[dependencies.sea-orm-migration]
+version = "2"
+features = ["runtime-tokio-rustls", "sqlx-postgres"]
+```
+
+</Step>
+<Step title=".env যোগ করুন">
+
+```ini title=".env"
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/blog
+JWT_SECRET=change-me-to-a-long-random-string
+APP_ADDR=0.0.0.0:3000
+RUST_LOG=blog_api=debug,tower_http=debug
+```
+
+`.env`-কে `.gitignore`-এ যোগ করুন, আর secret ছাড়া একটি কপি `.env.example` নামে commit করুন।
+
+</Step>
+</Steps>
+
+<Callout type="note" title="এই SeaORM feature-গুলো কেন?">
+`sqlx-postgres` Postgres ড্রাইভার বেছে নেয়; `runtime-tokio-rustls` Tokio আর pure-Rust TLS স্ট্যাক ব্যবহার করে (OpenSSL লাগে না)। SeaORM-এর ডিফল্টে আগে থেকেই `macros`, `with-chrono`, `with-json` আর `with-uuid` আছে।
+</Callout>
+
+## Migration লিখুন
+
+Migration হলো একটি Rust struct যার একটি `up` (প্রয়োগ) আর একটি `down` (ফিরিয়ে নেওয়া) আছে। উদাহরণ ফাইলটা মুছে দুটি migration বানান।
+
+```rust title="migration/src/m20260101_000001_create_users.rs"
+use sea_orm_migration::{prelude::*, schema::*};
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .create_table(
+                Table::create()
+                    .table(Users::Table)
+                    .if_not_exists()
+                    .col(pk_auto(Users::Id))
+                    .col(string_uniq(Users::Email))
+                    .col(string(Users::Name))
+                    .col(string(Users::PasswordHash))
+                    .col(timestamp_with_time_zone_default_now(Users::CreatedAt))
+                    .to_owned(),
+            )
+            .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(Users::Table).to_owned())
+            .await
+    }
+}
+
+#[derive(DeriveIden)]
+pub enum Users {
+    Table,
+    Id,
+    Email,
+    Name,
+    PasswordHash,
+    CreatedAt,
+}
+```
+
+`DeriveIden` `Users::PasswordHash`-কে `password_hash` আর `Users::Table`-কে `users` identifier-এ রূপান্তর করে। `schema::*`-এর helper-গুলো (`pk_auto`, `string_uniq`, …) ডিফল্টভাবে `NOT NULL` কলাম তৈরি করে।
+
+```rust title="migration/src/m20260101_000002_create_posts.rs"
+use sea_orm_migration::{prelude::*, schema::*};
+
+use super::m20260101_000001_create_users::Users;
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .create_table(
+                Table::create()
+                    .table(Posts::Table)
+                    .if_not_exists()
+                    .col(pk_auto(Posts::Id))
+                    .col(integer(Posts::AuthorId))
+                    .col(string(Posts::Title))
+                    .col(text(Posts::Body))
+                    .col(boolean(Posts::Published).default(false))
+                    .col(timestamp_with_time_zone_default_now(Posts::CreatedAt))
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("fk_posts_author_id")
+                            .from(Posts::Table, Posts::AuthorId)
+                            .to(Users::Table, Users::Id)
+                            .on_delete(ForeignKeyAction::Cascade),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        // Index the foreign key: Postgres does not do this automatically
+        manager
+            .create_index(
+                Index::create()
+                    .name("idx_posts_author_id")
+                    .table(Posts::Table)
+                    .col(Posts::AuthorId)
+                    .to_owned(),
+            )
+            .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(Posts::Table).to_owned())
+            .await
+    }
+}
+
+#[derive(DeriveIden)]
+enum Posts {
+    Table,
+    Id,
+    AuthorId,
+    Title,
+    Body,
+    Published,
+    CreatedAt,
+}
+```
+
+দুটোকেই migrator-এ ক্রম অনুযায়ী রেজিস্টার করুন:
+
+```rust title="migration/src/lib.rs"
+pub use sea_orm_migration::prelude::*;
+
+mod m20260101_000001_create_users;
+mod m20260101_000002_create_posts;
+
+pub struct Migrator;
+
+#[async_trait::async_trait]
+impl MigratorTrait for Migrator {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        vec![
+            Box::new(m20260101_000001_create_users::Migration),
+            Box::new(m20260101_000002_create_posts::Migration),
+        ]
+    }
+}
+```
+
+চালান:
+
+```bash
+sea-orm-cli migrate up
+# or, without the CLI:
+cargo run -p migration -- up
+```
+
+```text
+Applying migration 'm20260101_000001_create_users'
+Migration 'm20260101_000001_create_users' has been applied
+Applying migration 'm20260101_000002_create_posts'
+Migration 'm20260101_000002_create_posts' has been applied
+```
+
+`psql`-এ ফলাফল দেখুন:
+
+```bash
+docker compose exec db psql -U postgres -d blog -c '\d posts'
+```
+
+## Config ও state
+
+স্টার্টআপে একবারই configuration লোড করুন, কিছু না থাকলে সাথে সাথে ফেইল করুন:
+
+```rust title="src/config.rs"
+use anyhow::Context;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub database_url: String,
+    pub jwt_secret: String,
+    pub app_addr: String,
+}
+
+impl Config {
+    /// Read config from the environment (and from `.env` in development).
+    pub fn from_env() -> anyhow::Result<Self> {
+        // In production the variables come from systemd/Docker; `.env` is optional.
+        dotenvy::dotenv().ok();
+
+        Ok(Self {
+            database_url: std::env::var("DATABASE_URL").context("DATABASE_URL must be set")?,
+            jwt_secret: std::env::var("JWT_SECRET").context("JWT_SECRET must be set")?,
+            app_addr: std::env::var("APP_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string()),
+        })
+    }
+}
+```
+
+প্রতিটি handler-এর যা লাগে তা রাখে `AppState`। `DatabaseConnection` একটি connection **pool**, তাই এটা clone করা সস্তা:
+
+```rust title="src/state.rs"
+use sea_orm::DatabaseConnection;
+
+use crate::config::Config;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: DatabaseConnection,
+    pub config: Config,
+}
+```
+
+## একটি health route
+
+```rust title="src/routes/health.rs"
+use axum::{Json, extract::State};
+use serde_json::{Value, json};
+
+use crate::{error::AppError, state::AppState};
+
+/// Liveness + database check, useful for load balancers and uptime monitors.
+pub async fn health(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    state.db.ping().await?;
+    Ok(Json(json!({ "status": "ok" })))
+}
+```
+
+এটা `AppError` রিটার্ন করে, যেটা আপনি পরের চ্যাপ্টারে ঠিকমতো লিখবেন। আপাতত [এরর হ্যান্ডলিং](/docs/axum/error-handling) পেজ থেকে `src/error.rs` বানান, অথবা চ্যাপ্টার ২ থেকে কপি করুন।
+
+## অ্যাপ বানান
+
+```rust title="src/lib.rs"
+pub mod auth;
+pub mod config;
+pub mod entities;
+pub mod error;
+pub mod extract;
+pub mod routes;
+pub mod state;
+
+use std::time::Duration;
+
+use axum::{Router, http::StatusCode};
+use tower_http::{cors::CorsLayer, timeout::TimeoutLayer, trace::TraceLayer};
+
+use crate::state::AppState;
+
+/// Build the application: routes + middleware + state.
+pub fn app(state: AppState) -> Router {
+    routes::router()
+        .layer(TraceLayer::new_for_http())
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(10),
+        ))
+        .layer(CorsLayer::permissive()) // tighten this in production
+        .with_state(state)
+}
+```
+
+<Callout type="tip" title="ধাপে ধাপে বানাচ্ছেন?">
+`lib.rs` এমন কিছু module ঘোষণা করে যেগুলো আপনি চ্যাপ্টার ২ ও ৩-এ লিখবেন (`auth`, `entities`, `extract`)। সেখানে না পৌঁছানো পর্যন্ত লাইনগুলো comment করে রাখুন, তাহলে প্রতিটি ধাপে প্রজেক্ট কম্পাইল হবে।
+</Callout>
+
+## main.rs
+
+```rust title="src/main.rs"
+use std::time::Duration;
+
+use blog_api::{app, config::Config, state::AppState};
+use migration::{Migrator, MigratorTrait};
+use sea_orm::{ConnectOptions, Database};
+use tokio::net::TcpListener;
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let config = Config::from_env()?;
+
+    // Structured logging, controlled by RUST_LOG.
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
+    // Connection pool settings.
+    let mut opts = ConnectOptions::new(&config.database_url);
+    opts.max_connections(20)
+        .min_connections(2)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(opts).await?;
+
+    // Apply pending migrations on boot (fine for single-instance deploys).
+    Migrator::up(&db, None).await?;
+
+    let addr = config.app_addr.clone();
+    let app = app(AppState { db, config });
+
+    let listener = TcpListener::bind(&addr).await?;
+    tracing::info!("listening on {addr}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+/// Finish in-flight requests on Ctrl+C or SIGTERM (systemd, Docker, Kubernetes).
+async fn shutdown_signal() {
+    let ctrl_c = async { tokio::signal::ctrl_c().await.expect("install Ctrl+C handler") };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! { _ = ctrl_c => {}, _ = terminate => {} }
+    tracing::info!("shutting down");
+}
+```
+
+`main` রিটার্ন করে `anyhow::Result<()>`, তাই যেকোনো স্টার্টআপ এররে `?` কাজ করে, আর config না থাকলে বা ডাটাবেস বন্ধ থাকলে পড়ার মতো মেসেজ দেখায়।
+
+## চেকপয়েন্ট
+
+```bash
+cargo run
+curl localhost:3000/health   # {"status":"ok"}
+```
+
+এরপর টেবিলগুলোকে SeaORM entity হিসেবে মডেল করুন এবং CRUD endpoint বানান [চ্যাপ্টার ২](/docs/tutorial/crud)-এ।

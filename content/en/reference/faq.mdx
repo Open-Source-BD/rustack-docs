@@ -1,0 +1,101 @@
+---
+title: FAQ & Troubleshooting
+description: Fixes for the errors people hit most often with Rust, Axum 0.8, SeaORM 2.0 and PostgreSQL, plus answers to common "should I…?" questions.
+level: beginner
+---
+
+## Compile errors
+
+### "the trait `Handler<_, _>` is not implemented"
+
+Your handler has an argument that isn't an extractor, more than one body extractor, a body extractor that isn't last, or a return type that isn't `IntoResponse`. Add `#[axum::debug_handler]` (feature `macros`) above the function; the error will point to the exact problem. See [Extractors](/docs/axum/extractors#the-ordering-rule).
+
+### "no method named `filter` / `all` / `insert` found"
+
+The method comes from a trait that isn't imported. Add the trait the compiler suggests, usually one of `QueryFilter`, `EntityTrait`, `ActiveModelTrait`, `PaginatorTrait`, `QueryOrder`, `QuerySelect`, `ExprTrait` or `EntityLoaderTrait`. The [cheatsheet](/docs/reference/cheatsheet#common-traits-to-import) has the full `use` line.
+
+### "future cannot be sent between threads safely"
+
+Something that isn't `Send` (a `std::sync::MutexGuard`, an `Rc`, a `RefCell` borrow) is held across an `.await`. Drop it before awaiting, or use `tokio::sync::Mutex`. See [Async & Tokio](/docs/rust/async-tokio#send--static-the-error-you-will-meet).
+
+### "the trait bound `X: ColumnTrait` is not satisfied" on `.column()` / `.group_by()`
+
+Use the `Column` enum (`post::Column::Title`) for column identifiers, and `COLUMN` (`post::COLUMN.title`) in filter expressions. See [Advanced Queries](/docs/sea-orm/advanced-queries#tuples).
+
+### "expected `&EncodingKey`, found `&Result<EncodingKey, Error>`"
+
+`jsonwebtoken` 12 made `EncodingKey::from_secret` / `DecodingKey::from_secret` return `Result`. Add `?`. Also enable one crypto backend feature: `rust_crypto` or `aws_lc_rs`.
+
+### Linker errors (`cc` not found, `-lssl`)
+
+Install build tools: `sudo apt install build-essential pkg-config libssl-dev`. With the `*-rustls` features used in these docs, OpenSSL isn't needed for the database driver.
+
+## Runtime errors
+
+### Panic: "Path segments must not start with `:`"
+
+Axum 0.8 changed the path syntax: use `/users/{id}` instead of `/users/:id`, and `{*rest}` instead of `*rest`.
+
+### `Connection refused` / `ConnectionAcquire` on startup
+
+- Is PostgreSQL running? `docker compose ps`
+- Is `DATABASE_URL` correct, and loaded (is `.env` in the directory you run from)?
+- Inside Docker, `localhost` means the container itself. Use the compose service name (`db:5432`).
+
+### Requests hang, then `ConnectionAcquire(Timeout)`
+
+The connection pool is exhausted. Look for long transactions, slow queries, or requests holding a transaction while waiting on something else. See [Performance](/docs/postgres/performance#connection-pooling).
+
+### `relation "users" does not exist`
+
+Migrations haven't run against this database: `sea-orm-cli migrate status`, then `migrate up`.
+
+### 415 Unsupported Media Type on a JSON endpoint
+
+The client didn't send `Content-Type: application/json`. `Json<T>` requires it.
+
+### 422 with a serde message
+
+The JSON is valid, but doesn't match your struct (missing field, wrong type). Make optional fields `Option<T>` or add `#[serde(default)]`.
+
+### CORS errors in the browser
+
+The API needs a `CorsLayer` that allows your frontend's origin, methods and headers (including `authorization`). Preflight `OPTIONS` requests must reach the layer, so add it with `.layer()` on the router, not `.route_layer()`.
+
+## "Should I…?" questions
+
+### Axum or Actix Web?
+
+Both are production-grade and fast. Axum integrates directly with Tokio, Tower and Hyper, has a smaller API surface, and uses plain functions with extractors. These docs choose Axum for its ecosystem fit and ergonomics.
+
+### SeaORM, Diesel or SQLx?
+
+| | SeaORM | Diesel | SQLx |
+| --- | --- | --- | --- |
+| Style | Async ORM, dynamic queries | Sync-first ORM, compile-time checked DSL | Raw SQL, compile-time checked against a DB |
+| Relations & loaders | ✅ built in | Manual | Manual |
+| Migrations | Rust code | SQL files | SQL files |
+| Best for | CRUD-heavy APIs, admin panels, dynamic filters | Maximum compile-time guarantees | Teams who want to write SQL |
+
+SeaORM is built on SQLx, so you can drop to raw SQL whenever you need to.
+
+### Should I return entities directly as JSON?
+
+No. Map to response DTOs so you never leak columns (like `password_hash`) and schema changes don't break clients. See [Entities](/docs/sea-orm/entities#keep-entities-out-of-your-api).
+
+### Run migrations on startup or separately?
+
+On startup is fine for a single instance. With multiple instances or rolling deploys, run them as a separate step first. See [Deployment](/docs/production/deployment#migrations-in-a-deploy).
+
+### Why are my compile times slow?
+
+- Use `cargo check` while editing; build only to run.
+- Use `cargo watch -x check`.
+- Install a faster linker (`mold` on Linux) and set it in `.cargo/config.toml`.
+- Split big crates into a workspace so only changed crates recompile.
+
+## Still stuck?
+
+- Ask in the [Tokio Discord](https://discord.gg/tokio) (`#axum`) or the [SeaQL Discord](https://discord.com/invite/uCPdDXzbdv).
+- Search [users.rust-lang.org](https://users.rust-lang.org).
+- Open an issue or suggest an edit to this page with the link at the bottom.

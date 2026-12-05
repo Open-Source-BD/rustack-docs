@@ -1,0 +1,217 @@
+---
+title: কনফিগ ও লগিং
+description: Twelve-factor কনফিগারেশন, tracing দিয়ে স্ট্রাকচার্ড JSON লগ, প্রতিটি লগ লাইনে request ID, আর Grafana ড্যাশবোর্ডের জন্য Prometheus metrics।
+level: intermediate
+prerequisites:
+  - মিডলওয়্যার
+---
+
+## কনফিগারেশন
+
+Twelve-factor নিয়ম মেনে চলুন: **config আসে environment থেকে**, সব environment-এ কোড একই থাকে।
+
+- ডেভেলপমেন্ট: `dotenvy` দিয়ে লোড করা একটি `.env` ফাইল (কখনো commit নয়)।
+- প্রোডাকশন: systemd, Docker, Kubernetes বা আপনার secret manager থেকে আসল environment variable।
+- **স্টার্টআপে একবারই** সব পড়ে একটি টাইপড `Config`-এ রাখুন, আর কিছু না থাকলে সাথে সাথে ফেইল করুন:
+
+```rust title="src/config.rs"
+use anyhow::Context;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub database_url: String,
+    pub jwt_secret: String,
+    pub app_addr: String,
+}
+
+impl Config {
+    pub fn from_env() -> anyhow::Result<Self> {
+        dotenvy::dotenv().ok();
+        Ok(Self {
+            database_url: std::env::var("DATABASE_URL").context("DATABASE_URL must be set")?,
+            jwt_secret: std::env::var("JWT_SECRET").context("JWT_SECRET must be set")?,
+            app_addr: std::env::var("APP_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string()),
+        })
+    }
+}
+```
+
+<Callout type="tip" title="বড় কনফিগ">
+সেটিং অনেক হলে `figment` বা `config` crate ফাইল আর env var স্তরে স্তরে সাজিয়ে serde দিয়ে nested struct-এ deserialize করতে পারে। যেভাবেই হোক, secret রাখুন env var বা secret manager-এ।
+</Callout>
+
+<Callout type="warning" title="Secret লগ করবেন না">
+`Config`-এ `#[derive(Debug)]` থাকলে কখনো `tracing::info!("{config:?}")` করলে `jwt_secret` আর ডাটাবেস password প্রিন্ট হয়ে যাবে। Secret লুকাতে `Debug` নিজে implement করুন, অথবা `secrecy::SecretString`-এর মতো টাইপে মুড়ে দিন।
+</Callout>
+
+## tracing দিয়ে স্ট্রাকচার্ড লগিং
+
+Async Rust-এ logging/instrumentation-এর স্ট্যান্ডার্ড লাইব্রেরি হলো `tracing`। ফরম্যাট করা স্ট্রিং নয়, **ফিল্ডসহ event** লগ করুন, যাতে লগ সার্চ করা যায়:
+
+```rust
+tracing::info!(user_id = user.id, "user registered");
+tracing::warn!(error = %e, post_id = id, "failed to send notification");
+```
+
+| লেভেল | কখন |
+| --- | --- |
+| `error!` | কিছু ফেইল করেছে এবং মনোযোগ দরকার (500, ব্যর্থ job) |
+| `warn!` | অপ্রত্যাশিত কিন্তু সামলানো গেছে (retry, দুর্বল dependency) |
+| `info!` | গুরুত্বপূর্ণ বিজনেস event, startup/shutdown |
+| `debug!` | সমস্যা সমাধানের বিস্তারিত (প্রোডাকশনে বন্ধ) |
+| `trace!` | খুব বিস্তারিত ভেতরের তথ্য |
+
+### ডেভে মানুষের পড়ার মতো, প্রোডাকশনে JSON
+
+```rust title="src/telemetry.rs"
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+
+pub fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,tower_http=info".into());
+    let json = std::env::var("LOG_FORMAT").as_deref() == Ok("json");
+
+    let registry = tracing_subscriber::registry().with(filter);
+    if json {
+        registry.with(tracing_subscriber::fmt::layer().json().flatten_event(true)).init();
+    } else {
+        registry.with(tracing_subscriber::fmt::layer()).init();
+    }
+}
+```
+
+```toml title="Cargo.toml"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+```
+
+`RUST_LOG` প্রতি crate/module-এর verbosity নিয়ন্ত্রণ করে:
+
+```bash
+RUST_LOG=info                                   # everything at info
+RUST_LOG=blog_api=debug,tower_http=info,sqlx=warn
+```
+
+## প্রতিটি লগ লাইনে Request ID
+
+প্রতিটি request-কে একটি id দিন, tracing span-এ রাখুন, আর ক্লায়েন্টকে ফেরত দিন। কোনো ইউজার এরর রিপোর্ট করলে তিনি id পাঠাবেন, আর আপনি সংশ্লিষ্ট প্রতিটি লগ লাইন খুঁজে পাবেন।
+
+```rust title="src/lib.rs"
+use axum::{extract::Request, http::HeaderName};
+use tower::ServiceBuilder;
+use tower_http::{
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+    trace::TraceLayer,
+};
+
+let x_request_id = HeaderName::from_static("x-request-id");
+
+let app = Router::new()
+    // ...routes...
+    .layer(
+        ServiceBuilder::new()
+            .layer(SetRequestIdLayer::new(x_request_id.clone(), MakeRequestUuid))
+            .layer(TraceLayer::new_for_http().make_span_with(|req: &Request| {
+                let request_id = req
+                    .headers()
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-");
+                tracing::info_span!("http", method = %req.method(), uri = %req.uri(), request_id)
+            }))
+            .layer(PropagateRequestIdLayer::new(x_request_id)),
+    );
+```
+
+এখন handler-এর ভেতরের প্রতিটি লগে span-এর ফিল্ডগুলো থাকবে:
+
+```json
+{"timestamp":"2026-12-05T07:14:21.945091Z","level":"INFO","message":"finished processing request","latency":"0 ms","status":200,"span":{"method":"GET","request_id":"9dbd3924-c3c4-4708-8506-2e749afa5219","uri":"/hello","name":"http"}}
+```
+
+এই JSON লাইনগুলো Loki, Elasticsearch বা CloudWatch-এ পাঠিয়ে `request_id` দিয়ে filter করুন।
+
+## Prometheus ও Grafana-র জন্য metrics
+
+লগ বলে **কী** ঘটেছে; metrics বলে **কতটা আর কত দ্রুত**। Prometheus exporter সহ `metrics` facade ব্যবহার করুন:
+
+```toml title="Cargo.toml"
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
+```
+
+```rust title="src/telemetry.rs"
+use std::time::Instant;
+
+use axum::{extract::{MatchedPath, Request}, middleware::Next, response::Response};
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+
+pub fn init_metrics() -> PrometheusHandle {
+    // Explicit buckets => real Prometheus histograms (usable with histogram_quantile)
+    const BUCKETS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
+    PrometheusBuilder::new()
+        .set_buckets(BUCKETS)
+        .expect("valid buckets")
+        .install_recorder()
+        .expect("install Prometheus recorder")
+}
+
+/// Count requests and record latency, labelled by route pattern (not raw path).
+pub async fn track_metrics(req: Request, next: Next) -> Response {
+    let start = Instant::now();
+    let path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|| "unmatched".into());
+    let method = req.method().to_string();
+
+    let res = next.run(req).await;
+
+    let status = res.status().as_u16().to_string();
+    let labels = [("method", method), ("path", path), ("status", status)];
+    metrics::counter!("http_requests_total", &labels).increment(1);
+    metrics::histogram!("http_request_duration_seconds", &labels)
+        .record(start.elapsed().as_secs_f64());
+    res
+}
+```
+
+```rust title="src/main.rs"
+let handle = telemetry::init_metrics();
+
+let app = blog_api::app(state)
+    .route_layer(axum::middleware::from_fn(telemetry::track_metrics))
+    .route("/metrics", get(move || async move { handle.render() }));
+```
+
+<Callout type="warning" title="Label cardinality">
+Label দিন `MatchedPath` দিয়ে (`/api/posts/{id}`), **কখনো** কাঁচা URI দিয়ে নয় (`/api/posts/8812`)। প্রতিটি আলাদা label ভ্যালু একটি নতুন time series তৈরি করে, আর কাঁচা path Prometheus-এর মেমরি ফুলিয়ে দেবে।
+</Callout>
+
+<Callout type="note" title="/metrics সুরক্ষিত রাখুন">
+`/metrics` পাবলিকভাবে খুলে রাখবেন না। একটি internal পোর্টে bind করুন, Nginx-এ সীমিত করুন (`allow 10.0.0.0/8; deny all;`), অথবা আলাদা একটি listener থেকে সার্ভ করুন।
+</Callout>
+
+Scrape করুন:
+
+```yaml title="prometheus.yml"
+scrape_configs:
+  - job_name: blog-api
+    static_configs:
+      - targets: ["10.0.1.12:3000"]
+```
+
+কাজের Grafana প্যানেল (PromQL):
+
+```text
+# Requests per second by route
+sum by (path) (rate(http_requests_total[5m]))
+
+# p95 latency by route
+histogram_quantile(0.95, sum by (le, path) (rate(http_request_duration_seconds_bucket[5m])))
+
+# Error ratio
+sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))
+```
+
+পূর্ণ চিত্রের জন্য সাথে `node_exporter` (হোস্টের CPU/মেমরি) আর `postgres_exporter` (ডাটাবেস) যুক্ত করুন।

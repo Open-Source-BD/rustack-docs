@@ -1,0 +1,222 @@
+---
+title: Advanced Queries
+description: Partial models, tuples and aggregates, transactions and row locks, cursor pagination, streaming large result sets, and safe raw SQL with SeaORM 2.0.
+level: advanced
+prerequisites:
+  - CRUD Operations
+  - Relations
+---
+
+## Partial models
+
+Select only the columns you need. Less data over the wire, and you can't accidentally leak columns:
+
+```rust
+use sea_orm::DerivePartialModel;
+
+#[derive(Debug, DerivePartialModel)]
+#[sea_orm(entity = "article::Entity")]
+struct ArticleCard {
+    id: i32,
+    title: String,
+}
+
+// SELECT "id", "title" FROM "articles"
+let cards: Vec<ArticleCard> = article::Entity::find()
+    .into_partial_model()
+    .all(db)
+    .await?;
+```
+
+A partial model can include a related model with `#[sea_orm(nested)]`, combined with `.left_join(other::Entity)`.
+
+## Tuples
+
+For one-off projections:
+
+```rust
+let rows: Vec<(i32, String)> = article::Entity::find()
+    .select_only()
+    .column(article::Column::Id)
+    .column(article::Column::Title)
+    .into_tuple()
+    .all(db)
+    .await?;
+```
+
+<Callout type="note" title="COLUMN vs Column">
+Use the typed `COLUMN` constant in **expressions** (`filter`, `order_by`, `col_expr`). For APIs that take a column **identifier**, such as `.column()`, `.group_by()` and `.cursor_by()`, use the `Column` enum (`article::Column::Id`).
+</Callout>
+
+## Aggregates and GROUP BY
+
+```rust
+use sea_orm::FromQueryResult;
+
+#[derive(Debug, FromQueryResult)]
+struct StatusCount {
+    status: String,
+    total: i64,
+}
+
+// SELECT status, COUNT(id) AS total FROM articles GROUP BY status
+let counts: Vec<StatusCount> = article::Entity::find()
+    .select_only()
+    .column(article::Column::Status)
+    .column_as(article::COLUMN.id.count(), "total")
+    .group_by(article::Column::Status)
+    .into_model::<StatusCount>()
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="posts-per-author" />
+
+## Transactions
+
+Use a transaction whenever several writes must succeed or fail together.
+
+### begin / commit
+
+```rust
+use sea_orm::TransactionTrait;
+
+let txn = db.begin().await?;
+
+let order = order::ActiveModel { /* ... */ }.insert(&txn).await?;
+inventory::Entity::update_many()
+    .col_expr(inventory::COLUMN.stock, Expr::col(inventory::COLUMN.stock).sub(1))
+    .filter(inventory::COLUMN.product_id.eq(product_id))
+    .exec(&txn)
+    .await?;
+
+txn.commit().await?; // if we return early with `?`, txn is dropped → ROLLBACK
+```
+
+<PlaygroundLink example="transaction" />
+
+Every query method accepts either `&DatabaseConnection` or `&DatabaseTransaction`, so the same code works inside and outside a transaction. Write helpers that take `db: &impl ConnectionTrait` to support both.
+
+### Closure style
+
+```rust
+use sea_orm::{TransactionError, TransactionTrait};
+
+let result: Result<i32, TransactionError<DbErr>> = db
+    .transaction::<_, i32, DbErr>(|txn| {
+        Box::pin(async move {
+            let tag = tag::ActiveModel { name: Set("x".into()), ..Default::default() }
+                .insert(txn)
+                .await?;
+            Ok(tag.id) // Ok → COMMIT, Err → ROLLBACK
+        })
+    })
+    .await;
+```
+
+### Row locks
+
+Prevent two requests from modifying the same row at once (e.g. a wallet balance):
+
+```rust
+let txn = db.begin().await?;
+// SELECT … FOR UPDATE: other transactions wait until we commit
+let wallet = wallet::Entity::find_by_id(id).lock_exclusive().one(&txn).await?;
+// ...check balance, update...
+txn.commit().await?;
+```
+
+`lock_shared()` gives `FOR SHARE`. Keep locked transactions short.
+
+<Callout type="warning" title="Don't hold transactions across slow work">
+A transaction holds a pool connection (and maybe locks) until it ends. Never call an external API or do heavy CPU work inside one. Fetch/compute first, then open the transaction for the writes.
+</Callout>
+
+## Cursor pagination
+
+Offset pagination (`LIMIT 20 OFFSET 100000`) makes Postgres read and discard 100 000 rows. Cursor (keyset) pagination jumps straight to the right place using an index:
+
+```rust
+use sea_orm::CursorTrait;
+
+// WHERE id > 100 ORDER BY id LIMIT 20
+let page = article::Entity::find()
+    .cursor_by(article::Column::Id)
+    .after(100)   // the last id the client saw
+    .first(20)
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="cursor" />
+
+Return the last `id` as `next_cursor` in your API response. Trade-off: no "jump to page 57", which is fine for feeds and infinite scroll.
+
+## Streaming large results
+
+`.all()` loads every row into memory. For exports and batch jobs, stream instead:
+
+```rust
+use futures_util::TryStreamExt;
+
+let mut stream = article::Entity::find().stream(db).await?;
+while let Some(row) = stream.try_next().await? {
+    // process one row at a time
+}
+```
+
+## Raw SQL, safely
+
+For queries the builder can't express (CTEs, window functions, full-text search), use the `raw_sql!` macro. Interpolated values become **bound parameters**, not string concatenation:
+
+```rust
+use sea_orm::raw_sql;
+
+let min_views = 10;
+let popular: Vec<article::Model> = article::Entity::find()
+    .from_raw_sql(raw_sql!(
+        Postgres,
+        r#"SELECT * FROM "articles" WHERE "views" > {min_views}"#
+    ))
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="top-post-per-author" />
+
+`{..ids}` expands a list for `IN (…)`.
+
+Into a custom struct:
+
+```rust
+use sea_orm::{DbBackend, FromQueryResult, Statement};
+
+#[derive(FromQueryResult)]
+struct Total {
+    total: i64,
+}
+
+let stmt = Statement::from_sql_and_values(
+    DbBackend::Postgres,
+    r#"SELECT COUNT(*) AS total FROM "articles" WHERE "views" > $1"#,
+    [10i64.into()],
+);
+let total = Total::find_by_statement(stmt).one(db).await?;
+```
+
+<Callout type="danger" title="Never format! user input into SQL">
+`format!("… WHERE name = '{name}'")` is an SQL injection. Always use `raw_sql!` interpolation or `$1` placeholders with values.
+</Callout>
+
+## Concurrency patterns
+
+Run independent queries concurrently:
+
+```rust
+let (users, total) = tokio::try_join!(
+    user::Entity::find().limit(10).all(db),
+    user::Entity::find().count(db),
+)?;
+```
+
+Each future borrows its own pool connection, so this needs at least two free connections.

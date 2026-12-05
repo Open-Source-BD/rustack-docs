@@ -1,0 +1,262 @@
+---
+title: Connection & Migrations
+description: Configure the SeaORM connection pool, then create, run, roll back and evolve your PostgreSQL schema with sea-orm-migration and sea-orm-cli.
+level: beginner
+prerequisites:
+  - Installation (PostgreSQL running, sea-orm-cli installed)
+---
+
+## Installing SeaORM
+
+```toml title="Cargo.toml"
+[dependencies]
+sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
+```
+
+| Feature | Meaning |
+| --- | --- |
+| `sqlx-postgres` | Use the PostgreSQL driver (also: `sqlx-mysql`, `sqlx-sqlite`) |
+| `runtime-tokio-rustls` | Tokio runtime + pure-Rust TLS. Use `runtime-tokio-native-tls` to use the OS's OpenSSL instead |
+| *(default)* `macros`, `with-chrono`, `with-json`, `with-uuid`, `with-rust_decimal`, `with-time` | Derive macros and type support, enabled by default |
+
+## Connecting
+
+`Database::connect` returns a `DatabaseConnection`, which is a **connection pool**. Create it once at startup and share it (see [Shared State](/docs/axum/state)).
+
+```rust
+use std::time::Duration;
+use sea_orm::{ConnectOptions, Database};
+
+let mut opt = ConnectOptions::new("postgres://postgres:postgres@localhost:5432/blog");
+opt.max_connections(20)
+    .min_connections(2)
+    .connect_timeout(Duration::from_secs(5))
+    .acquire_timeout(Duration::from_secs(5))   // waiting for a free connection
+    .idle_timeout(Duration::from_secs(600))
+    .max_lifetime(Duration::from_secs(1800))
+    .sqlx_logging(true)                          // log every SQL statement
+    .sqlx_logging_level(tracing::log::LevelFilter::Debug);
+
+let db = Database::connect(opt).await?;
+```
+
+<Callout type="tip" title="How many connections?">
+Start with `max_connections` around 2–4× your CPU cores, and keep the total across all app instances below PostgreSQL's `max_connections` (default 100). More connections are not faster: Postgres slows down when too many queries compete. See [Performance](/docs/postgres/performance#connection-pooling).
+</Callout>
+
+`db.ping().await` checks the database is reachable. The tutorial's `/health` endpoint uses it.
+
+## Two workflows
+
+<Compare>
+<div>
+
+**Schema-first (migrations)**: recommended for production
+
+1. Write a migration (Rust code that changes the schema)
+2. Apply it with `sea-orm-cli migrate up`
+3. Generate or update entities to match
+
+Like `prisma migrate` or TypeORM migrations. Every schema change is versioned and reviewable.
+
+</div>
+<div>
+
+**Entity-first (new in 2.0)**: great for prototyping
+
+1. Edit your entity structs
+2. Call `db.get_schema_registry("my_crate::entities::*").sync(db)`
+3. SeaORM creates missing tables, columns, unique keys and foreign keys
+
+Like `prisma db push` or TypeORM `synchronize: true`. Needs the `entity-registry` and `schema-sync` features.
+
+</div>
+</Compare>
+
+<Callout type="warning" title="Don't use schema sync on a production database">
+Sync only **adds** things; it won't rename, drop or migrate data, and changes aren't reviewed or versioned. Use migrations for anything users depend on.
+</Callout>
+
+## Setting up migrations
+
+```bash
+sea-orm-cli migrate init        # creates ./migration
+```
+
+```text
+migration/
+├── Cargo.toml
+├── README.md
+└── src/
+    ├── lib.rs                  # Migrator: the ordered list
+    ├── m20220101_000001_create_table.rs   # example, replace it
+    └── main.rs                 # CLI entry point
+```
+
+Add the crate to your workspace and app dependencies (see [Project Structure](/docs/project-structure#why-a-separate-migration-crate)).
+
+## Writing a migration
+
+```bash
+sea-orm-cli migrate generate create_users
+```
+
+This creates `migration/src/mYYYYMMDD_HHMMSS_create_users.rs` and registers it in `lib.rs`. Fill in `up` and `down`:
+
+```rust title="migration/src/m20260101_000001_create_users.rs"
+use sea_orm_migration::{prelude::*, schema::*};
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .create_table(
+                Table::create()
+                    .table(Users::Table)
+                    .if_not_exists()
+                    .col(pk_auto(Users::Id))
+                    .col(string_uniq(Users::Email))
+                    .col(string(Users::Name))
+                    .col(string(Users::PasswordHash))
+                    .col(timestamp_with_time_zone_default_now(Users::CreatedAt))
+                    .to_owned(),
+            )
+            .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(Users::Table).to_owned())
+            .await
+    }
+}
+
+#[derive(DeriveIden)]
+pub enum Users {
+    Table,
+    Id,
+    Email,
+    Name,
+    PasswordHash,
+    CreatedAt,
+}
+```
+
+### Schema helpers
+
+`sea_orm_migration::schema::*` gives short, readable column builders. Columns are `NOT NULL` unless the name ends in `_null`:
+
+| Helper | Column |
+| --- | --- |
+| `pk_auto(c)` / `big_pk_auto(c)` | `integer` / `bigint` identity primary key |
+| `pk_uuid(c)` | `uuid` primary key |
+| `string(c)`, `string_null(c)`, `string_uniq(c)` | `varchar` |
+| `string_len(c, 100)` | `varchar(100)` |
+| `text(c)` | `text` |
+| `integer(c)`, `big_integer(c)` | `integer`, `bigint` |
+| `boolean(c)` | `boolean` |
+| `decimal_len(c, 12, 2)` | `numeric(12, 2)` (money) |
+| `json_binary(c)` | `jsonb` |
+| `uuid(c)` | `uuid` |
+| `timestamp_with_time_zone(c)` | `timestamptz` |
+| `timestamp_with_time_zone_default_now(c)` | `timestamptz NOT NULL DEFAULT now()` |
+
+Chain modifiers on any of them: `.default(false)`, `.unique_key()`, `.null()`.
+
+<Callout type="note" title="Identity columns">
+In SeaORM 2, PostgreSQL auto-increment keys use `GENERATED BY DEFAULT AS IDENTITY` instead of `serial`. That's the modern Postgres recommendation. If you need the old behavior, enable the `postgres-use-serial-pk` feature.
+</Callout>
+
+## Changing an existing table
+
+Never edit a migration that has already run in a shared environment. Add a new one:
+
+```bash
+sea-orm-cli migrate generate add_slug_to_posts
+```
+
+```rust title="migration/src/m20260215_000001_add_slug_to_posts.rs"
+async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+    manager
+        .alter_table(
+            Table::alter()
+                .table(Posts::Table)
+                .add_column(string_null(Posts::Slug))
+                .to_owned(),
+        )
+        .await?;
+    manager
+        .create_index(
+            Index::create()
+                .name("idx_posts_slug")
+                .table(Posts::Table)
+                .col(Posts::Slug)
+                .unique()
+                .to_owned(),
+        )
+        .await
+}
+
+async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+    manager
+        .alter_table(Table::alter().table(Posts::Table).drop_column(Posts::Slug).to_owned())
+        .await
+}
+```
+
+<Callout type="tip" title="Adding a NOT NULL column to a table with data">
+Do it in steps: add the column as nullable, backfill it (in the same or a later migration), then alter it to `NOT NULL`. Adding a `NOT NULL` column without a default fails if the table has rows.
+</Callout>
+
+## Running migrations
+
+All commands read `DATABASE_URL` (from the environment or `.env`):
+
+| Command | What it does |
+| --- | --- |
+| `sea-orm-cli migrate up` | Apply all pending migrations |
+| `sea-orm-cli migrate up -n 1` | Apply the next one only |
+| `sea-orm-cli migrate down` | Roll back the last applied migration |
+| `sea-orm-cli migrate status` | List applied / pending migrations |
+| `sea-orm-cli migrate fresh` | **Drop all tables**, then apply everything |
+| `sea-orm-cli migrate refresh` | Roll back all, then apply all |
+| `sea-orm-cli migrate reset` | Roll back all |
+
+Without the CLI installed, run the migration crate directly: `cargo run -p migration -- up`.
+
+Applied migrations are recorded in the `seaql_migrations` table.
+
+### Running on startup
+
+```rust title="src/main.rs"
+use migration::{Migrator, MigratorTrait};
+
+Migrator::up(&db, None).await?;
+```
+
+This is convenient for single-instance deployments. With several instances starting at once, run migrations as a separate deploy step instead (see [Deployment](/docs/production/deployment)).
+
+<Callout type="note" title="Transactions">
+On PostgreSQL each migration runs inside a transaction by default, so a failing migration leaves no half-applied schema. Override with `fn use_transaction(&self) -> Option<bool>`, e.g. for `CREATE INDEX CONCURRENTLY`, which can't run in a transaction.
+</Callout>
+
+## Seeding data
+
+Seed data is just another migration that inserts rows:
+
+```rust
+async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+    let insert = Query::insert()
+        .into_table(Tags::Table)
+        .columns([Tags::Name])
+        .values_panic(["rust".into()])
+        .values_panic(["axum".into()])
+        .to_owned();
+    manager.exec_stmt(insert).await
+}
+```
+
+For development-only fake data, prefer a separate binary (`src/bin/seed.rs`) so production never runs it.

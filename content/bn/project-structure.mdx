@@ -1,0 +1,129 @@
+---
+title: প্রজেক্ট স্ট্রাকচার
+description: টিউটোরিয়ালের Blog API কীভাবে একটি Cargo workspace-এ সাজানো — একটি library crate, একটি binary, একটি migration crate ও integration test সহ।
+level: beginner
+---
+
+## লেআউট
+
+টিউটোরিয়ালে আপনি যে Blog API বানাবেন তার কাঠামো এটা। এটা কাঠামো না বদলেই উইকেন্ড প্রজেক্ট থেকে টিম কোডবেস পর্যন্ত স্কেল করে।
+
+```text
+blog-api/
+├── Cargo.toml              # workspace + app manifest
+├── .env                    # local config (never commit)
+├── .env.example            # documented config (commit this)
+├── Dockerfile
+├── migration/              # separate crate: schema migrations
+│   ├── Cargo.toml
+│   └── src/
+│       ├── lib.rs          # the Migrator: list of migrations
+│       ├── main.rs         # CLI: `cargo run -p migration -- up`
+│       ├── m20260101_000001_create_users.rs
+│       └── m20260101_000002_create_posts.rs
+├── src/
+│   ├── main.rs             # startup: config, logging, DB pool, serve
+│   ├── lib.rs              # builds the Router; used by main and tests
+│   ├── config.rs           # env vars -> Config struct
+│   ├── state.rs            # AppState shared by handlers
+│   ├── error.rs            # AppError -> HTTP responses
+│   ├── extract.rs          # custom extractors (ValidatedJson)
+│   ├── entities/           # SeaORM entities (one file per table)
+│   │   ├── mod.rs
+│   │   ├── user.rs
+│   │   └── post.rs
+│   ├── auth/               # password hashing, JWT, AuthUser extractor
+│   └── routes/             # HTTP handlers grouped by feature
+│       ├── mod.rs          # mounts every sub-router
+│       ├── health.rs
+│       ├── auth.rs
+│       └── posts.rs
+└── tests/
+    └── api.rs              # integration tests against the real router
+```
+
+## Library আর binary আলাদা কেন?
+
+`src/lib.rs` এমন একটি ফাংশন দেয় যা পুরো অ্যাপ বানায়:
+
+```rust title="src/lib.rs"
+pub fn app(state: AppState) -> Router {
+    routes::router()
+        // ...middleware layers...
+        .with_state(state)
+}
+```
+
+`src/main.rs` খুব ছোট: config পড়ে, ডাটাবেসে কানেক্ট করে, তারপর `app(...)` কল করে। `tests/`-এর integration test-গুলো **একই** `app(...)` ফাংশন কল করে, তাই প্রোডাকশনে যা চলে ঠিক সেটাই টেস্ট হয়। NestJS একই কাজ করে `Test.createTestingModule` দিয়ে; এখানে এটা শুধুই একটা ফাংশন।
+
+## Migration crate আলাদা কেন? \{#why-a-separate-migration-crate}
+
+`sea-orm-cli migrate init` এই লেআউটই তৈরি করে এবং SeaORM-এর ডকস এটাই সুপারিশ করে:
+
+- Migration আলাদাভাবে কম্পাইল হয় এবং CLI হিসেবে চালানো যায় (`up`, `down`, `status`, `fresh`)।
+- অ্যাপ চালু হওয়ার সময়ও `Migrator::up(&db, None)` দিয়ে চালানো যায়।
+- আলাদা রাখলে migration বদলালে পুরো অ্যাপ রিকম্পাইল হয় না।
+
+রুট `Cargo.toml` একটি **workspace** ঘোষণা করে, যাতে দুটো crate একই `target/` ফোল্ডার আর একই `Cargo.lock` শেয়ার করে:
+
+```toml title="Cargo.toml"
+[workspace]
+members = [".", "migration"]
+
+[package]
+name = "blog-api"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+migration = { path = "migration" }
+# ...
+```
+
+## লেয়ার নয়, ফিচার অনুযায়ী সাজান
+
+`routes/`-এর ভেতরে প্রতিটি ফাইল একটি ফিচারের মালিক: তার request/response টাইপ (DTO), তার handler আর তার sub-router। তুলনা করুন:
+
+<Compare>
+<div>
+
+**লেয়ার অনুযায়ী** (নেভিগেট করা কঠিন)
+
+```text
+src/
+├── controllers/posts.rs
+├── dtos/posts.rs
+├── services/posts.rs
+└── repositories/posts.rs
+```
+
+</div>
+<div>
+
+**ফিচার অনুযায়ী** (এখানে যা ব্যবহার করা হয়েছে)
+
+```text
+src/routes/
+├── posts.rs    # DTOs + handlers + router
+├── auth.rs
+└── health.rs
+```
+
+</div>
+</Compare>
+
+কোনো ফিচার বড় হলে ফাইলটাকে ফোল্ডারে পরিণত করুন (`routes/posts/mod.rs`, `routes/posts/service.rs`), অ্যাপের বাকি অংশ না ছুঁয়েই।
+
+<Callout type="note" title="Service layer কোথায়?">
+ছোট API-তে handler সরাসরি SeaORM কল করতে পারে। একই বিজনেস লজিক একাধিক handler-এ লাগলে, অথবা HTTP ছাড়া লজিক unit-test করতে চাইলে, তখন একটি service মডিউল যোগ করুন। যে লেয়ার এখনও দরকার নেই, সেটা দিয়ে শুরু করবেন না।
+</Callout>
+
+## নামকরণের নিয়ম
+
+| জিনিস | নিয়ম | উদাহরণ |
+| --- | --- | --- |
+| ফাইল, মডিউল, ফাংশন | `snake_case` | `find_owned`, `routes/posts.rs` |
+| টাইপ, trait, enum | `PascalCase` | `AppState`, `CreatePost` |
+| Constant | `SCREAMING_SNAKE_CASE` | `MAX_PAGE_SIZE` |
+| ডাটাবেস টেবিল | বহুবচন `snake_case` | `users`, `posts` |
+| Migration | `mYYYYMMDD_HHMMSS_description` | `m20260101_000001_create_users` |

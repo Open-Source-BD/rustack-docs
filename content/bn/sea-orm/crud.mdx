@@ -1,0 +1,269 @@
+---
+title: CRUD অপারেশন
+description: SeaORM 2.0 দিয়ে insert, select, filter, sort, paginate, update, upsert ও delete — ActiveModel-এর state আর জেনারেটেড SQL কীভাবে দেখবেন তাও।
+level: beginner
+prerequisites:
+  - Entity
+---
+
+উদাহরণগুলোতে একটি `articles` entity ব্যবহার করা হয়েছে, যাতে আছে `id`, `title`, `status` (enum), `views`, `summary` (nullable), `metadata` (jsonb) আর `created_at`। এই trait-গুলো scope-এ আনুন:
+
+```rust
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, Condition, EntityTrait, ExprTrait, IntoActiveModel,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+};
+```
+
+## এক টেবিলে ActiveModel
+
+পড়লে পাবেন একটি `Model`। লেখা হয় `ActiveModel`-এর মাধ্যমে, যেখানে প্রতিটি ফিল্ডের একটি state থাকে:
+
+| State | অর্থ | SQL-এ |
+| --- | --- | --- |
+| `Set(v)` | আপনি বদলেছেন | `INSERT` / `UPDATE`-এ থাকে |
+| `Unchanged(v)` | DB থেকে লোড, বদলানো হয়নি | `UPDATE`-এ বাদ পড়ে |
+| `NotSet` | কোনো ভ্যালু নেই | বাদ পড়ে (DB default প্রযোজ্য) |
+
+এ কারণেই SeaORM শুধু আপনার ছোঁয়া কলামগুলো আপডেট করে, ফলে দুটি request আলাদা ফিল্ড এডিট করলেও কোনো আপডেট হারায় না।
+
+## তৈরি (Create)
+
+```rust
+let article = article::ActiveModel {
+    title: Set("Hello".into()),
+    status: Set(Status::Draft),
+    views: Set(0),
+    metadata: Set(serde_json::json!({ "lang": "en" })),
+    ..Default::default() // id and created_at: NotSet → DB defaults
+};
+let saved: article::Model = article.insert(db).await?; // INSERT … RETURNING *
+```
+
+এক statement-এ অনেক row:
+
+```rust
+let rows = ["A", "B"].map(|t| article::ActiveModel {
+    title: Set(t.into()),
+    status: Set(Status::Draft),
+    views: Set(0),
+    metadata: Set(serde_json::json!({})),
+    ..Default::default()
+});
+article::Entity::insert_many(rows).exec(db).await?;
+```
+
+### Builder API (2.0)
+
+Dense entity ফরম্যাট একটি fluent builder-ও তৈরি করে:
+
+```rust
+let post = post::ActiveModel::builder()
+    .set_author_id(1)
+    .set_title("Built with builder")
+    .set_body("…")
+    .set_published(false)
+    .insert(db)
+    .await?;
+```
+
+এর আসল শক্তি **nested** insert-এ: profile আর post সহ একজন ইউজার এক কলে, সঠিক ক্রমে insert হয় (দেখুন [রিলেশন](/docs/sea-orm/relations#nested-inserts))।
+
+## পড়া (Read)
+
+```rust
+// All rows
+let all: Vec<article::Model> = article::Entity::find().all(db).await?;
+
+// By primary key → Option<Model>
+let one: Option<article::Model> = article::Entity::find_by_id(1).one(db).await?;
+
+// Filter, sort, limit
+let drafts = article::Entity::find()
+    .filter(article::COLUMN.status.eq(Status::Draft))
+    .filter(article::COLUMN.views.gte(100))      // chained filters are AND
+    .order_by_desc(article::COLUMN.created_at)
+    .limit(10)
+    .offset(20)
+    .all(db)
+    .await?;
+
+// Count
+let n: u64 = article::Entity::find()
+    .filter(article::COLUMN.status.eq(Status::Published))
+    .count(db)
+    .await?;
+```
+
+### Condition
+
+| Rust | SQL |
+| --- | --- |
+| `COLUMN.title.eq("x")` / `.ne("x")` | `= 'x'` / `<> 'x'` |
+| `.gt(1)` `.gte(1)` `.lt(1)` `.lte(1)` | `>` `>=` `<` `<=` |
+| `.between(1, 10)` | `BETWEEN 1 AND 10` |
+| `.is_in([1, 2, 3])` / `.is_not_in(..)` | `IN (1, 2, 3)` |
+| `.is_null()` / `.is_not_null()` | `IS NULL` |
+| `.contains("rust")` | `LIKE '%rust%'` (case-sensitive) |
+| `.starts_with("Ru")` / `.ends_with("st")` | `LIKE 'Ru%'` / `LIKE '%st'` |
+| `.ilike("%rust%")` | `ILIKE '%rust%'` (Postgres, case-insensitive) |
+
+**OR** condition-এর জন্য `Condition::any()`; **AND** গ্রুপের জন্য `Condition::all()`:
+
+```rust
+let rows = article::Entity::find()
+    .filter(
+        Condition::any()
+            .add(article::COLUMN.title.starts_with("Rust"))
+            .add(article::COLUMN.summary.is_null()),
+    )
+    .all(db)
+    .await?;
+```
+
+<PlaygroundLink example="conditions" />
+
+### ঐচ্ছিক filter
+
+ধাপে ধাপে query তৈরি করুন — ঐচ্ছিক parameter সহ সার্চ endpoint-এর জন্য একদম উপযুক্ত:
+
+```rust
+let mut query = post::Entity::find().filter(post::COLUMN.published.eq(true));
+
+if let Some(q) = params.q.filter(|q| !q.is_empty()) {
+    query = query.filter(post::COLUMN.title.ilike(format!("%{q}%")));
+}
+```
+
+## পেজিনেশন
+
+```rust
+let paginator = query.paginate(db, per_page);          // page size
+let counts = paginator.num_items_and_pages().await?;    // total rows + pages
+let items = paginator.fetch_page(page - 1).await?;      // 0-based page index
+```
+
+<PlaygroundLink example="pagination" />
+
+গভীর পেজে offset পেজিনেশন ধীর হয়ে যায়। Infinite scroll বা বড় টেবিলের জন্য cursor পেজিনেশন ব্যবহার করুন (দেখুন [অ্যাডভান্সড কুয়েরি](/docs/sea-orm/advanced-queries#cursor-pagination))।
+
+## আপডেট
+
+লোড করুন, রূপান্তর করুন, বদলান, save করুন:
+
+```rust
+let article = article::Entity::find_by_id(1).one(db).await?.ok_or(AppError::NotFound)?;
+
+let mut active = article.into_active_model(); // all fields Unchanged
+active.status = Set(Status::Published);       // only this becomes Set
+let updated: article::Model = active.update(db).await?;
+// UPDATE "articles" SET "status" = $1 WHERE "id" = $2 RETURNING …
+```
+
+Row লোড না করেই bulk আপডেট:
+
+```rust
+use sea_orm::sea_query::Expr;
+
+let res = article::Entity::update_many()
+    .col_expr(article::COLUMN.views, Expr::col(article::COLUMN.views).add(1))
+    .filter(article::COLUMN.id.eq(id))
+    .exec(db)
+    .await?;
+println!("{} rows updated", res.rows_affected);
+```
+
+<PlaygroundLink example="update-views" />
+
+<Callout type="tip" title="Counter: Rust-এ নয়, SQL-এ আপডেট করুন">
+`SET views = views + 1` ডাটাবেসে atomic। ভ্যালু পড়ে Rust-এ এক যোগ করে আবার save করলে দুটি request একসাথে এলে increment হারিয়ে যায়।
+</Callout>
+
+### save(): insert অথবা update
+
+Primary key `NotSet` হলে `save()` insert করে, আর সেট থাকলে update করে। এটা `ActiveModel` রিটার্ন করে।
+
+```rust
+let mut am = post::ActiveModel {
+    author_id: Set(1),
+    title: Set("Draft".into()),
+    body: Set("…".into()),
+    ..Default::default()
+}
+.save(db)      // INSERT (id is NotSet)
+.await?;
+
+am.title = Set("Renamed".into());
+let am = am.save(db).await?; // UPDATE (id is now Unchanged(…))
+```
+
+## Upsert
+
+```rust
+use sea_orm::sea_query::OnConflict;
+
+// INSERT … ON CONFLICT (name) DO NOTHING
+tag::Entity::insert(tag)
+    .on_conflict_do_nothing_on([tag::Column::Name])
+    .exec(db)
+    .await?;
+
+// INSERT … ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+tag::Entity::insert(tag2)
+    .on_conflict(
+        OnConflict::column(tag::Column::Name)
+            .update_column(tag::Column::Name)
+            .to_owned(),
+    )
+    .exec(db)
+    .await?;
+```
+
+<PlaygroundLink example="upsert" />
+
+## মুছে ফেলা (Delete)
+
+```rust
+// By primary key
+article::Entity::delete_by_id(id).exec(db).await?;
+
+// A loaded model
+post.delete(db).await?;
+
+// Many, by condition
+article::Entity::delete_many()
+    .filter(article::COLUMN.title.is_in(["A", "B"]))
+    .exec(db)
+    .await?;
+```
+
+<Callout type="warning" title="filter ছাড়া delete_many()">
+`Entity::delete_many().exec(db)` **প্রতিটি row** মুছে ফেলে। `update_many()`-এর ক্ষেত্রেও তাই। Filter দুবার চেক করুন, আর ইউজার ডাটার জন্য soft delete (`deleted_at timestamptz`) বিবেচনা করুন।
+</Callout>
+
+## SQL দেখুন
+
+না চালিয়েই একটি query তৈরি করুন:
+
+```rust
+use sea_orm::{DbBackend, QueryTrait};
+
+let sql = article::Entity::find()
+    .filter(article::COLUMN.views.gt(10))
+    .build(DbBackend::Postgres)
+    .to_string();
+// SELECT "articles"."id", "articles"."title", … FROM "articles" WHERE "articles"."views" > 10
+```
+
+অথবা রানটাইমে প্রতিটি statement লগ করুন `ConnectOptions::sqlx_logging(true)` আর `RUST_LOG=sqlx=debug` দিয়ে।
+
+## দ্রুত তুলনা
+
+| কাজ | Prisma | SeaORM 2 |
+| --- | --- | --- |
+| অনেকগুলো খোঁজা | `prisma.post.findMany({ where })` | `post::Entity::find().filter(..).all(db)` |
+| একটা খোঁজা | `findUnique({ where: { id } })` | `post::Entity::find_by_id(id).one(db)` |
+| তৈরি | `create({ data })` | `ActiveModel { .. }.insert(db)` |
+| আপডেট | `update({ where, data })` | `model.into_active_model()` → `Set` → `.update(db)` |
+| মুছে ফেলা | `delete({ where })` | `Entity::delete_by_id(id).exec(db)` |
+| গণনা | `count({ where })` | `.filter(..).count(db)` |

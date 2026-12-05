@@ -1,0 +1,201 @@
+---
+title: এক্সট্র্যাক্টর
+description: Axum কীভাবে একটি request-কে টাইপড handler আর্গুমেন্টে রূপান্তর করে (Path, Query, Json, header, state), ক্রমের নিয়ম, ঐচ্ছিক extractor, কাস্টম rejection আর নিজের extractor লেখা।
+level: intermediate
+prerequisites:
+  - রাউটিং
+---
+
+## মূল ধারণা
+
+**Extractor** হলো এমন যেকোনো টাইপ যা `FromRequestParts` বা `FromRequest` implement করে। Handler-এর আর্গুমেন্ট লিস্টে রাখলে Axum request থেকে সেটা তৈরি করে দেয়। Extraction ফেইল করলে Axum একটি এরর response (**rejection**) রিটার্ন করে এবং আপনার handler কখনো কল হয় না।
+
+```rust
+async fn create(
+    State(state): State<AppState>,   // shared app state
+    headers: HeaderMap,              // all headers
+    Path(org_id): Path<u64>,         // from the URL path
+    Json(input): Json<CreateUser>,   // body extractor: must be last
+) -> (StatusCode, Json<CreateUser>) {
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown");
+    (StatusCode::CREATED, Json(input))
+}
+```
+
+এটা NestJS-এর `@Param()`, `@Query()`, `@Body()` আর `@Headers()` decorator-এর একই কাজ, কিন্তু কম্পাইলার দিয়ে যাচাই করা।
+
+## বিল্ট-ইন extractor
+
+| Extractor | যা পড়ে | ফেইল করলে rejection |
+| --- | --- | --- |
+| `Path<T>` | URL path param | 400 |
+| `Query<T>` | Query string `?page=2` | 400 |
+| `Json<T>` | JSON body (`content-type: application/json` লাগবে) | 400 / 415 / 422 |
+| `Form<T>` | URL-encoded form body | 400 / 415 / 422 |
+| `State<S>` | অ্যাপ state | (কম্পাইল টাইমে) |
+| `HeaderMap` | সব header | কখনো ফেইল করে না |
+| `Method`, `Uri`, `Version` | Request line | কখনো ফেইল করে না |
+| `MatchedPath` | Route প্যাটার্ন, যেমন `/users/{id}` | route-এর বাইরে হলে 500 |
+| `String` / `Bytes` | কাঁচা body | অবৈধ UTF-8 হলে 400 (`String`) |
+| `Request` | পুরো request (body সহ) | কখনো ফেইল করে না |
+
+## Query string
+
+```rust
+#[derive(Deserialize)]
+struct Pagination {
+    page: Option<u64>,
+    per_page: Option<u64>,
+}
+
+// GET /search?page=2
+async fn search(Query(p): Query<Pagination>) -> String {
+    format!("page {}", p.page.unwrap_or(1))
+}
+```
+
+ঐচ্ছিক parameter-এর জন্য `Option<T>` ফিল্ড ব্যবহার করুন, অথবা `Default` impl সহ `#[serde(default)]`।
+
+## ক্রমের নিয়ম \{#the-ordering-rule}
+
+Request body একবারই পড়া যায়, তাই **সর্বোচ্চ একটি** extractor body ব্যবহার করতে পারে (`Json`, `Form`, `String`, `Bytes`, `Request`), এবং সেটাকে **শেষ** আর্গুমেন্ট হতে হবে। যে extractor শুধু header বা URL পড়ে (`FromRequestParts`), সেগুলো তার আগে যেকোনো ক্রমে আসতে পারে।
+
+<Callout type="tip" title="কম্পাইলার অভিযোগ করলে #[debug_handler] ব্যবহার করুন">
+Handler-এর কম্পাইলার এরর পড়া কঠিন হতে পারে (`the trait Handler<_, _> is not implemented`)। `axum = { version = "0.8", features = ["macros"] }` যোগ করে handler-এ annotate করুন:
+
+```rust
+use axum::debug_handler;
+
+#[debug_handler]
+async fn create(/* ... */) -> impl IntoResponse { /* ... */ }
+```
+
+তখন এরর ঠিক কোন আর্গুমেন্ট বা রিটার্ন টাইপ ভুল সেটা দেখাবে।
+</Callout>
+
+## ঐচ্ছিক extractor
+
+না থাকলেও চলবে এমন extractor-কে `Option`-এ মুড়ে দিন। Axum 0.8-এ এটা কাজ করে সেই extractor-গুলোর জন্য যারা `OptionalFromRequestParts` implement করে, যেমন `Path`, `Extension` আর `MatchedPath`:
+
+```rust
+async fn maybe(id: Option<Path<u64>>) -> String {
+    match id {
+        Some(Path(id)) => id.to_string(),
+        None => "none".into(),
+    }
+}
+```
+
+<Callout type="note" title="Axum 0.8-এ পরিবর্তিত">
+আগে `Option<T>` **সব** এরর গিলে ফেলত, ভুল ভ্যালুকে `None` বানিয়ে দিত। এখন `None` মানে শুধু "নেই"; ভুল ভ্যালু এখনও reject হয়। যেকোনো ফলাফল নিয়ে নিজে হ্যান্ডল করতে চাইলে `Result<T, T::Rejection>` ব্যবহার করুন (পরের সেকশন)।
+</Callout>
+
+## নিজে rejection হ্যান্ডল করা
+
+ডিফল্টভাবে ভুল JSON body একটি plain-text এরর দেয়। তার বদলে JSON রিটার্ন করতে `Result<Json<T>, JsonRejection>` extract করুন:
+
+```rust
+use axum::extract::rejection::JsonRejection;
+
+async fn json_or_error(payload: Result<Json<CreateUser>, JsonRejection>) -> Response {
+    match payload {
+        Ok(Json(u)) => Json(u).into_response(),
+        Err(rej) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": rej.body_text() })),
+        )
+            .into_response(),
+    }
+}
+```
+
+পুরো অ্যাপের জন্য প্রতিটি handler-এ match না করে একবার একটি wrapper extractor লিখুন (টিউটোরিয়ালের `ValidatedJson`-এর মতো)।
+
+## নিজের extractor লেখা
+
+কাস্টম extractor দিয়েই request লজিক শেয়ার করা হয়: auth, tenant শনাক্তকরণ, API ভার্সন, validated body।
+
+### Header থেকে (FromRequestParts)
+
+```rust title="src/auth/extractor.rs"
+pub struct AuthUser {
+    pub id: i32,
+}
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let token = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or(AppError::Unauthorized)?;
+
+        let claims = jwt::validate(token, &state.config.jwt_secret).ok_or(AppError::Unauthorized)?;
+        Ok(AuthUser { id: claims.sub })
+    }
+}
+```
+
+### Body থেকে (FromRequest)
+
+```rust title="src/extract.rs"
+pub struct ValidatedJson<T>(pub T);
+
+impl<T, S> FromRequest<S> for ValidatedJson<T>
+where
+    T: DeserializeOwned + Validate,
+    S: Send + Sync,
+{
+    type Rejection = axum::response::Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        use axum::response::IntoResponse;
+
+        let Json(value) = Json::<T>::from_request(req, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+
+        value
+            .validate()
+            .map_err(|e| AppError::from(e).into_response())?;
+
+        Ok(ValidatedJson(value))
+    }
+}
+```
+
+| Trait | যা পায় | কাজে লাগে |
+| --- | --- | --- |
+| `FromRequestParts<S>` | `&mut Parts` (মেথড, URI, header, extension) | Auth, header, query, body ছাড়া যেকোনো কিছু |
+| `FromRequest<S>` | পুরো `Request` (body ব্যবহার করে) | Body পার্সিং ও validation |
+
+## Response: অপর দিক
+
+`IntoResponse` implement করে এমন যেকোনো কিছু রিটার্ন করা যায়। Tuple দিয়ে status আর header যোগ করা যায়:
+
+```rust
+use axum::response::Html;
+
+async fn html() -> Html<&'static str> {
+    Html("<h1>Hi</h1>")
+}
+
+async fn with_headers() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "ok": true })),
+    )
+}
+```
+
+সাধারণ রিটার্ন টাইপ: `String`, `&'static str`, `Json<T>`, `Html<T>`, `StatusCode`, `Redirect`, `(StatusCode, T)`, আর `Result<T, E>` যেখানে দুই পাশই `IntoResponse`। `Option<T>` response **নয়**; `.ok_or(StatusCode::NOT_FOUND)` দিয়ে এটাকে `Result` বানান।

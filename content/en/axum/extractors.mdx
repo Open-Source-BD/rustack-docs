@@ -1,0 +1,201 @@
+---
+title: Extractors
+description: How Axum turns a request into typed handler arguments (Path, Query, Json, headers, state), the ordering rule, optional extractors, custom rejections and writing your own.
+level: intermediate
+prerequisites:
+  - Routing
+---
+
+## The idea
+
+An **extractor** is any type that implements `FromRequestParts` or `FromRequest`. Put it in a handler's argument list and Axum builds it from the request. If extraction fails, Axum returns an error response (a **rejection**) and your handler is never called.
+
+```rust
+async fn create(
+    State(state): State<AppState>,   // shared app state
+    headers: HeaderMap,              // all headers
+    Path(org_id): Path<u64>,         // from the URL path
+    Json(input): Json<CreateUser>,   // body extractor: must be last
+) -> (StatusCode, Json<CreateUser>) {
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown");
+    (StatusCode::CREATED, Json(input))
+}
+```
+
+This is the same job as NestJS's `@Param()`, `@Query()`, `@Body()` and `@Headers()` decorators, but checked by the compiler.
+
+## Built-in extractors
+
+| Extractor | Reads | Rejection when it fails |
+| --- | --- | --- |
+| `Path<T>` | URL path params | 400 |
+| `Query<T>` | Query string `?page=2` | 400 |
+| `Json<T>` | JSON body (needs `content-type: application/json`) | 400 / 415 / 422 |
+| `Form<T>` | URL-encoded form body | 400 / 415 / 422 |
+| `State<S>` | App state | (compile-time) |
+| `HeaderMap` | All headers | never fails |
+| `Method`, `Uri`, `Version` | Request line | never fails |
+| `MatchedPath` | The route pattern, e.g. `/users/{id}` | 500 if outside a route |
+| `String` / `Bytes` | Raw body | 400 for invalid UTF-8 (`String`) |
+| `Request` | The whole request (body included) | never fails |
+
+## Query strings
+
+```rust
+#[derive(Deserialize)]
+struct Pagination {
+    page: Option<u64>,
+    per_page: Option<u64>,
+}
+
+// GET /search?page=2
+async fn search(Query(p): Query<Pagination>) -> String {
+    format!("page {}", p.page.unwrap_or(1))
+}
+```
+
+Use `Option<T>` fields for optional parameters, or `#[serde(default)]` with a `Default` impl.
+
+## The ordering rule
+
+The request body can only be read once, so **at most one** extractor may consume it (`Json`, `Form`, `String`, `Bytes`, `Request`), and it must be the **last** argument. Extractors that only read headers or the URL (`FromRequestParts`) can come in any order before it.
+
+<Callout type="tip" title="Use #[debug_handler] when the compiler complains">
+Handler errors from the compiler can be hard to read (`the trait Handler<_, _> is not implemented`). Add `axum = { version = "0.8", features = ["macros"] }` and annotate the handler:
+
+```rust
+use axum::debug_handler;
+
+#[debug_handler]
+async fn create(/* ... */) -> impl IntoResponse { /* ... */ }
+```
+
+The error then points at the exact argument or return type that's wrong.
+</Callout>
+
+## Optional extractors
+
+Wrap an extractor in `Option` when its absence is fine. In Axum 0.8 this works for extractors that implement `OptionalFromRequestParts`, such as `Path`, `Extension` and `MatchedPath`:
+
+```rust
+async fn maybe(id: Option<Path<u64>>) -> String {
+    match id {
+        Some(Path(id)) => id.to_string(),
+        None => "none".into(),
+    }
+}
+```
+
+<Callout type="note" title="Changed in Axum 0.8">
+`Option<T>` used to swallow **every** error, turning a malformed value into `None`. Now `None` only means "not present"; a malformed value is still rejected. To accept any outcome and handle it yourself, use `Result<T, T::Rejection>` (next section).
+</Callout>
+
+## Handling rejections yourself
+
+By default a bad JSON body produces a plain-text error. To return JSON instead, extract `Result<Json<T>, JsonRejection>`:
+
+```rust
+use axum::extract::rejection::JsonRejection;
+
+async fn json_or_error(payload: Result<Json<CreateUser>, JsonRejection>) -> Response {
+    match payload {
+        Ok(Json(u)) => Json(u).into_response(),
+        Err(rej) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": rej.body_text() })),
+        )
+            .into_response(),
+    }
+}
+```
+
+For a whole app, write a wrapper extractor once (like the tutorial's `ValidatedJson`) instead of matching in every handler.
+
+## Writing your own extractor
+
+Custom extractors are how you share request logic: auth, tenant detection, API versions, validated bodies.
+
+### From headers (FromRequestParts)
+
+```rust title="src/auth/extractor.rs"
+pub struct AuthUser {
+    pub id: i32,
+}
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let token = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or(AppError::Unauthorized)?;
+
+        let claims = jwt::validate(token, &state.config.jwt_secret).ok_or(AppError::Unauthorized)?;
+        Ok(AuthUser { id: claims.sub })
+    }
+}
+```
+
+### From the body (FromRequest)
+
+```rust title="src/extract.rs"
+pub struct ValidatedJson<T>(pub T);
+
+impl<T, S> FromRequest<S> for ValidatedJson<T>
+where
+    T: DeserializeOwned + Validate,
+    S: Send + Sync,
+{
+    type Rejection = axum::response::Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        use axum::response::IntoResponse;
+
+        let Json(value) = Json::<T>::from_request(req, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+
+        value
+            .validate()
+            .map_err(|e| AppError::from(e).into_response())?;
+
+        Ok(ValidatedJson(value))
+    }
+}
+```
+
+| Trait | Gets | Use for |
+| --- | --- | --- |
+| `FromRequestParts<S>` | `&mut Parts` (method, URI, headers, extensions) | Auth, headers, query, anything without the body |
+| `FromRequest<S>` | The whole `Request` (consumes body) | Body parsing and validation |
+
+## Responses: the other side
+
+Anything implementing `IntoResponse` can be returned. Tuples let you add a status and headers:
+
+```rust
+use axum::response::Html;
+
+async fn html() -> Html<&'static str> {
+    Html("<h1>Hi</h1>")
+}
+
+async fn with_headers() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "ok": true })),
+    )
+}
+```
+
+Common return types: `String`, `&'static str`, `Json<T>`, `Html<T>`, `StatusCode`, `Redirect`, `(StatusCode, T)`, `Result<T, E>` where both sides are `IntoResponse`. `Option<T>` is **not** a response; turn it into a `Result` with `.ok_or(StatusCode::NOT_FOUND)`.

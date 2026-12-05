@@ -1,0 +1,101 @@
+---
+title: FAQ ও সমস্যা সমাধান
+description: Rust, Axum 0.8, SeaORM 2.0 আর PostgreSQL-এ মানুষ সবচেয়ে বেশি যে এররগুলোতে পড়ে তার সমাধান, সাথে প্রচলিত "আমার কি… করা উচিত?" প্রশ্নের উত্তর।
+level: beginner
+---
+
+## কম্পাইল এরর
+
+### "the trait `Handler<_, _>` is not implemented"
+
+আপনার handler-এ এমন একটি আর্গুমেন্ট আছে যা extractor নয়, একাধিক body extractor আছে, body extractor শেষে নেই, অথবা রিটার্ন টাইপ `IntoResponse` নয়। ফাংশনের উপরে `#[axum::debug_handler]` (feature `macros`) যোগ করুন; এরর ঠিক সমস্যার জায়গাটা দেখাবে। দেখুন [এক্সট্র্যাক্টর](/docs/axum/extractors#the-ordering-rule)।
+
+### "no method named `filter` / `all` / `insert` found"
+
+মেথডটা এমন একটি trait থেকে আসে যেটা import করা হয়নি। কম্পাইলার যে trait-এর পরামর্শ দেয় সেটা যোগ করুন, সাধারণত `QueryFilter`, `EntityTrait`, `ActiveModelTrait`, `PaginatorTrait`, `QueryOrder`, `QuerySelect`, `ExprTrait` বা `EntityLoaderTrait`-এর একটি। পুরো `use` লাইনটা আছে [চিটশিটে](/docs/reference/cheatsheet#common-traits-to-import)।
+
+### "future cannot be sent between threads safely"
+
+`Send` নয় এমন কিছু (একটি `std::sync::MutexGuard`, একটি `Rc`, একটি `RefCell` borrow) `.await`-এর মধ্য দিয়ে ধরে রাখা হয়েছে। Await-এর আগে সেটা drop করুন, অথবা `tokio::sync::Mutex` ব্যবহার করুন। দেখুন [Async ও Tokio](/docs/rust/async-tokio#send--static-the-error-you-will-meet)।
+
+### `.column()` / `.group_by()`-এ "the trait bound `X: ColumnTrait` is not satisfied"
+
+কলাম identifier-এর জন্য `Column` enum (`post::Column::Title`), আর filter expression-এ `COLUMN` (`post::COLUMN.title`) ব্যবহার করুন। দেখুন [অ্যাডভান্সড কুয়েরি](/docs/sea-orm/advanced-queries#tuples)।
+
+### "expected `&EncodingKey`, found `&Result<EncodingKey, Error>`"
+
+`jsonwebtoken` 12-এ `EncodingKey::from_secret` / `DecodingKey::from_secret` এখন `Result` রিটার্ন করে। `?` যোগ করুন। আর একটি crypto backend feature চালু করুন: `rust_crypto` বা `aws_lc_rs`।
+
+### Linker এরর (`cc` not found, `-lssl`)
+
+Build টুল ইনস্টল করুন: `sudo apt install build-essential pkg-config libssl-dev`। এই ডকসে ব্যবহৃত `*-rustls` feature থাকলে ডাটাবেস ড্রাইভারের জন্য OpenSSL লাগে না।
+
+## রানটাইম এরর
+
+### Panic: "Path segments must not start with `:`"
+
+Axum 0.8 path সিনট্যাক্স বদলেছে: `/users/:id`-এর বদলে `/users/{id}`, আর `*rest`-এর বদলে `{*rest}` ব্যবহার করুন।
+
+### স্টার্টআপে `Connection refused` / `ConnectionAcquire`
+
+- PostgreSQL কি চালু? `docker compose ps`
+- `DATABASE_URL` কি সঠিক, এবং লোড হয়েছে কি (যে ফোল্ডার থেকে চালাচ্ছেন সেখানে কি `.env` আছে)?
+- Docker-এর ভেতরে `localhost` মানে কন্টেইনার নিজেই। Compose service-এর নাম ব্যবহার করুন (`db:5432`)।
+
+### Request আটকে থাকে, তারপর `ConnectionAcquire(Timeout)`
+
+Connection pool শেষ হয়ে গেছে। লম্বা transaction, ধীর query, অথবা অন্য কিছুর জন্য অপেক্ষার সময় transaction ধরে রাখা request খুঁজুন। দেখুন [পারফরম্যান্স](/docs/postgres/performance#connection-pooling)।
+
+### `relation "users" does not exist`
+
+এই ডাটাবেসে migration চালানো হয়নি: `sea-orm-cli migrate status`, তারপর `migrate up`।
+
+### JSON endpoint-এ 415 Unsupported Media Type
+
+ক্লায়েন্ট `Content-Type: application/json` পাঠায়নি। `Json<T>`-এর এটা লাগে।
+
+### serde মেসেজ সহ 422
+
+JSON বৈধ, কিন্তু আপনার struct-এর সাথে মেলে না (ফিল্ড নেই, ভুল টাইপ)। ঐচ্ছিক ফিল্ডগুলোকে `Option<T>` করুন অথবা `#[serde(default)]` যোগ করুন।
+
+### ব্রাউজারে CORS এরর
+
+API-তে এমন একটি `CorsLayer` লাগবে যা আপনার frontend-এর origin, মেথড ও header (`authorization` সহ) অনুমোদন করে। Preflight `OPTIONS` request-গুলোকে layer পর্যন্ত পৌঁছাতে হবে, তাই এটা router-এ `.layer()` দিয়ে যোগ করুন, `.route_layer()` দিয়ে নয়।
+
+## "আমার কি… করা উচিত?" প্রশ্ন
+
+### Axum না Actix Web?
+
+দুটোই প্রোডাকশন-উপযোগী ও দ্রুত। Axum সরাসরি Tokio, Tower ও Hyper-এর সাথে যুক্ত, এর API ছোট, আর extractor সহ সাধারণ ফাংশন ব্যবহার করে। ইকোসিস্টেমের সাথে মিল ও ব্যবহারের সহজতার জন্য এই ডকস Axum বেছে নিয়েছে।
+
+### SeaORM, Diesel না SQLx?
+
+| | SeaORM | Diesel | SQLx |
+| --- | --- | --- | --- |
+| ধরন | Async ORM, ডাইনামিক query | Sync-প্রধান ORM, কম্পাইল-টাইমে চেক করা DSL | কাঁচা SQL, DB-এর বিপরীতে কম্পাইল-টাইমে চেক |
+| Relation ও loader | ✅ বিল্ট-ইন | নিজে করতে হয় | নিজে করতে হয় |
+| Migration | Rust কোড | SQL ফাইল | SQL ফাইল |
+| সবচেয়ে উপযুক্ত | CRUD-ভারী API, অ্যাডমিন প্যানেল, ডাইনামিক filter | সর্বোচ্চ কম্পাইল-টাইম নিশ্চয়তা | যে টিম নিজে SQL লিখতে চায় |
+
+SeaORM SQLx-এর উপর বানানো, তাই যখন দরকার কাঁচা SQL-এ নেমে যেতে পারেন।
+
+### Entity কি সরাসরি JSON হিসেবে রিটার্ন করব?
+
+না। Response DTO-তে ম্যাপ করুন, যাতে কখনো কলাম (যেমন `password_hash`) ফাঁস না হয় আর স্কিমা পরিবর্তনে ক্লায়েন্ট না ভাঙে। দেখুন [Entity](/docs/sea-orm/entities#keep-entities-out-of-your-api)।
+
+### Migration স্টার্টআপে চালাব না আলাদাভাবে?
+
+একটি instance হলে স্টার্টআপে ঠিক আছে। একাধিক instance বা rolling deploy হলে আগে আলাদা ধাপ হিসেবে চালান। দেখুন [ডিপ্লয়মেন্ট](/docs/production/deployment#migrations-in-a-deploy)।
+
+### কম্পাইল এত ধীর কেন?
+
+- এডিট করার সময় `cargo check` ব্যবহার করুন; চালানোর সময়ই শুধু build।
+- `cargo watch -x check` ব্যবহার করুন।
+- দ্রুততর linker (Linux-এ `mold`) ইনস্টল করে `.cargo/config.toml`-এ সেট করুন।
+- বড় crate-কে workspace-এ ভাগ করুন, যাতে শুধু পরিবর্তিত crate রিকম্পাইল হয়।
+
+## এখনও আটকে আছেন?
+
+- [Tokio Discord](https://discord.gg/tokio)-এ (`#axum`) বা [SeaQL Discord](https://discord.com/invite/uCPdDXzbdv)-এ জিজ্ঞেস করুন।
+- [users.rust-lang.org](https://users.rust-lang.org)-এ খুঁজুন।
+- নিচের লিংক দিয়ে একটি issue খুলুন বা এই পেজে এডিটের পরামর্শ দিন।

@@ -1,0 +1,239 @@
+---
+title: ডিপ্লয়মেন্ট
+description: একটি ছোট release binary বানান, multi-stage Dockerfile দিয়ে প্যাকেজ করুন বা systemd-এ চালান, সামনে Nginx বসান, নিরাপদে migration চালান আর downtime ছাড়া ডিপ্লয় করুন।
+level: advanced
+prerequisites:
+  - কনফিগ ও লগিং
+---
+
+## Release build
+
+```bash
+cargo build --release
+ls -lh target/release/blog-api   # a single self-contained binary
+```
+
+ঐচ্ছিক সাইজ/গতি সেটিং:
+
+```toml title="Cargo.toml"
+[profile.release]
+lto = "thin"        # link-time optimization: smaller, faster binary
+codegen-units = 1   # better optimization, slower compile
+strip = true        # remove debug symbols
+```
+
+Binary-টার শুধু টার্গেট OS-এর C library আর CA certificate লাগে (বাইরের TLS কানেকশনের জন্য)। `rustls` feature থাকলে OpenSSL লাগে না।
+
+## অপশন A: Docker
+
+একটি multi-stage build পূর্ণ Rust image-এ কম্পাইল করে এবং ছোট runtime image-এ শুধু binary-টা পাঠায়:
+
+```dockerfile title="Dockerfile"
+# ---- Build stage ----
+FROM rust:1.97-slim AS builder
+WORKDIR /app
+COPY . .
+RUN cargo build --release --locked
+
+# ---- Runtime stage ----
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 app
+COPY --from=builder /app/target/release/blog-api /usr/local/bin/blog-api
+USER app
+EXPOSE 3000
+ENV APP_ADDR=0.0.0.0:3000 RUST_LOG=info LOG_FORMAT=json
+CMD ["blog-api"]
+```
+
+```text title=".dockerignore"
+target
+.env
+.git
+```
+
+<Callout type="tip" title="দ্রুত Docker build">
+এই সাধারণ সংস্করণে প্রতিটি সোর্স পরিবর্তনে সব dependency আবার কম্পাইল হয়। Dependency layer cache করতে [cargo-chef](https://github.com/LukeMathWalker/cargo-chef) ব্যবহার করুন, অথবা BuildKit cache mount (`RUN --mount=type=cache,target=/usr/local/cargo/registry …`)। CI-তে এতে প্রায়ই build time মিনিট থেকে সেকেন্ডে নেমে আসে।
+</Callout>
+
+```yaml title="docker-compose.prod.yml"
+services:
+  api:
+    image: ghcr.io/your-org/blog-api:1.4.0
+    restart: unless-stopped
+    env_file: .env.production
+    ports:
+      - "127.0.0.1:3000:3000"   # only reachable via the reverse proxy
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_password
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 10
+    secrets: [pg_password]
+secrets:
+  pg_password:
+    file: ./secrets/pg_password.txt
+volumes:
+  pgdata:
+```
+
+## অপশন B: VM-এ systemd (Ubuntu 24.04)
+
+একটি Rust binary সাধারণ systemd service হিসেবে চমৎকার চলে: কোনো container runtime লাগে না।
+
+```bash
+# On the server
+sudo useradd --system --home /opt/blog-api --shell /usr/sbin/nologin blogapi
+sudo mkdir -p /opt/blog-api && sudo chown blogapi: /opt/blog-api
+# From CI or your machine
+scp target/release/blog-api server:/opt/blog-api/blog-api.new
+ssh server 'sudo mv /opt/blog-api/blog-api.new /opt/blog-api/blog-api && sudo systemctl restart blog-api'
+```
+
+```ini title="/etc/systemd/system/blog-api.service"
+[Unit]
+Description=Blog API
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=blogapi
+Group=blogapi
+WorkingDirectory=/opt/blog-api
+EnvironmentFile=/etc/blog-api/env
+ExecStart=/opt/blog-api/blog-api
+Restart=on-failure
+RestartSec=2
+# Graceful shutdown: axum::serve(..).with_graceful_shutdown handles SIGTERM
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo chmod 600 /etc/blog-api/env
+sudo systemctl daemon-reload
+sudo systemctl enable --now blog-api
+journalctl -u blog-api -f
+```
+
+## Nginx দিয়ে reverse proxy
+
+TLS শেষ করুন Nginx-এ (বা load balancer-এ) আর localhost-এ অ্যাপে proxy করুন:
+
+```nginx title="/etc/nginx/sites-available/api.example.com"
+upstream blog_api {
+    server 127.0.0.1:3000;
+    keepalive 32;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name api.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/api.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/api.example.com/privkey.pem;
+
+    client_max_body_size 2m;
+
+    location / {
+        proxy_pass http://blog_api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 30s;
+    }
+
+    location /metrics {
+        allow 10.0.0.0/8;   # Prometheus only
+        deny all;
+        proxy_pass http://blog_api;
+    }
+}
+```
+
+সামনে Cloudflare থাকলে `CF-Connecting-IP` header ব্যবহার করুন (এবং origin অ্যাক্সেস শুধু Cloudflare-এর IP রেঞ্জে সীমিত করুন), যাতে rate limiting আসল client IP দেখতে পায়।
+
+## ডিপ্লয়ের সময় migration \{#migrations-in-a-deploy}
+
+| সেটআপ | পদ্ধতি |
+| --- | --- |
+| একটি instance | স্টার্টআপে `Migrator::up` ঠিক আছে |
+| কয়েকটি instance / rolling deploy | নতুন ভার্সন রোলআউটের আগে `migration up` **আলাদা ধাপ** হিসেবে চালান (একটি CI job, একটি Kubernetes Job, অথবা শুধু একটি নোডে `ExecStartPre=`) |
+
+Rolling deploy চলাকালীন যে ভার্সন এখনও চলছে, তার সাথে migration-কে **backward compatible** রাখুন ("আগে বাড়ান, পরে কমান"):
+
+1. এমন migration সহ N+1 ডিপ্লয় করুন যা শুধু **যোগ** করে (নতুন nullable কলাম, নতুন টেবিল)।
+2. ডাটা পূরণ করুন; কোডে read/write বদলান।
+3. পরের কোনো রিলিজে পুরনো কলাম **সরিয়ে ফেলুন**।
+
+## Zero-downtime চেকলিস্ট
+
+- Load balancer যেটা চেক করে এমন `/health` endpoint, যাতে নতুন instance সুস্থ হলেই কেবল ট্রাফিক পায়।
+- `SIGTERM`-এ graceful shutdown (টিউটোরিয়ালের `main.rs`-এ আগেই আছে), যাতে চলমান request-গুলো শেষ হয়।
+- `TimeoutStopSec` / `terminationGracePeriodSeconds` আপনার request timeout-এর চেয়ে বেশি।
+- Backward-compatible migration।
+
+## Jenkins দিয়ে CI/CD
+
+একটি ছোট declarative pipeline: Postgres service container দিয়ে টেস্ট, build, তারপর binary ডিপ্লয়।
+
+```groovy title="Jenkinsfile"
+pipeline {
+  agent any
+  environment {
+    TEST_DATABASE_URL = 'postgres://postgres:postgres@localhost:55432/blog_test'
+  }
+  stages {
+    stage('Test') {
+      steps {
+        sh '''
+          docker run -d --rm --name pg-$BUILD_NUMBER -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=blog_test -p 55432:5432 postgres:18
+          until docker exec pg-$BUILD_NUMBER pg_isready -U postgres; do sleep 1; done
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test -- --test-threads=1
+        '''
+      }
+      post { always { sh 'docker stop pg-$BUILD_NUMBER || true' } }
+    }
+    stage('Build') {
+      steps { sh 'cargo build --release --locked' }
+    }
+    stage('Deploy') {
+      when { branch 'main' }
+      steps {
+        sh '''
+          scp target/release/blog-api deploy@api-1:/opt/blog-api/blog-api.new
+          ssh deploy@api-1 "/opt/blog-api/migrate up && sudo mv /opt/blog-api/blog-api.new /opt/blog-api/blog-api && sudo systemctl restart blog-api"
+        '''
+      }
+    }
+  }
+}
+```
+
+এখানে `/opt/blog-api/migrate` হলো migration crate-এর binary (`cargo build --release -p migration` তৈরি করে `target/release/migration`), যেটা অ্যাপের পাশাপাশি পাঠানো হয়।

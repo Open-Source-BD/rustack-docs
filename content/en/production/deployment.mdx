@@ -1,0 +1,239 @@
+---
+title: Deployment
+description: Build a small release binary, package it with a multi-stage Dockerfile or run it under systemd, put Nginx in front, run migrations safely and deploy without downtime.
+level: advanced
+prerequisites:
+  - Config & Logging
+---
+
+## Release build
+
+```bash
+cargo build --release
+ls -lh target/release/blog-api   # a single self-contained binary
+```
+
+Optional size/speed settings:
+
+```toml title="Cargo.toml"
+[profile.release]
+lto = "thin"        # link-time optimization: smaller, faster binary
+codegen-units = 1   # better optimization, slower compile
+strip = true        # remove debug symbols
+```
+
+The binary only needs the target OS's C library and CA certificates (for outgoing TLS). With `rustls` features, no OpenSSL is required.
+
+## Option A: Docker
+
+A multi-stage build compiles in a full Rust image and ships only the binary in a slim runtime image:
+
+```dockerfile title="Dockerfile"
+# ---- Build stage ----
+FROM rust:1.97-slim AS builder
+WORKDIR /app
+COPY . .
+RUN cargo build --release --locked
+
+# ---- Runtime stage ----
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 app
+COPY --from=builder /app/target/release/blog-api /usr/local/bin/blog-api
+USER app
+EXPOSE 3000
+ENV APP_ADDR=0.0.0.0:3000 RUST_LOG=info LOG_FORMAT=json
+CMD ["blog-api"]
+```
+
+```text title=".dockerignore"
+target
+.env
+.git
+```
+
+<Callout type="tip" title="Faster Docker builds">
+Every source change recompiles all dependencies in this simple version. Use [cargo-chef](https://github.com/LukeMathWalker/cargo-chef) to cache the dependency layer, or BuildKit cache mounts (`RUN --mount=type=cache,target=/usr/local/cargo/registry …`). In CI, this often cuts build time from minutes to seconds.
+</Callout>
+
+```yaml title="docker-compose.prod.yml"
+services:
+  api:
+    image: ghcr.io/your-org/blog-api:1.4.0
+    restart: unless-stopped
+    env_file: .env.production
+    ports:
+      - "127.0.0.1:3000:3000"   # only reachable via the reverse proxy
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_password
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 10
+    secrets: [pg_password]
+secrets:
+  pg_password:
+    file: ./secrets/pg_password.txt
+volumes:
+  pgdata:
+```
+
+## Option B: systemd on a VM (Ubuntu 24.04)
+
+A Rust binary runs perfectly as a plain systemd service: no container runtime needed.
+
+```bash
+# On the server
+sudo useradd --system --home /opt/blog-api --shell /usr/sbin/nologin blogapi
+sudo mkdir -p /opt/blog-api && sudo chown blogapi: /opt/blog-api
+# From CI or your machine
+scp target/release/blog-api server:/opt/blog-api/blog-api.new
+ssh server 'sudo mv /opt/blog-api/blog-api.new /opt/blog-api/blog-api && sudo systemctl restart blog-api'
+```
+
+```ini title="/etc/systemd/system/blog-api.service"
+[Unit]
+Description=Blog API
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=blogapi
+Group=blogapi
+WorkingDirectory=/opt/blog-api
+EnvironmentFile=/etc/blog-api/env
+ExecStart=/opt/blog-api/blog-api
+Restart=on-failure
+RestartSec=2
+# Graceful shutdown: axum::serve(..).with_graceful_shutdown handles SIGTERM
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo chmod 600 /etc/blog-api/env
+sudo systemctl daemon-reload
+sudo systemctl enable --now blog-api
+journalctl -u blog-api -f
+```
+
+## Reverse proxy with Nginx
+
+Terminate TLS in Nginx (or a load balancer) and proxy to the app on localhost:
+
+```nginx title="/etc/nginx/sites-available/api.example.com"
+upstream blog_api {
+    server 127.0.0.1:3000;
+    keepalive 32;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name api.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/api.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/api.example.com/privkey.pem;
+
+    client_max_body_size 2m;
+
+    location / {
+        proxy_pass http://blog_api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 30s;
+    }
+
+    location /metrics {
+        allow 10.0.0.0/8;   # Prometheus only
+        deny all;
+        proxy_pass http://blog_api;
+    }
+}
+```
+
+With Cloudflare in front, use the `CF-Connecting-IP` header (and restrict origin access to Cloudflare's IP ranges) so rate limiting sees real client IPs.
+
+## Migrations in a deploy
+
+| Setup | Approach |
+| --- | --- |
+| One instance | `Migrator::up` on startup is fine |
+| Several instances / rolling deploys | Run `migration up` as a **separate step** before rolling out the new version (a CI job, a Kubernetes Job, or `ExecStartPre=` on one node only) |
+
+Make migrations **backward compatible** with the version that's still running during a rolling deploy ("expand, then contract"):
+
+1. Deploy N+1 with a migration that only **adds** (new nullable column, new table).
+2. Backfill data; switch reads/writes in code.
+3. In a later release, **remove** the old column.
+
+## Zero-downtime checklist
+
+- `/health` endpoint checked by the load balancer, so new instances get traffic only once healthy.
+- Graceful shutdown on `SIGTERM` (already in the tutorial's `main.rs`), so in-flight requests finish.
+- `TimeoutStopSec` / `terminationGracePeriodSeconds` longer than your request timeout.
+- Backward-compatible migrations.
+
+## CI/CD with Jenkins
+
+A minimal declarative pipeline: test with a Postgres service container, build, then deploy the binary.
+
+```groovy title="Jenkinsfile"
+pipeline {
+  agent any
+  environment {
+    TEST_DATABASE_URL = 'postgres://postgres:postgres@localhost:55432/blog_test'
+  }
+  stages {
+    stage('Test') {
+      steps {
+        sh '''
+          docker run -d --rm --name pg-$BUILD_NUMBER -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=blog_test -p 55432:5432 postgres:18
+          until docker exec pg-$BUILD_NUMBER pg_isready -U postgres; do sleep 1; done
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test -- --test-threads=1
+        '''
+      }
+      post { always { sh 'docker stop pg-$BUILD_NUMBER || true' } }
+    }
+    stage('Build') {
+      steps { sh 'cargo build --release --locked' }
+    }
+    stage('Deploy') {
+      when { branch 'main' }
+      steps {
+        sh '''
+          scp target/release/blog-api deploy@api-1:/opt/blog-api/blog-api.new
+          ssh deploy@api-1 "/opt/blog-api/migrate up && sudo mv /opt/blog-api/blog-api.new /opt/blog-api/blog-api && sudo systemctl restart blog-api"
+        '''
+      }
+    }
+  }
+}
+```
+
+Here `/opt/blog-api/migrate` is the migration crate's binary (`cargo build --release -p migration` produces `target/release/migration`), shipped alongside the app.

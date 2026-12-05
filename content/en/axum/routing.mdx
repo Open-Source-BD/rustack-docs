@@ -1,0 +1,149 @@
+---
+title: Routing
+description: Map paths and HTTP methods to handlers, use path parameters and wildcards, nest and merge routers, serve static files and add a fallback.
+level: beginner
+---
+
+## Routes and methods
+
+A `Router` maps a **path** plus a **method router** to handlers. Chain methods on the same path:
+
+```rust
+use axum::{Router, routing::get};
+
+let users = Router::new()
+    .route("/", get(list_users).post(create_user))
+    .route("/{id}", get(get_user).delete(delete_user));
+```
+
+Available method functions: `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `trace`, and `any` (matches every method).
+
+<Callout type="warning" title="Axum 0.8 path syntax">
+Path parameters are written `{id}` and wildcards `{*rest}`. The old `:id` / `*rest` syntax from Axum 0.7 and earlier now **panics at startup** with a message telling you to migrate. Most blog posts online still show the old syntax.
+</Callout>
+
+## Path parameters
+
+```rust
+use axum::extract::Path;
+
+// GET /api/v1/users/42
+async fn get_user(Path(id): Path<u64>) -> String {
+    format!("user {id}")
+}
+
+// GET /api/v1/posts/7/comments/3: several params as a tuple, in order
+async fn get_comment(Path((post_id, comment_id)): Path<(u64, u64)>) -> String {
+    format!("{post_id}/{comment_id}")
+}
+```
+
+If the value can't be parsed (`/users/abc` for a `u64`), Axum responds `400 Bad Request` before your handler runs. You can also deserialize into a struct with named fields that match the parameter names:
+
+```rust
+#[derive(Deserialize)]
+struct CommentPath {
+    post_id: u64,
+    comment_id: u64,
+}
+
+async fn get_comment(Path(p): Path<CommentPath>) -> String {
+    format!("{}/{}", p.post_id, p.comment_id)
+}
+```
+
+## Wildcards
+
+`{*name}` matches the rest of the path, including slashes:
+
+```rust
+// GET /files/docs/2026/report.pdf -> path = "docs/2026/report.pdf"
+async fn serve_file(Path(path): Path<String>) -> String {
+    path
+}
+
+Router::new().route("/files/{*path}", get(serve_file));
+```
+
+## Nesting and merging
+
+Build each feature as its own router, then compose them, like NestJS modules or Express routers:
+
+```rust
+let api_v1 = Router::new()
+    .nest("/users", users)
+    .route("/posts/{post_id}/comments/{comment_id}", get(get_comment));
+
+let app = Router::new()
+    .nest("/api/v1", api_v1)
+    .fallback(not_found);
+```
+
+| Method | Use it to… |
+| --- | --- |
+| `.nest("/prefix", router)` | Mount a router under a path prefix |
+| `.merge(router)` | Combine two routers at the same level (no prefix) |
+| `.nest_service("/prefix", service)` | Mount any Tower service, e.g. a static file server |
+| `.fallback(handler)` | Handle requests that matched no route (custom 404) |
+
+<Callout type="note" title="Paths inside a nested router">
+In the nested `users` router, `"/"` becomes `/api/v1/users` and `"/{id}"` becomes `/api/v1/users/{id}`. Inside the handler, extractors such as `Path` work normally; `OriginalUri` gives you the full path if you need it.
+</Callout>
+
+## Fallback (custom 404)
+
+```rust
+use axum::http::StatusCode;
+
+async fn not_found() -> (StatusCode, &'static str) {
+    (StatusCode::NOT_FOUND, "nothing here")
+}
+```
+
+## Static files and redirects
+
+`tower-http` provides a static file server (enable the `fs` feature):
+
+```rust
+use axum::response::Redirect;
+use tower_http::services::ServeDir;
+
+let app = Router::new()
+    .nest_service("/static", ServeDir::new("public"))
+    .route("/old", get(|| async { Redirect::permanent("/new") }));
+```
+
+<Callout type="tip" title="In production">
+Let Nginx or a CDN serve static assets and keep the Rust server for the API. `ServeDir` is great for development and small internal tools.
+</Callout>
+
+## Handlers can be closures
+
+For tiny endpoints, an async closure is fine:
+
+```rust
+Router::new().route("/ping", get(|| async { "pong" }));
+```
+
+## Organizing routes in a real app
+
+The tutorial uses one function per feature that returns its router:
+
+```rust title="src/routes/mod.rs"
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/health", get(health::health))
+        .nest("/api/auth", auth::router())
+        .nest("/api/posts", posts::router())
+}
+```
+
+`Router<AppState>` means "this router still needs an `AppState`". You provide it once, at the top, with `.with_state(state)`. See [Shared State](/docs/axum/state).
+
+## Common mistakes
+
+| Symptom | Cause |
+| --- | --- |
+| Panic at startup: "Path segments must not start with `:`" | Old `:id` syntax; use `{id}` |
+| Panic: "Overlapping method route" | The same path + method registered twice |
+| `the trait Handler<_, _> is not implemented` | An argument isn't an extractor, the body extractor isn't last, or the return type isn't `IntoResponse`. Add `#[axum::debug_handler]` for a clear error (see [Extractors](/docs/axum/extractors)) |

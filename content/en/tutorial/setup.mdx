@@ -1,0 +1,443 @@
+---
+title: "Tutorial 1: Setup & Database"
+description: Start the Blog API. Create a Cargo workspace, connect to PostgreSQL, write the first migrations and boot an Axum server with config and logging.
+level: beginner
+prerequisites:
+  - Installation done (Rust, PostgreSQL running, sea-orm-cli)
+  - Quickstart completed
+---
+
+## What we're building
+
+Over four chapters you'll build a **Blog API**:
+
+| Method | Path | Auth | Description |
+| --- | --- | --- | --- |
+| `GET` | `/health` | – | Liveness + database check |
+| `POST` | `/api/auth/register` | – | Create an account, get a JWT |
+| `POST` | `/api/auth/login` | – | Log in, get a JWT |
+| `GET` | `/api/auth/me` | ✅ | The current user |
+| `GET` | `/api/posts?page=&per_page=&q=` | – | Paginated, searchable list of published posts |
+| `GET` | `/api/posts/{id}` | – | One post with its author's name |
+| `POST` | `/api/posts` | ✅ | Create a post |
+| `PATCH` | `/api/posts/{id}` | ✅ owner | Update some fields |
+| `DELETE` | `/api/posts/{id}` | ✅ owner | Delete a post |
+
+This chapter sets up the project, the database schema and the server skeleton.
+
+## Create the workspace
+
+<Steps>
+<Step title="Create the app crate">
+
+```bash
+cargo new blog-api
+cd blog-api
+```
+
+</Step>
+<Step title="Create the migration crate">
+
+`sea-orm-cli` scaffolds it for you:
+
+```bash
+sea-orm-cli migrate init
+```
+
+This creates a `migration/` folder with `lib.rs`, `main.rs` and an example migration. We'll replace the example.
+
+</Step>
+<Step title="Write Cargo.toml">
+
+```toml title="Cargo.toml"
+[workspace]
+members = [".", "migration"]
+
+[package]
+name = "blog-api"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+migration = { path = "migration" }
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tower-http = { version = "0.7", features = ["trace", "cors", "timeout"] }
+dotenvy = "0.15"
+chrono = { version = "0.4", features = ["serde"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+argon2 = "0.6"
+validator = { version = "0.21", features = ["derive"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+```
+
+And the migration crate's manifest:
+
+```toml title="migration/Cargo.toml"
+[package]
+name = "migration"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "migration"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[dependencies.sea-orm-migration]
+version = "2"
+features = ["runtime-tokio-rustls", "sqlx-postgres"]
+```
+
+</Step>
+<Step title="Add .env">
+
+```ini title=".env"
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/blog
+JWT_SECRET=change-me-to-a-long-random-string
+APP_ADDR=0.0.0.0:3000
+RUST_LOG=blog_api=debug,tower_http=debug
+```
+
+Add `.env` to `.gitignore`, and commit a copy without secrets as `.env.example`.
+
+</Step>
+</Steps>
+
+<Callout type="note" title="Why these SeaORM features?">
+`sqlx-postgres` picks the Postgres driver; `runtime-tokio-rustls` uses Tokio and a pure-Rust TLS stack (no OpenSSL needed). SeaORM's defaults already include `macros`, `with-chrono`, `with-json` and `with-uuid`.
+</Callout>
+
+## Write the migrations
+
+A migration is a Rust struct with an `up` (apply) and a `down` (revert). Delete the example file and create two migrations.
+
+```rust title="migration/src/m20260101_000001_create_users.rs"
+use sea_orm_migration::{prelude::*, schema::*};
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .create_table(
+                Table::create()
+                    .table(Users::Table)
+                    .if_not_exists()
+                    .col(pk_auto(Users::Id))
+                    .col(string_uniq(Users::Email))
+                    .col(string(Users::Name))
+                    .col(string(Users::PasswordHash))
+                    .col(timestamp_with_time_zone_default_now(Users::CreatedAt))
+                    .to_owned(),
+            )
+            .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(Users::Table).to_owned())
+            .await
+    }
+}
+
+#[derive(DeriveIden)]
+pub enum Users {
+    Table,
+    Id,
+    Email,
+    Name,
+    PasswordHash,
+    CreatedAt,
+}
+```
+
+`DeriveIden` turns `Users::PasswordHash` into the identifier `password_hash` and `Users::Table` into `users`. The helpers from `schema::*` (`pk_auto`, `string_uniq`, …) create `NOT NULL` columns by default.
+
+```rust title="migration/src/m20260101_000002_create_posts.rs"
+use sea_orm_migration::{prelude::*, schema::*};
+
+use super::m20260101_000001_create_users::Users;
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .create_table(
+                Table::create()
+                    .table(Posts::Table)
+                    .if_not_exists()
+                    .col(pk_auto(Posts::Id))
+                    .col(integer(Posts::AuthorId))
+                    .col(string(Posts::Title))
+                    .col(text(Posts::Body))
+                    .col(boolean(Posts::Published).default(false))
+                    .col(timestamp_with_time_zone_default_now(Posts::CreatedAt))
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("fk_posts_author_id")
+                            .from(Posts::Table, Posts::AuthorId)
+                            .to(Users::Table, Users::Id)
+                            .on_delete(ForeignKeyAction::Cascade),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        // Index the foreign key: Postgres does not do this automatically
+        manager
+            .create_index(
+                Index::create()
+                    .name("idx_posts_author_id")
+                    .table(Posts::Table)
+                    .col(Posts::AuthorId)
+                    .to_owned(),
+            )
+            .await
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(Posts::Table).to_owned())
+            .await
+    }
+}
+
+#[derive(DeriveIden)]
+enum Posts {
+    Table,
+    Id,
+    AuthorId,
+    Title,
+    Body,
+    Published,
+    CreatedAt,
+}
+```
+
+Register both in the migrator, in order:
+
+```rust title="migration/src/lib.rs"
+pub use sea_orm_migration::prelude::*;
+
+mod m20260101_000001_create_users;
+mod m20260101_000002_create_posts;
+
+pub struct Migrator;
+
+#[async_trait::async_trait]
+impl MigratorTrait for Migrator {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        vec![
+            Box::new(m20260101_000001_create_users::Migration),
+            Box::new(m20260101_000002_create_posts::Migration),
+        ]
+    }
+}
+```
+
+Run them:
+
+```bash
+sea-orm-cli migrate up
+# or, without the CLI:
+cargo run -p migration -- up
+```
+
+```text
+Applying migration 'm20260101_000001_create_users'
+Migration 'm20260101_000001_create_users' has been applied
+Applying migration 'm20260101_000002_create_posts'
+Migration 'm20260101_000002_create_posts' has been applied
+```
+
+Check the result in `psql`:
+
+```bash
+docker compose exec db psql -U postgres -d blog -c '\d posts'
+```
+
+## Config and state
+
+Load configuration once at startup, fail fast if something is missing:
+
+```rust title="src/config.rs"
+use anyhow::Context;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub database_url: String,
+    pub jwt_secret: String,
+    pub app_addr: String,
+}
+
+impl Config {
+    /// Read config from the environment (and from `.env` in development).
+    pub fn from_env() -> anyhow::Result<Self> {
+        // In production the variables come from systemd/Docker; `.env` is optional.
+        dotenvy::dotenv().ok();
+
+        Ok(Self {
+            database_url: std::env::var("DATABASE_URL").context("DATABASE_URL must be set")?,
+            jwt_secret: std::env::var("JWT_SECRET").context("JWT_SECRET must be set")?,
+            app_addr: std::env::var("APP_ADDR").unwrap_or_else(|_| "0.0.0.0:3000".to_string()),
+        })
+    }
+}
+```
+
+`AppState` holds what every handler needs. `DatabaseConnection` is a connection **pool**, so cloning it is cheap:
+
+```rust title="src/state.rs"
+use sea_orm::DatabaseConnection;
+
+use crate::config::Config;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: DatabaseConnection,
+    pub config: Config,
+}
+```
+
+## A health route
+
+```rust title="src/routes/health.rs"
+use axum::{Json, extract::State};
+use serde_json::{Value, json};
+
+use crate::{error::AppError, state::AppState};
+
+/// Liveness + database check, useful for load balancers and uptime monitors.
+pub async fn health(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    state.db.ping().await?;
+    Ok(Json(json!({ "status": "ok" })))
+}
+```
+
+It returns `AppError`, which you'll write properly in the next chapter. For now, create `src/error.rs` from the [Error Handling](/docs/axum/error-handling) page, or copy it from chapter 2.
+
+## Build the app
+
+```rust title="src/lib.rs"
+pub mod auth;
+pub mod config;
+pub mod entities;
+pub mod error;
+pub mod extract;
+pub mod routes;
+pub mod state;
+
+use std::time::Duration;
+
+use axum::{Router, http::StatusCode};
+use tower_http::{cors::CorsLayer, timeout::TimeoutLayer, trace::TraceLayer};
+
+use crate::state::AppState;
+
+/// Build the application: routes + middleware + state.
+pub fn app(state: AppState) -> Router {
+    routes::router()
+        .layer(TraceLayer::new_for_http())
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(10),
+        ))
+        .layer(CorsLayer::permissive()) // tighten this in production
+        .with_state(state)
+}
+```
+
+<Callout type="tip" title="Building incrementally?">
+`lib.rs` declares modules you'll write in chapters 2 and 3 (`auth`, `entities`, `extract`). Comment those lines out until you get there, and the project compiles at every step.
+</Callout>
+
+## main.rs
+
+```rust title="src/main.rs"
+use std::time::Duration;
+
+use blog_api::{app, config::Config, state::AppState};
+use migration::{Migrator, MigratorTrait};
+use sea_orm::{ConnectOptions, Database};
+use tokio::net::TcpListener;
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let config = Config::from_env()?;
+
+    // Structured logging, controlled by RUST_LOG.
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
+    // Connection pool settings.
+    let mut opts = ConnectOptions::new(&config.database_url);
+    opts.max_connections(20)
+        .min_connections(2)
+        .connect_timeout(Duration::from_secs(5))
+        .sqlx_logging(false);
+    let db = Database::connect(opts).await?;
+
+    // Apply pending migrations on boot (fine for single-instance deploys).
+    Migrator::up(&db, None).await?;
+
+    let addr = config.app_addr.clone();
+    let app = app(AppState { db, config });
+
+    let listener = TcpListener::bind(&addr).await?;
+    tracing::info!("listening on {addr}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+/// Finish in-flight requests on Ctrl+C or SIGTERM (systemd, Docker, Kubernetes).
+async fn shutdown_signal() {
+    let ctrl_c = async { tokio::signal::ctrl_c().await.expect("install Ctrl+C handler") };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! { _ = ctrl_c => {}, _ = terminate => {} }
+    tracing::info!("shutting down");
+}
+```
+
+`main` returns `anyhow::Result<()>`, so `?` works for any startup error and prints a readable message if config is missing or the database is down.
+
+## Checkpoint
+
+```bash
+cargo run
+curl localhost:3000/health   # {"status":"ok"}
+```
+
+Next, model the tables as SeaORM entities and build the CRUD endpoints in [Chapter 2](/docs/tutorial/crud).

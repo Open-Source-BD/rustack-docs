@@ -1,0 +1,150 @@
+---
+title: ইনস্টলেশন
+description: Linux, macOS বা Windows (WSL)-এ Rust, PostgreSQL, SeaORM CLI আর একটি ভালো এডিটর সেটআপ ইনস্টল করুন।
+level: beginner
+prerequisites:
+  - এমন একটি টার্মিনাল যেটাতে আপনি স্বচ্ছন্দ
+  - প্রায় 2 GB খালি ডিস্ক স্পেস
+---
+
+## সংক্ষেপে
+
+আপনার চারটি জিনিস লাগবে:
+
+1. **Rust টুলচেইন** (`rustup`, `cargo`, `rustc`)
+2. **PostgreSQL** (আমরা Docker-এ চালাব, যাতে আপনার মেশিন পরিষ্কার থাকে)
+3. Migration ও কোড জেনারেশনের জন্য **sea-orm-cli**
+4. `rust-analyzer` সহ একটি **এডিটর**
+
+## ১. Rust ইনস্টল করুন
+
+Rust ইনস্টল ও আপডেট করা হয় `rustup` দিয়ে।
+
+<CodeGroup sync="os">
+```bash title="Linux / macOS"
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+# Load cargo into the current shell
+source "$HOME/.cargo/env"
+```
+```bash title="Windows (WSL)"
+# Inside your WSL Ubuntu terminal, same as Linux:
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+```
+</CodeGroup>
+
+Ubuntu/Debian-এ একটি C linker আর OpenSSL header-ও ইনস্টল করুন। কিছু crate ছোট C অংশ কম্পাইল করে:
+
+```bash
+sudo apt update && sudo apt install -y build-essential pkg-config libssl-dev
+```
+
+সবকিছু ঠিক আছে কিনা দেখুন:
+
+```bash
+rustc --version   # rustc 1.97.0 (or newer)
+cargo --version
+```
+
+<Callout type="tip" title="Rust আপডেট রাখুন">
+কয়েক সপ্তাহ পরপর `rustup update` চালান। প্রতি ছয় সপ্তাহে নতুন stable রিলিজ আসে এবং সেগুলো backward compatible।
+</Callout>
+
+প্রতিদিন ব্যবহার করবেন এমন দুটি কম্পোনেন্ট যোগ করুন:
+
+```bash
+rustup component add clippy rustfmt
+```
+
+- `cargo fmt` আপনার কোড ফরম্যাট করে।
+- `cargo clippy` একটি linter যা সাধারণ ভুল ধরে এবং idiomatic কোডের পরামর্শ দেয়।
+
+## ২. PostgreSQL চালান
+
+সবচেয়ে সহজ উপায় Docker। আপনার প্রজেক্টগুলোর জন্য একটি ফোল্ডারে `docker-compose.yml` বানান:
+
+```yaml title="docker-compose.yml"
+services:
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: blog
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+volumes:
+  pgdata:
+```
+
+```bash
+docker compose up -d
+docker compose exec db psql -U postgres -d blog -c "select version();"
+```
+
+<Callout type="note" title="কোন PostgreSQL ভার্সন?">
+PostgreSQL 19 সবচেয়ে নতুন মেজর রিলিজ (নভেম্বর 2026)। উদাহরণগুলোতে 18 ব্যবহার করা হয়েছে, যা managed সার্ভিসগুলোতে বহুল ব্যবহৃত; এই ডকসের সবকিছু দুটোতেই কাজ করে। PostgreSQL 18 থেকে অফিসিয়াল Docker image ডাটা রাখে `/var/lib/postgresql`-এ, তাই উপরের volume সেখানে mount করা।
+</Callout>
+
+<Callout type="note" title="Docker নেই?">
+তাহলে OS-এর প্যাকেজ ম্যানেজার দিয়ে PostgreSQL ইনস্টল করুন (Ubuntu-তে `sudo apt install postgresql`, macOS-এ `brew install postgresql@18`)। তারপর একটি ডাটাবেস বানান: `createdb blog`।
+</Callout>
+
+আপনার connection string হবে:
+
+```ini title=".env"
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/blog
+```
+
+## ৩. sea-orm-cli ইনস্টল করুন
+
+`sea-orm-cli` migration ফাইল ও entity জেনারেট করে, এবং migration চালায়।
+
+```bash
+cargo install sea-orm-cli@^2.0
+sea-orm-cli --version
+```
+
+<Callout type="tip" title="দ্রুত ইনস্টল">
+`cargo install` সোর্স থেকে কম্পাইল করে, কয়েক মিনিট লাগতে পারে। [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) থাকলে `cargo binstall sea-orm-cli` আগে থেকে বানানো binary ডাউনলোড করে।
+</Callout>
+
+## ৪. এডিটর সেটআপ
+
+**rust-analyzer** এক্সটেনশন ইনস্টল করুন। এটা autocomplete, inline type hint, go-to-definition আর inline এরর দেখায়।
+
+| এডিটর | এক্সটেনশন |
+| --- | --- |
+| VS Code | `rust-lang.rust-analyzer` (+ `Cargo.toml`-এর জন্য `tamasfe.even-better-toml`) |
+| JetBrains | RustRover (বিল্ট-ইন) |
+| Neovim / Helix / Zed | LSP-এর মাধ্যমে rust-analyzer (Helix ও Zed-এ বিল্ট-ইন) |
+
+VS Code-এ save করার সময় ফরম্যাট চালু করুন:
+
+```json title=".vscode/settings.json"
+{
+  "editor.formatOnSave": true,
+  "rust-analyzer.check.command": "clippy"
+}
+```
+
+## কাজের আরও কিছু টুল
+
+এগুলো ঐচ্ছিক, তবে পরের চ্যাপ্টারগুলোতে দেখতে পাবেন:
+
+```bash
+cargo install cargo-watch   # re-run on file changes: cargo watch -x run
+cargo install cargo-nextest # faster test runner
+```
+
+## চেকলিস্ট
+
+- [x] `cargo --version` একটি ভার্সন দেখায়
+- [x] `docker compose ps`-এ `db` সার্ভিস চলছে দেখায়
+- [x] `sea-orm-cli --version` কাজ করে
+- [x] Rust কোডের উপর hover করলে এডিটর টাইপ দেখায়
+
+এবার [কুইকস্টার্ট](/docs/quickstart)-এ প্রথম সার্ভার লিখুন।

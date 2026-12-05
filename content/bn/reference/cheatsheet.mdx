@@ -1,0 +1,140 @@
+---
+title: চিটশিট
+description: সবচেয়ে বেশি দরকার হয় এমন কমান্ড ও snippet — Cargo, sea-orm-cli, Axum ও SeaORM — এক পেজে।
+level: beginner
+---
+
+## Cargo
+
+| কমান্ড | কাজ |
+| --- | --- |
+| `cargo new app` | নতুন binary প্রজেক্ট |
+| `cargo add axum@0.8` | Dependency যোগ |
+| `cargo add tokio --features full` | Feature সহ যোগ |
+| `cargo run` / `cargo run -p migration -- up` | চালানো (workspace-এর একটি member) |
+| `cargo watch -x run` | Save করলেই আবার চালানো (`cargo-watch`) |
+| `cargo check` | দ্রুত টাইপ-চেক, binary ছাড়া |
+| `cargo test` / `cargo test name` | টেস্ট চালানো (নাম দিয়ে filter) |
+| `cargo fmt` / `cargo clippy` | ফরম্যাট / lint |
+| `cargo build --release` | `target/release/`-এ অপটিমাইজড binary |
+| `cargo tree -i crate` | এই crate আমার build-এ কেন? |
+| `cargo update` | semver সীমার মধ্যে `Cargo.lock` আপডেট |
+
+## sea-orm-cli
+
+| কমান্ড | কাজ |
+| --- | --- |
+| `sea-orm-cli migrate init` | `migration/` crate তৈরি |
+| `sea-orm-cli migrate generate add_x` | নতুন migration ফাইল |
+| `sea-orm-cli migrate up` / `down` | সব প্রয়োগ / একটি রোলব্যাক |
+| `sea-orm-cli migrate status` | কী কী প্রয়োগ হয়েছে |
+| `sea-orm-cli migrate fresh` | সব মুছে আবার প্রয়োগ (শুধু ডেভে!) |
+| `sea-orm-cli generate entity -o src/entities --entity-format dense` | DB থেকে entity |
+
+## Axum
+
+```rust
+// Router
+Router::new()
+    .route("/items", get(list).post(create))
+    .route("/items/{id}", get(show).patch(update).delete(remove))
+    .nest("/api", api_router)
+    .fallback(not_found)
+    .layer(TraceLayer::new_for_http())
+    .with_state(state);
+
+// Handler signature: extractors in, IntoResponse out (body extractor last)
+async fn create(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<i32>,
+    Query(q): Query<ListParams>,
+    Json(body): Json<CreateItem>,
+) -> Result<(StatusCode, Json<Item>), AppError> { todo!() }
+
+// Responses
+Json(value)                                   // 200 + JSON
+(StatusCode::CREATED, Json(value))            // custom status
+StatusCode::NO_CONTENT                        // empty
+(StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], body)
+
+// Serve
+let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
+axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+```
+
+## SeaORM
+
+```rust
+// Read
+Entity::find().all(db).await?;                          // Vec<Model>
+Entity::find_by_id(id).one(db).await?;                  // Option<Model>
+Entity::find()
+    .filter(COLUMN.title.ilike("%rust%"))
+    .filter(COLUMN.views.gte(10))
+    .order_by_desc(COLUMN.created_at)
+    .limit(20)
+    .all(db).await?;
+Entity::find().count(db).await?;                        // u64
+let p = Entity::find().paginate(db, 20);
+p.fetch_page(0).await?; p.num_items_and_pages().await?;
+
+// Create
+ActiveModel { title: Set(t), ..Default::default() }.insert(db).await?;
+Entity::insert_many(models).exec(db).await?;
+
+// Update
+let mut am = model.into_active_model();
+am.title = Set(new_title);
+am.update(db).await?;
+Entity::update_many().col_expr(COLUMN.views, Expr::col(COLUMN.views).add(1))
+    .filter(COLUMN.id.eq(id)).exec(db).await?;
+
+// Delete
+Entity::delete_by_id(id).exec(db).await?;
+model.delete(db).await?;
+
+// Relations
+model.find_related(post::Entity).all(db).await?;            // lazy
+post::Entity::find().find_also_related(user::Entity).all(db).await?; // (post, Option<user>)
+user::Entity::load().with(post::Entity).all(db).await?;     // no N+1
+
+// Transaction
+let txn = db.begin().await?;  /* … &txn … */  txn.commit().await?;
+```
+
+## প্রায়ই import করতে হয় এমন trait \{#common-traits-to-import}
+
+```rust
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityLoaderTrait, EntityTrait, ExprTrait,
+    IntoActiveModel, ModelTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
+};
+```
+
+## API-এর জন্য HTTP status code
+
+| কোড | কখন |
+| --- | --- |
+| 200 OK | সফল read/update |
+| 201 Created | রিসোর্স তৈরি হয়েছে |
+| 204 No Content | সফল delete |
+| 400 Bad Request | ভুল আকারের request |
+| 401 Unauthorized | Credential নেই/অবৈধ |
+| 403 Forbidden | Authenticated কিন্তু অনুমতি নেই |
+| 404 Not Found | এমন রিসোর্স নেই |
+| 409 Conflict | ডুপ্লিকেট / state conflict |
+| 422 Unprocessable Entity | Validation ফেইল |
+| 429 Too Many Requests | Rate limit-এ আটকেছে |
+| 500 Internal Server Error | বাগ বা dependency ফেইল |
+
+## psql
+
+| কমান্ড | কাজ |
+| --- | --- |
+| `\l` / `\c blog` | ডাটাবেস তালিকা / কানেক্ট |
+| `\dt` / `\d posts` | টেবিল তালিকা / টেবিলের বিবরণ |
+| `\di` | Index তালিকা |
+| `\x` | Expanded আউটপুট চালু/বন্ধ |
+| `\timing` | Query-এর সময় দেখানো |
