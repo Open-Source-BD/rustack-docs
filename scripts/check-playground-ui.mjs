@@ -575,6 +575,23 @@ const CHECKS = [
     },
   },
   {
+    name: "1440x700: schema cards keep their full height; the list scrolls instead",
+    viewport: { width: 1440, height: 700 },
+    async run(page) {
+      await open(page);
+      await page.waitForSelector("#pg-schema-list li button");
+      const { squashed, scrolls } = await page.evaluate(() => {
+        const list = document.getElementById("pg-schema-list");
+        const squashed = [...list.children]
+          .filter((card) => card.scrollHeight > card.clientHeight + 1)
+          .map((card) => `${card.querySelector("button").textContent}: ${card.clientHeight} < ${card.scrollHeight}`);
+        return { squashed, scrolls: list.scrollHeight > list.clientHeight };
+      });
+      assert(squashed.length === 0, `squashed cards: ${squashed.join("; ")}`);
+      assert(scrolls, "the schema list should overflow and scroll at 700px tall");
+    },
+  },
+  {
     name: "1440x900: both rails closed: 56px, toggles inside and centred; light mode (screenshot)",
     viewport: { width: 1440, height: 900 },
     async run(page) {

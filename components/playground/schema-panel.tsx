@@ -67,7 +67,7 @@ export function SchemaPanel({
         id={LIST_ID}
         inert={state === "closed"}
         className={cn(
-          "grid gap-3 sm:grid-cols-2 lg:min-h-0 lg:min-w-[calc(16.5rem-1px)] lg:flex-1 lg:grid-cols-1 lg:content-start lg:overflow-y-auto lg:px-3.5 lg:pt-1 lg:pb-4",
+          "grid auto-rows-max gap-3 sm:grid-cols-2 lg:min-h-0 lg:min-w-[calc(16.5rem-1px)] lg:flex-1 lg:grid-cols-1 lg:content-start lg:overflow-y-auto lg:px-3.5 lg:pt-1 lg:pb-4",
           // Fades out, then (visibility) leaves the focus order; pre-hydration too, where `inert` is not set yet.
           "lg:motion-safe:[transition:opacity_180ms,visibility_180ms]",
           CLOSED,
