@@ -340,6 +340,58 @@ const CHECKS = [
     },
   },
   {
+    name: "#empty=1 then Use the sample data: the example auto-runs on the new database",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: "#empty=1" });
+      await sleep(1_000);
+      assert(!(await hasResultsTable(page)), "the empty database auto-ran");
+      const link = await page.waitForSelector("::-p-xpath(//main//a[normalize-space()='Use the sample blog data instead'])");
+      await link.click();
+      await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 30_000 });
+    },
+  },
+  {
+    name: "after an error, ] shows the next result in Results",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: `#sql=${b64url("SELEC 1;")}` });
+      await page.click(RUN);
+      await page.waitForSelector('[data-pg-output] [role="alert"]', { timeout: 10_000 });
+      await page.evaluate(() => document.activeElement?.blur());
+      await page.keyboard.press("]");
+      await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
+      const tab = await page.evaluate(() => document.querySelector('[data-pg-output] [role="tab"][aria-selected="true"]')?.textContent);
+      assert(tab === "Results", `selected tab is ${tab}`);
+    },
+  },
+  {
+    name: "status line says 1 row (singular)",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: `#sql=${b64url("SELECT 1 AS one;")}` });
+      await page.click(RUN);
+      await page.waitForSelector("[data-pg-output] table", { timeout: 10_000 });
+      const parts = await page.evaluate(() => [...document.querySelectorAll('main [role="status"] > span')].map((e) => e.textContent));
+      assert(parts.some((t) => /^1 row · [\d.]+ ms$/.test(t)), `status parts are ${JSON.stringify(parts)}`);
+    },
+  },
+  {
+    name: "Alt+] navigates (AltGr layouts); Ctrl+] does not",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      const total = await page.evaluate(() => document.querySelectorAll("#pg-examples-list li button").length);
+      const press = (init) => page.evaluate((i) => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "]", bubbles: true, ...i })), init);
+      await press({ ctrlKey: true });
+      let progress = await lessonProgress(page);
+      assert(progress === `1/${total}`, `Ctrl+] moved to ${progress}`);
+      await press({ altKey: true });
+      progress = await lessonProgress(page);
+      assert(progress === `2/${total}`, `Alt+] shows ${progress}`);
+    },
+  },
+  {
     name: "375x812: horizontal overflow (mobile is Task 6)",
     viewport: { width: 375, height: 812 },
     info: true,

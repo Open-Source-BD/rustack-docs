@@ -104,6 +104,7 @@ export function Playground({
     setExampleId(next.id);
     setSql(next.sql);
     setOutput(IDLE_OUTPUT);
+    setOutputTab("results");
     setPendingRun(shouldAutoRun({ mutates: next.mutates, fromSqlLink: false, emptyDb: empty }));
   };
 
@@ -128,7 +129,8 @@ export function Playground({
         setSql(fromHash.sql);
         setOutput(IDLE_OUTPUT);
       }
-    } else if (target && target.id !== exampleId) {
+    } else if (target && (target.id !== exampleId || fromHash.empty !== emptyDb)) {
+      // Also when only the database changes (e.g. "Use the sample data" from #empty=1): run it on the new one.
       select(target, fromHash.empty);
     } else if (fromHash.empty) {
       setPendingRun(false);
@@ -188,11 +190,11 @@ export function Playground({
     if (pendingRun && db.status === "ready" && db.db === dbRef.current && !running) runPending();
   }, [pendingRun, db, running]);
 
-  // On an error, show Messages, where the error is (its role="alert" announces it once).
-  const [seenError, setSeenError] = React.useState(0);
-  if (run.kind === "error" && run.token !== seenError) {
-    setSeenError(run.token);
-    setOutputTab("messages");
+  // Each new result picks its tab: Messages for an error (its role="alert" announces it once), else Results.
+  const [seenRun, setSeenRun] = React.useState(0);
+  if (run.kind !== "idle" && run.token !== seenRun) {
+    setSeenRun(run.token);
+    setOutputTab(run.kind === "error" ? "messages" : "results");
   }
 
   // Visited: marked when selected, after hydration so the hash has been applied.
@@ -270,9 +272,11 @@ export function Playground({
   const examplesState: PanelState | undefined = isHydrated ? (panels.examples ?? "open") : undefined;
   const schemaState: PanelState | undefined = isHydrated ? (panels.schema ?? (wide ? "open" : "closed")) : undefined;
 
-  // `[` / `]`: previous / next example, unless typing somewhere or a modifier is held.
+  // `[` / `]`: previous / next example, unless typing somewhere or Ctrl/Meta/Shift is held.
+  // Alt and AltGr are allowed: some keyboard layouts need them for brackets (AltGr can report Ctrl+Alt).
   const onLessonKey = React.useEffectEvent((e: KeyboardEvent) => {
-    if ((e.key !== "[" && e.key !== "]") || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.key !== "[" && e.key !== "]") return;
+    if (((e.ctrlKey || e.metaKey) && !e.getModifierState("AltGraph")) || e.shiftKey) return;
     if (e.target instanceof Element && e.target.closest('.cm-editor, input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
     const target = e.key === "[" ? prev : nextId;
     if (!target) return;
@@ -291,7 +295,7 @@ export function Playground({
   else if (run.kind === "ok") {
     const last = [...run.results].reverse();
     const rows = last.find((r) => r.fields.length)?.rows.length ?? last.find((r) => typeof r.affectedRows === "number")?.affectedRows ?? 0;
-    runStatus = d.rowsTime.replace("{rows}", String(rows)).replace("{ms}", run.ms.toFixed(1));
+    runStatus = (rows === 1 ? d.rowsTimeOne : d.rowsTime).replace("{rows}", String(rows)).replace("{ms}", run.ms.toFixed(1));
   }
   const status = (
     <>
