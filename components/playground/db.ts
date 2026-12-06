@@ -20,7 +20,7 @@ export type DbState = { status: "loading"; stage: DbStage } | { status: "ready";
 export type RunState =
   | { kind: "idle" }
   | { kind: "ok"; token: number; results: PgResult[]; ms: number }
-  | { kind: "error"; token: number; message: string; detail?: string; hint?: string; ms: number };
+  | { kind: "error"; token: number; message: string; detail?: string; hint?: string; position?: string; location?: { line: number; column: number }; ms: number };
 
 /**
  * PGlite is self-hosted from /pglite (see scripts/copy-pglite.mjs) and loaded

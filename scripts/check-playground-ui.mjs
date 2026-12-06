@@ -314,6 +314,26 @@ const CHECKS = [
     },
   },
   {
+    name: "an error in the second statement is underlined and located in Messages",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: `#sql=${b64url("SELECT 1;\nSELECT nme FROM users;")}` });
+      await page.click(RUN);
+      await page.waitForSelector('[data-pg-output] [role="alert"]', { timeout: 10_000 });
+      const { mark, text } = await page.evaluate(() => ({
+        mark: [...document.querySelectorAll("#pg-sql-pane .cm-pg-error")].map((e) => e.textContent).join(""),
+        text: document.querySelector('[data-pg-output] [role="alert"]')?.textContent ?? "",
+      }));
+      assert(mark === "nme", `underlined text is "${mark}"`);
+      assert(text.includes("line 2, column 8"), `Messages say "${text}"`);
+      await shot(page, "playground-error-underline");
+      await page.click("#pg-sql-pane .cm-content");
+      await page.keyboard.type("x");
+      const left = await page.evaluate(() => document.querySelectorAll("#pg-sql-pane .cm-pg-error").length);
+      assert(left === 0, `${left} underline(s) left after typing`);
+    },
+  },
+  {
     name: "Reset is enabled after the database fails to load",
     viewport: { width: 1440, height: 900 },
     async run(page) {

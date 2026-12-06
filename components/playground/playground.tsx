@@ -8,7 +8,7 @@ import { Tab, Tabs, TabsList, TabsPanel } from "@/components/expressive/tabs";
 import { cn } from "@/lib/expressive/utils";
 import type { Dict } from "@/lib/i18n";
 import type { Category, Example } from "@/lib/playground/examples";
-import { neighbors, shouldAutoRun, sqlMutates, type PanelState } from "@/lib/playground/workbench";
+import { errorLocation, neighbors, shouldAutoRun, sqlMutates, type PanelState } from "@/lib/playground/workbench";
 import type { Locale } from "@/lib/site";
 import { createDatabase, readSchema, type DbState, type PgDb, type RunState } from "./db";
 import { ExampleList } from "./example-list";
@@ -94,6 +94,10 @@ export function Playground({
   const editor = React.useRef<SqlEditorHandle>(null);
   const dbRef = React.useRef<PgDb | null>(null);
   const runCounter = React.useRef(0);
+  const latestSql = React.useRef(sql);
+  React.useEffect(() => {
+    latestSql.current = sql;
+  });
   const { visited, markVisited } = useVisited();
 
   const example = examples.find((e) => e.id === exampleId);
@@ -161,6 +165,7 @@ export function Playground({
     const token = ++runCounter.current;
     const text = sql;
     setOutput((o) => ({ ...o, wanted: token }));
+    editor.current?.markError(null);
     setRunning(true);
     const started = performance.now();
     let result: RunState;
@@ -170,8 +175,20 @@ export function Playground({
       // The data may now differ from the sample, whichever example is showing.
       if (sqlMutates(text)) setDbChanged(true);
     } catch (e) {
-      const err = e as { message?: string; detail?: string; hint?: string };
-      result = { kind: "error", token, message: err.message ?? String(e), detail: err.detail, hint: err.hint, ms: performance.now() - started };
+      const err = e as { message?: string; detail?: string; hint?: string; position?: string };
+      // `position` is relative to the whole submitted script. Underline it only while the editor still holds that script.
+      const where = errorLocation(text, err.position);
+      if (where && runCounter.current === token && latestSql.current === text) editor.current?.markError(where);
+      result = {
+        kind: "error",
+        token,
+        message: err.message ?? String(e),
+        detail: err.detail,
+        hint: err.hint,
+        position: err.position,
+        location: where ? { line: where.line, column: where.column } : undefined,
+        ms: performance.now() - started,
+      };
       // A failed statement inside BEGIN leaves the session aborted; start clean next time.
       await instance.exec("ROLLBACK").catch(() => {});
     }
@@ -210,6 +227,7 @@ export function Playground({
   const choose = (id: string) => {
     const next = examples.find((e) => e.id === id);
     if (!next) return;
+    editor.current?.markError(null);
     // The new hash has no empty=1, so the sample data is (re)loaded.
     select(next, false);
     history.replaceState(null, "", `#example=${id}`);

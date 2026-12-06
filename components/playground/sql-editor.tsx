@@ -5,8 +5,9 @@ import { autocompletion, closeBrackets } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { PostgreSQL, sql, type SQLNamespace } from "@codemirror/lang-sql";
 import { bracketMatching, syntaxHighlighting } from "@codemirror/language";
-import { Compartment, EditorState } from "@codemirror/state";
+import { Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
 import {
+  Decoration,
   EditorView,
   drawSelection,
   highlightActiveLine,
@@ -20,7 +21,25 @@ import { editorTheme as theme, highlight } from "./editor-theme";
 export interface SqlEditorHandle {
   insert: (text: string) => void;
   focus: () => void;
+  /** Underlines a range (an error position); null clears it. Any edit clears it too. */
+  markError: (range: { from: number; to: number } | null) => void;
 }
+
+const setErrorMark = StateEffect.define<{ from: number; to: number } | null>();
+const errorMark = Decoration.mark({ class: "cm-pg-error" });
+const errorField = StateField.define({
+  create: () => Decoration.none,
+  update(deco, tr) {
+    if (tr.docChanged) return Decoration.none;
+    for (const e of tr.effects) {
+      if (!e.is(setErrorMark)) continue;
+      const r = e.value;
+      return r && r.from < r.to && r.to <= tr.state.doc.length ? Decoration.set([errorMark.range(r.from, r.to)]) : Decoration.none;
+    }
+    return deco;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
 
 interface Props {
   value: string;
@@ -65,6 +84,7 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, Props>(function SqlEd
           language.current.of(sql({ dialect: PostgreSQL, schema, upperCaseKeywords: true })),
           syntaxHighlighting(highlight),
           theme,
+          errorField,
           placeholder ? placeholderExt(placeholder) : [],
           EditorView.contentAttributes.of({ "aria-label": label }),
           EditorView.updateListener.of((u) => {
@@ -106,6 +126,9 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, Props>(function SqlEd
     },
     focus() {
       view.current?.focus();
+    },
+    markError(range) {
+      view.current?.dispatch({ effects: setErrorMark.of(range) });
     },
   }));
 

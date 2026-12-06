@@ -112,6 +112,9 @@ export function Messages({ run, dict, note, runHint }: { run: RunState; dict: Di
           <div className="flex min-w-0 flex-col gap-1">
             <p className="text-title-small">{d.error}</p>
             <p className="font-mono text-body-medium break-words">{run.message}</p>
+            {run.location && (
+              <p className="text-body-small">{d.atLine.replace("{line}", String(run.location.line)).replace("{column}", String(run.location.column))}</p>
+            )}
             {run.detail && <p className="font-mono text-body-small break-words">{run.detail}</p>}
             {run.hint && <p className="text-body-small">{run.hint}</p>}
           </div>

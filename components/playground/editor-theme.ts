@@ -34,6 +34,11 @@ export const editorTheme = EditorView.theme({
     backgroundColor: "var(--ex-color-secondary-container)",
     color: "var(--ex-color-on-secondary-container)",
   },
+  ".cm-pg-error": {
+    textDecoration: "underline wavy var(--ex-color-error)",
+    textDecorationThickness: "1.5px",
+    textUnderlineOffset: "3px",
+  },
   ".cm-placeholder": { color: "var(--ex-color-on-surface-variant)" },
 });
 
