@@ -142,3 +142,7 @@ Mobile, median of 3 runs, 2026-12-06.
 | /bn/docs/tutorial/crud/ | 39.7 | 756.2 | 242.3 | 17.6 | 100 | 0.91 | 60 | 0.000 | 527.6 |
 
 **Lazy retry (Task 9 fix) — kept.** `next/dynamic` was replaced by a shared `components/docs/use-lazy-dialog.ts` (`lazyLoader` + `useLazyDialog`): the dialog component is rendered only after its module resolves (no Suspense, nothing throws during render), and a failed load closes the dialog, puts focus back and forgets the failed request so the next open retries. Without `next/dynamic`'s wrapper the initial JS also drops slightly: docs 243.5 → 242.3 KB gz, home 241.5 → 240.3. LCP 0.91 s everywhere; CLS unchanged. The machine was loaded (load average 13–16) during this run, so TBT was noisy (home 43 ms in the table, 15 ms median of 5 reruns). An interleaved A/B on `/bn/docs/tutorial/crud/`, 6 runs each served side by side, gave the same LCP and TBT medians of about 36 ms (previous commit 6223ae1) vs about 33 ms (this change).
+
+## Task 10: skipped — not needed
+
+The Fonts section above shows no `noto-sans-bengali` file is requested on English pages (the `@font-face` is unused there, so the browser never downloads it; unicode-range already does the job). Per the task's Step 1 the Bengali font is left as is and no code changed.
