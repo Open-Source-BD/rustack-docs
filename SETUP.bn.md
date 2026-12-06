@@ -38,6 +38,8 @@ make rollback                 # দরকার হলে আগের রিল
 
 ## Docker
 
+`docker compose up -d --build` `.env` থেকে `NEXT_PUBLIC_SITE_URL` নিয়ে ইমেজ বিল্ডে পাঠায়; এটি `.env`-এ না দিলে সাইট noindex হয়ে যাবে।
+
 ```bash
 docker build -t rustack-docs .
 docker run -d -p 8080:80 --restart unless-stopped rustack-docs

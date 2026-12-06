@@ -1,8 +1,10 @@
 /**
  * Checks the built static site (out/) for SEO essentials. Run after `npm run build`.
  *
- *   EXPECT_SITE_URL   origin the build was made with (default http://localhost:3000)
- *   EXPECT_INDEXABLE  "1" when the build should be indexable (no noindex)
+ * Expectations default to what the build itself resolved: `.env` is loaded (without overriding variables already
+ * set, like Next) and fed to the same helpers as next.config.ts. Optional explicit overrides:
+ *   EXPECT_SITE_URL   origin the build was made with
+ *   EXPECT_INDEXABLE  "1" / "0" to force indexable / non-indexable
  *
  * To add a check, push `{ name, run }` onto `checks`; throw (or call `assert`) to fail.
  */
@@ -11,10 +13,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { flatNav } from "../lib/nav.ts";
+import { isIndexable, resolveSiteUrl } from "../lib/site-url.ts";
+
+// Same precedence as Next: variables already in the environment win over .env.
+if (existsSync(join(import.meta.dirname, "..", ".env"))) process.loadEnvFile(join(import.meta.dirname, "..", ".env"));
 
 export const OUT = join(import.meta.dirname, "..", "out");
-export const expectedUrl = (process.env.EXPECT_SITE_URL ?? "http://localhost:3000").replace(/\/$/, "");
-export const expectIndexable = process.env.EXPECT_INDEXABLE === "1";
+export const expectedUrl = (process.env.EXPECT_SITE_URL ?? resolveSiteUrl(process.env).url).replace(/\/$/, "");
+export const expectIndexable = process.env.EXPECT_INDEXABLE ? process.env.EXPECT_INDEXABLE === "1" : isIndexable(process.env);
 
 /** Reads a file under out/ (path relative to out/). */
 export function readOut(path: string): string {
@@ -102,6 +108,15 @@ for (const path of pages) {
       const robots = metaContent(html(), "robots") ?? "";
       if (expectIndexable) assert.ok(!/noindex/.test(robots), `unexpected noindex: ${robots}`);
       else assert.match(robots, /noindex/);
+    },
+  });
+}
+
+for (const l of ["en", "bn"]) {
+  checks.push({
+    name: `/${l}/docs/ redirect stub is noindex`,
+    run() {
+      assert.match(metaContent(readOut(`${l}/docs/index.html`), "robots") ?? "", /noindex/);
     },
   });
 }

@@ -36,7 +36,8 @@ async function resolve(params: PageProps<"/[lang]/docs/[[...slug]]">["params"]) 
 
 export async function generateMetadata({ params }: PageProps<"/[lang]/docs/[[...slug]]">): Promise<Metadata> {
   const { locale, slug } = await resolve(params);
-  const doc = slug ? getDoc(locale, slug) : null;
+  if (!slug) return { robots: { index: false, follow: true } }; // JS-only redirect stub
+  const doc = getDoc(locale, slug);
   if (!doc) return {};
   return pageMetadata({
     locale,

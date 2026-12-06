@@ -7,7 +7,9 @@ pipeline {
     NEXT_TELEMETRY_DISABLED = '1'
     DEPLOY_HOST = 'deploy@docs-1'            // change me
     DEPLOY_PATH = '/var/www/rustack-docs'
-    NEXT_PUBLIC_SITE_URL = ''  // set to https://your-domain to make the build indexable
+    // NEXT_PUBLIC_SITE_URL is deliberately not set here (assigning it would override the agent/global value).
+    // Set it to https://your-domain via the agent or global environment (or a credentials binding) to make the
+    // build indexable. Without it the build is non-indexable (noindex, robots Disallow) and verify:seo expects that.
   }
   stages {
     stage('Install')  { steps { sh 'npm ci --no-audit --no-fund' } }

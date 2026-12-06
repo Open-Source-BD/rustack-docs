@@ -6,7 +6,11 @@
 # Settings come from .env (copy .env.example).
 services:
   docs:
-    build: .
+    build:
+      context: .
+      args:
+        # .env is not in the build context; pass the URL so the image is indexable (empty = noindex build).
+        NEXT_PUBLIC_SITE_URL: "${NEXT_PUBLIC_SITE_URL:-}"
     image: rustack-docs:latest
     restart: unless-stopped
     ports:

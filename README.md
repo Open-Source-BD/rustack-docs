@@ -207,8 +207,10 @@ JSON-LD (TechArticle, BreadcrumbList, WebSite).
 3. Sitemaps: submit `https://<your-domain>/sitemap.xml`.
 4. URL Inspection: inspect `/en/` and `/bn/`, then Request indexing.
 
+Docker Compose passes `NEXT_PUBLIC_SITE_URL` from `.env` to the image build; set it there before `docker compose up -d --build`, or the site ships noindexed.
+
 Check a build locally with `make verify-seo`, or after any build with
-`EXPECT_SITE_URL=https://docs.example.com EXPECT_INDEXABLE=1 npm run verify:seo`.
+`npm run verify:seo` (it reads the same `NEXT_PUBLIC_SITE_URL` / `.env`; `EXPECT_SITE_URL` and `EXPECT_INDEXABLE=1|0` override).
 
 ### CI/CD
 
