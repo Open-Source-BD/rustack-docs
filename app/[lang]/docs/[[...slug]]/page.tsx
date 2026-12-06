@@ -7,16 +7,19 @@ import { Breadcrumb, BreadcrumbItem } from "@/components/expressive/breadcrumb";
 import { Alert } from "@/components/expressive/alert";
 import { LevelBadge } from "@/components/docs/level-badge";
 import { Toc } from "@/components/docs/toc";
+import { JsonLd } from "@/components/seo/json-ld";
 import { allSlugs, getDoc } from "@/lib/content";
 import { t } from "@/lib/i18n";
 import { renderMdx } from "@/lib/mdx";
 import { extractToc } from "@/lib/toc";
-import { pageMetadata } from "@/lib/seo";
+import { absoluteUrl, pageMetadata } from "@/lib/seo";
 import { docHref, findPage, neighbours } from "@/lib/nav";
 import { isLocale, locales, site, type Locale } from "@/lib/site";
 import { cn } from "@/lib/expressive/utils";
 
 export const dynamicParams = false;
+
+const proficiency = { beginner: "Beginner", intermediate: "Intermediate", advanced: "Expert" } as const;
 
 export function generateStaticParams() {
   return locales.flatMap((lang) => [
@@ -56,9 +59,35 @@ export default async function DocPage({ params }: PageProps<"/[lang]/docs/[[...s
   const { prev, next } = neighbours(slug);
   const content = await renderMdx(doc.body, locale);
   const level = doc.frontmatter.level ?? page.level;
+  const sectionSlug = page.section.items[0]!.slug;
+  const url = absoluteUrl(docHref(locale, slug));
+  const jsonLd = [
+    {
+      "@context": "https://schema.org",
+      "@type": "TechArticle",
+      headline: doc.frontmatter.title,
+      description: doc.frontmatter.description,
+      inLanguage: locale,
+      url,
+      mainEntityOfPage: url,
+      proficiencyLevel: proficiency[level],
+      ...(doc.modifiedAt ? { dateModified: doc.modifiedAt } : {}),
+      isPartOf: { "@type": "WebSite", name: site.name, url: absoluteUrl(`/${locale}/`) },
+    },
+    {
+      "@context": "https://schema.org",
+      "@type": "BreadcrumbList",
+      itemListElement: [
+        { name: d.home, path: `/${locale}/` },
+        { name: page.section.title[locale], path: docHref(locale, sectionSlug) },
+        { name: page.title[locale], path: docHref(locale, slug) },
+      ].map((c, i) => ({ "@type": "ListItem", position: i + 1, name: c.name, item: absoluteUrl(c.path) })),
+    },
+  ];
 
   return (
     <div className="grid xl:grid-cols-[minmax(0,1fr)_15rem]">
+      <JsonLd data={jsonLd} />
       <main id="main" tabIndex={-1} className="min-w-0 px-5 pt-8 pb-24 outline-none sm:px-10 lg:px-14">
         <article
           className="mx-auto max-w-3xl"

@@ -128,6 +128,65 @@ checks.push({
   },
 });
 
+type LdNode = { "@type"?: string; [key: string]: any }; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+/** Parsed contents of every `<script type="application/ld+json">` in the HTML. */
+function jsonLd(html: string): LdNode[] {
+  return [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]!));
+}
+
+checks.push({
+  name: "/en/docs/axum/routing/ JSON-LD TechArticle",
+  run() {
+    const path = "/en/docs/axum/routing/";
+    const blocks = jsonLd(readOut(`${path.slice(1)}index.html`));
+    const a = blocks.find((b) => b["@type"] === "TechArticle");
+    assert.ok(a, "missing TechArticle");
+    assert.ok(a.headline && a.description, "missing headline/description");
+    assert.equal(a.inLanguage, "en");
+    assert.equal(a.url, expectedUrl + path);
+    assert.equal(a.isPartOf?.["@type"], "WebSite");
+    assert.ok(["Beginner", "Intermediate", "Expert"].includes(a.proficiencyLevel), `bad proficiencyLevel ${a.proficiencyLevel}`);
+    const entry = readOut("sitemap.xml").split("<url>").find((u) => u.includes(`<loc>${expectedUrl + path}</loc>`));
+    assert.ok(entry, "page not in sitemap");
+    const lastmod = entry.match(/<lastmod>([^<]*)<\/lastmod>/)?.[1];
+    assert.equal(a.dateModified, lastmod, "dateModified must match sitemap lastmod (both present or both absent)");
+  },
+});
+
+checks.push({
+  name: "/en/docs/axum/routing/ JSON-LD BreadcrumbList",
+  run() {
+    const html = readOut("en/docs/axum/routing/index.html");
+    const list = jsonLd(html).find((b) => b["@type"] === "BreadcrumbList");
+    assert.ok(list, "missing BreadcrumbList");
+    const items = list.itemListElement as { position: number; name: string; item: string }[];
+    assert.equal(items.length, 3);
+    assert.deepEqual(items.map((i) => i.position), [1, 2, 3]);
+    for (const i of items) assert.ok(i.item.startsWith(`${expectedUrl}/`), `item not absolute: ${i.item}`);
+    assert.equal(items[0]!.item, `${expectedUrl}/en/`);
+    assert.equal(items[2]!.item, `${expectedUrl}/en/docs/axum/routing/`);
+    // Names must match the visible breadcrumb (the nav that contains the page's "current" item).
+    const nav = [...html.matchAll(/<nav[^>]*>[\s\S]*?<\/nav>/g)].map((m) => m[0]).find((n) => /aria-current="page"/.test(n) && /<ol/.test(n) && n.includes(items[0]!.name));
+    assert.ok(nav, "visible breadcrumb not found");
+    const visible = [...nav.matchAll(/<li[^>]*>([\s\S]*?)<\/li>/g)].map((m) => m[1]!.replace(/<[^>]*>/g, "").trim()).filter(Boolean);
+    assert.deepEqual(visible.slice(0, 3), items.map((i) => i.name));
+  },
+});
+
+for (const l of ["bn", "en"]) {
+  checks.push({
+    name: `/${l}/ JSON-LD WebSite`,
+    run() {
+      const w = jsonLd(readOut(`${l}/index.html`)).find((b) => b["@type"] === "WebSite");
+      assert.ok(w, "missing WebSite");
+      assert.equal(w.inLanguage, l);
+      assert.ok(w.name);
+      assert.equal(w.url, `${expectedUrl}/${l}/`);
+    },
+  });
+}
+
 let failed = 0;
 for (const { name, run } of checks) {
   try {

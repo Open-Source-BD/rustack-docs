@@ -15,10 +15,11 @@ import { CodeBlock } from "@/components/expressive/code-block";
 import { Footer } from "@/components/docs/footer";
 import { Header } from "@/components/docs/header";
 import { LevelBadge } from "@/components/docs/level-badge";
+import { JsonLd } from "@/components/seo/json-ld";
 import { highlight } from "@/lib/highlight";
 import { t } from "@/lib/i18n";
 import { docHref, findPage, learningPaths } from "@/lib/nav";
-import { pageMetadata } from "@/lib/seo";
+import { absoluteUrl, pageMetadata } from "@/lib/seo";
 import { isLocale, site, type Level, type Locale } from "@/lib/site";
 
 const copy = {
@@ -128,6 +129,16 @@ export default async function Home({ params }: PageProps<"/[lang]">) {
 
   return (
     <>
+      <JsonLd
+        data={{
+          "@context": "https://schema.org",
+          "@type": "WebSite",
+          name: site.name,
+          url: absoluteUrl(`/${locale}/`),
+          inLanguage: locale,
+          description: c.lead.replace(/`/g, ""),
+        }}
+      />
       <Header locale={locale} showMenu={false} />
       <main id="main" tabIndex={-1} className="outline-none">
         {/* Hero */}
