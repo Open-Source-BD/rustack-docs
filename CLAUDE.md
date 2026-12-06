@@ -45,7 +45,7 @@ cd examples/snippets/axum && cargo build
 
 UI strings go in `lib/i18n.ts`; site name/URLs/versions in `lib/site.ts`.
 
-**Playground** (`lib/playground/`, `components/playground/`): real PostgreSQL in the browser via PGlite (WASM). `examples.ts` holds each example's SQL + equivalent SeaORM code; `seed.ts` holds the schema/data (mirrored in `examples/blog-api/playground-seed.sql`). When adding an example, also add its SeaORM code as a function in `examples/blog-api/examples/playground.rs`, then run `verify:playground`. `PlaygroundLink` throws at build time for an unknown example id.
+**Playground** (`lib/playground/`, `components/playground/`): real PostgreSQL in the browser via PGlite (WASM). `examples.ts` holds each example's SQL + equivalent SeaORM code; `seed.ts` holds the schema/data (mirrored in `examples/blog-api/playground-seed.sql`). When adding an example, also add its SeaORM code as a function in `examples/blog-api/examples/playground.rs`, then run `verify:playground`. `PlaygroundLink` throws at build time for an unknown example id. `lib/playground/workbench.ts` holds the pure workbench logic (examples order, auto-run rule). An example that changes data sets `mutates: true`, so it does not auto-run (`verify:playground` checks the flag). `npm run check:playground-ui` (needs a build, Chrome, port 4000 free) runs headless UI checks.
 
 **Schema designer** (`lib/schema-designer/` model/templates/generators, `components/schema-designer/`): React Flow + dagre ER editor generating PostgreSQL DDL, SeaORM migrations and entities.
 
