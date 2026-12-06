@@ -58,6 +58,27 @@ TLS আপনার বিদ্যমান reverse proxy / load balancer-এ �
 
 Blog API (Rust) Vercel-এ চলবে না, ওটা Docker বা নিজের সার্ভারে চালান।
 
+### সাইট URL ও ইনডেক্সিং
+
+canonical URL, sitemap, hreflang আর Open Graph-এর জন্য সাইটের পাবলিক URL লাগে:
+
+- `NEXT_PUBLIC_SITE_URL` সেট থাকলে সেটাই ব্যবহার হয় (যেমন `https://docs.example.com`)।
+- Vercel-এ `VERCEL_PROJECT_PRODUCTION_URL` নিজে থেকেই ব্যবহার হয়।
+- কিছুই না থাকলে `http://localhost:3000`।
+
+URL জানা থাকলে এবং `VERCEL_ENV` সেট না থাকলে বা `production` হলেই সাইট ইনডেক্সযোগ্য হয়। Vercel preview, বা ভ্যারিয়েবল ছাড়া
+Docker/Jenkins বিল্ডে `robots.txt` সব ব্লক করে, প্রতিটি পেজে `noindex, nofollow` বসে, আর বিল্ডে `[seo] Site is not indexable...` ছাপা হয়।
+এটা ইচ্ছাকৃত। Docker-এ `--build-arg NEXT_PUBLIC_SITE_URL=https://docs.example.com` দিন; Jenkins-এ `Jenkinsfile`-এ env var হিসেবে সেট করুন।
+
+### Google-এ সাবমিট
+
+1. Vercel: Project, Settings, Environment Variables-এ **Production**-এর জন্য `NEXT_PUBLIC_SITE_URL` যোগ করুন, তারপর redeploy করুন।
+2. Search Console: Add property, **Domain** বেছে DNS TXT রেকর্ড দিয়ে verify করুন।
+3. Sitemaps-এ `https://<আপনার-ডোমেইন>/sitemap.xml` সাবমিট করুন।
+4. URL Inspection-এ `/en/` আর `/bn/` দিয়ে Request indexing করুন।
+
+লোকালি যাচাই: `make verify-seo`।
+
 ## CI/CD
 
 - `Jenkinsfile`: lint → typecheck → generator যাচাই → বিল্ড → `main` ব্রাঞ্চে `deploy/deploy.sh` (SSH credential: `rustack-deploy`)।

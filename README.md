@@ -179,6 +179,37 @@ and `engines.node` pins Node 24.x.
 Search, playground (PGlite) and schema designer all run in the browser. The Blog API (Rust) is not a Vercel
 workload: run it with `docker compose --profile api` or on your own server.
 
+### Site URL and indexing
+
+Canonical URLs, the sitemap, hreflang and Open Graph all need the public site URL:
+
+- `NEXT_PUBLIC_SITE_URL` (e.g. `https://docs.example.com`) wins when set.
+- On Vercel, `VERCEL_PROJECT_PRODUCTION_URL` is used automatically, so the production domain works with no setup.
+- Otherwise it falls back to `http://localhost:3000`.
+
+The site is **indexable only** when the URL is known and `VERCEL_ENV` is unset or `production`. In every other
+case (Vercel preview deploys, or a Docker/Jenkins build without the variable) `robots.txt` disallows everything,
+every page gets `noindex, nofollow`, and the build prints `[seo] Site is not indexable...`. That is by design.
+For Docker pass `--build-arg NEXT_PUBLIC_SITE_URL=https://docs.example.com`; for Jenkins set it as an env var in
+the `Jenkinsfile`.
+
+Generated at build time: `/sitemap.xml` (en, bn and x-default alternates; `lastmod` only with full git history, so
+Vercel's shallow clone has none), `/robots.txt`, `/llms.txt`, Open Graph images at `/<lang>/og/<slug>.png` and
+`/<lang>/og/site.png` (Bangla cards use English text because the image renderer breaks Bengali conjuncts), and
+JSON-LD (TechArticle, BreadcrumbList, WebSite).
+
+### Submit to Google
+
+1. Vercel: Project, Settings, Environment Variables. Add `NEXT_PUBLIC_SITE_URL` for **Production** with your
+   domain, then redeploy.
+2. [Search Console](https://search.google.com/search-console): Add property, **Domain**, and verify with the DNS
+   TXT record at your DNS provider.
+3. Sitemaps: submit `https://<your-domain>/sitemap.xml`.
+4. URL Inspection: inspect `/en/` and `/bn/`, then Request indexing.
+
+Check a build locally with `make verify-seo`, or after any build with
+`EXPECT_SITE_URL=https://docs.example.com EXPECT_INDEXABLE=1 npm run verify:seo`.
+
 ### CI/CD
 
 - `Jenkinsfile`: install, lint, typecheck, verify generators, (cargo build if Rust is on the agent), build, then
