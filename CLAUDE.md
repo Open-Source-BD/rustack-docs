@@ -20,6 +20,7 @@ npm run lint                    # eslint
 npm run typecheck               # next typegen && tsc --noEmit  (typegen produces the global PageProps<...> types)
 npm run verify:playground       # runs every playground SQL example against a fresh in-process PGlite
 npm run verify:schema-designer  # validates generated DDL for the 3 schema templates in PGlite
+npm run check:schema-designer-ui # after a build (Chrome, port 4000 free): headless checks of the designer workbench layout and behaviour
 npm test                        # node:test unit tests in tests/ (site URL, SEO helpers, git dates)
 npm run verify:seo              # after a build: checks out/ (canonical, hreflang, OG, JSON-LD, robots, sitemap, noindex); reads NEXT_PUBLIC_SITE_URL and .env; EXPECT_SITE_URL, EXPECT_INDEXABLE override
 make check                      # lint, typecheck, both verify scripts (no build, no npm test)

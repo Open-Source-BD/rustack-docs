@@ -1,7 +1,13 @@
 # Rustack Docs
 
+[![CI](https://github.com/Open-Source-BD/rustack-docs/actions/workflows/ci.yml/badge.svg)](https://github.com/Open-Source-BD/rustack-docs/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Open-Source-BD/rustack-docs)](https://github.com/Open-Source-BD/rustack-docs/releases)
+
+**Live site:** https://rustack-docs.vercel.app · **Repository:** https://github.com/Open-Source-BD/rustack-docs
+
 Bilingual (English / বাংলা) documentation site for building backends with **Rust, Axum 0.8, SeaORM 2.0 and PostgreSQL**.
-Built with Next.js 16 (static export), the [Expressive](https://github.com/Grenish/expressive) Material 3 design system,
+27 pages in each language, a tutorial that builds a real blog API, an in-browser PostgreSQL playground and a
+visual schema designer. Built with Next.js 16 (static export), the [Expressive](https://github.com/Grenish/expressive) Material 3 design system,
 MDX content, Shiki highlighting and Pagefind search. Front-end patterns follow Chrome's Modern Web Guidance
 (no-JS dark mode via `color-scheme`, accessible TOC, responsive tables).
 
@@ -10,7 +16,7 @@ MDX content, Shiki highlighting and Pagefind search. Front-end patterns follow C
 Requirements: **Node.js 24** (22.12+ also works; see `.nvmrc`). Docker is optional.
 
 ```bash
-unzip rustack-docs.zip && cd rustack-docs
+git clone https://github.com/Open-Source-BD/rustack-docs.git && cd rustack-docs
 make help                 # list every task
 ```
 
@@ -70,21 +76,31 @@ fn main() {
 
 ## Schema designer
 
-`/en/schema-designer/` is a drag-and-drop ER canvas built with free MIT libraries:
+`/en/schema-designer/` is a visual ER editor built with free MIT libraries:
 [React Flow](https://reactflow.dev) (`@xyflow/react`) for the canvas and
 [dagre](https://github.com/dagrejs/dagre) for auto layout.
 
-- Add tables, edit columns in the inspector, drag from a column's right dot to the
-  referenced column to create a foreign key (or use the "References" select — keyboard friendly).
-- Templates (Blog, E-commerce, Empty), auto layout, undo/redo (Ctrl+Z / Ctrl+Shift+Z),
-  JSON import/export, autosave to `localStorage`.
-- Live output: PostgreSQL DDL, a SeaORM 2 migration, SeaORM 2 entities (dense format), JSON.
-- "Run in playground" opens the DDL in an **empty** PGlite database (`#empty=1&sql=…`).
+On desktop it is a full-screen workbench, like the playground:
 
-Code: `lib/schema-designer/*` (model, templates, generators), `components/schema-designer/*`.
+- **Tables** panel (left): every table with its column count, Add table, and the templates (Blog, E-commerce, Empty).
+- **Canvas** (centre): drag tables, drag from a column's right dot to another table's column to make a foreign key.
+  Auto layout, undo/redo (Ctrl+Z / Ctrl+Shift+Z), and JSON import/export in the ⋮ menu.
+- **Inspector** (right): the selected table or relation. Columns are compact rows that expand to edit name, type,
+  flags, default and references (the keyboard-friendly way to add a foreign key). Checks list problems; click one
+  to jump to its table.
+- **Code drawer** (bottom): live PostgreSQL DDL, a SeaORM 2 migration, SeaORM 2 entities and JSON, with copy and
+  download. Drag it taller, or fold it away. "Run in playground" opens the DDL in an **empty** PGlite database
+  (`#empty=1&sql=…`).
+
+Both side panels fold to a thin rail; panel and drawer sizes are remembered. Below 1280px the Inspector starts
+folded and opens when you pick a table. On phones the page switches to Diagram / Tables / Code tabs.
+The schema autosaves to `localStorage` (key `rustack-schema-designer:v1`).
+
+Code: `lib/schema-designer/*` (model, templates, generators, workbench helpers), `components/schema-designer/*`.
 
 ```bash
-npm run verify:schema-designer   # validates + runs generated SQL in PGlite for 3 schemas
+npm run verify:schema-designer     # validates + runs generated SQL in PGlite for the 3 templates
+npm run check:schema-designer-ui   # after a build: drives the page in headless Chrome (layout, panels, keyboard)
 ```
 
 ## Query playground
@@ -237,3 +253,18 @@ Check a build locally with `make verify-seo`, or after any build with
 cd examples/blog-api && docker compose up -d && cargo test -- --test-threads=1 && cargo build --examples
 cd ../snippets/axum && cargo build
 ```
+
+## Contributing
+
+Issues and pull requests are welcome at https://github.com/Open-Source-BD/rustack-docs.
+
+1. Fork, create a branch, make your change.
+2. Run `make check` and `npm test`. For UI changes also run `npm run build`, then `npm run check:playground-ui`
+   and `npm run check:schema-designer-ui`.
+3. Keep both languages in step: a new page or UI string needs English and Bangla (`content/bn`, `lib/i18n.ts`).
+4. Code in the docs must compile in `examples/` (see above).
+
+## Releases
+
+Versions follow [Semantic Versioning](https://semver.org). Changes are listed in [CHANGELOG.md](CHANGELOG.md),
+and each version is published on the [Releases](https://github.com/Open-Source-BD/rustack-docs/releases) page.

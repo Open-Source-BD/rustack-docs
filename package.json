@@ -2,6 +2,15 @@
   "name": "rustack-docs",
   "version": "0.1.0",
   "private": true,
+  "description": "Bilingual (English / Bangla) docs for Rust backends with Axum, SeaORM and PostgreSQL",
+  "homepage": "https://rustack-docs.vercel.app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Open-Source-BD/rustack-docs.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Open-Source-BD/rustack-docs/issues"
+  },
   "scripts": {
     "predev": "node scripts/build-scheme-css.mjs && node scripts/copy-pglite.mjs",
     "dev": "next dev",
