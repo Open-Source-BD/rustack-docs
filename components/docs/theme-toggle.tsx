@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { MoonIcon, SunIcon } from "@phosphor-icons/react";
+import { MoonIcon, SunIcon } from "@phosphor-icons/react/ssr";
 
 import { IconButton } from "@/components/expressive/icon-button";
 import { Tooltip } from "@/components/expressive/tooltip";

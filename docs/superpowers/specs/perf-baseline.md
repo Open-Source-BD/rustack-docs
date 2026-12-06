@@ -48,3 +48,37 @@ Mobile, median of 3 runs, 2026-12-06.
 | /bn/docs/tutorial/crud/ | 38.9 | 801.2 | 256.3 | 17.6 | 100 | 0.91 | 31 | 0.000 | 530.1 |
 
 **CLS fix (Task 8, step 0):** Lighthouse `layout-shifts` attributed the single 0.204 shift on `#doc-body` to "Web font loaded" (Inter + JetBrains Mono). While Inter loaded (`font-display: swap`), text rendered in the next family (`ui-sans-serif`), which is narrower, so the description and other text above the body wrapped onto fewer lines; when Inter arrived they re-wrapped and pushed `#doc-body` down. Fix: an `"Inter Fallback"` `@font-face` (`local("Arial")` with `size-adjust`/`ascent-override`/`descent-override` from Next's fallback calculator, limited to Inter's latin `unicode-range`) placed right after Inter in `--font-sans`. Once Inter loads it covers every character in that range, so the rendered page is unchanged. Docs CLS 0.204 → 0.008 (en) / 0.000 (bn); LCP, TBT and JS bytes unchanged. Kept. (HTML gz is ~0.5–0.8 KB higher than the baseline row because the baseline predates the SEO metadata/JSON-LD commits, not because of this change.)
+
+## server chrome (breadcrumb server, ssr icons)
+
+Mobile, median of 3 runs, 2026-12-06.
+
+| Page | HTML gz (KB) | JS raw (KB) | JS gz (KB) | CSS gz (KB) | Score | LCP (s) | TBT (ms) | CLS | Transfer (KB) |
+|---|---|---|---|---|---|---|---|---|---|
+| /en/ | 17.5 | 801.5 | 256.2 | 17.6 | 99 | 0.91 | 109 | 0.000 | 557.5 |
+| /en/docs/axum/routing/ | 22.4 | 799.7 | 255.9 | 17.6 | 100 | 0.90 | 15 | 0.008 | 395.7 |
+| /bn/docs/tutorial/crud/ | 39.6 | 799.7 | 255.9 | 17.6 | 100 | 0.92 | 32 | 0.000 | 530.1 |
+
+**Server chrome (Task 8) — decision: kept.** Docs JS gz 256.3 → 255.9 KB (−0.4 KB; the two changes below); docs LCP/TBT within noise (en 0.90 s / 15 ms, bn 0.92 s / 32 ms). The home row's TBT 109 ms is a noisy run: home JS is unchanged (−0.07 KB), and five reruns of `/en/` on the same build gave TBT 30, 14, 14, 12, 18 ms (median 14), LCP 0.90 s. Rendered markup of the docs pages is byte-identical to the previous build (scripts excluded), and screenshots of desktop/mobile/toggled/mobile-nav states are pixel-identical.
+
+### Task 8 audit: `"use client"` files reachable from `app/[lang]/docs/**`
+
+| File | Verdict |
+|---|---|
+| `components/docs/sidebar.tsx` | Can be server (only `usePathname` for the active item), **but no gain**: `mobile-nav.tsx` (client) also imports it, so its code and `lib/nav` stay in the client bundle, and a server sidebar ships its whole tree in the RSC payload. Tried server `Sidebar` + client `ActiveLink`: JS gz −0.07 KB, HTML gz +1.6 KB (RSC +12.6 KB raw) per docs page. Reverted; revisit after Task 9 splits `mobile-nav`. |
+| `components/docs/toc.tsx` | Needs client: scroll-spy (IntersectionObserver + state). Kept. |
+| `components/docs/theme-toggle.tsx` | Needs client: state, `localStorage`, `matchMedia`, click. Icons switched to `@phosphor-icons/react/ssr` (no `IconContext`). |
+| `components/docs/search.tsx` | Needs client (dialog, Pagefind). Task 9 restructures; only icon import switched to `/ssr`. |
+| `components/docs/mobile-nav.tsx` | Needs client (dialog state). Task 9; only icon import switched to `/ssr`. |
+| `components/docs/lang-switch.tsx` | Needs client (`usePathname`). Task 9; only icon import switched to `/ssr`. |
+| `components/expressive/breadcrumb.tsx` | **Can be server**: static markup; the only hook was Base UI `useRender`. Rewritten to merge props into `render` with `mergeProps` + `cloneElement` (same result as `useRender`), `"use client"` removed. Same props. |
+| `components/expressive/icon-button.tsx` | Needs client: `useFluidPress` + `Ripple` (press motion, ripple) on the header GitHub button. |
+| `components/expressive/tooltip.tsx` | Needs client: Base UI Tooltip (`TooltipProvider` in header, `Tooltip` in theme toggle). |
+| `components/expressive/ripple.tsx`, `lib/expressive/use-fluid.ts`, `use-motion.ts`, `use-reduced-motion.ts` | Needs client: used by icon-button. |
+| `components/expressive/dialog.tsx`, `text-field.tsx` | Needs client; reached only via `search.tsx` (Task 9). |
+| `components/expressive/code-block.tsx` | Needs client for `CopyButton` (clipboard state) and `CodeTabs` (tabs + synced choice). `CodeBlock` itself could be server, but see HTML weight below: moving it would not shrink the payload. Kept. |
+| `components/expressive/button.tsx` | Not reachable from docs pages (home page only). Out of scope. |
+
+### HTML weight (Task 8, step 2b)
+
+`out/en/docs/axum/routing/index.html` is 187 KB raw, of which ~89 KB is the `self.__next_f` RSC payload. A distinctive code line (`// GET /api/v1/users/42`) appears once in the markup and twice in the payload: once inside the Shiki HTML passed as `CodeBlock`'s `html` prop (9 text rows, 25.4 KB raw in total), once in the plain `code` prop the copy button copies (1.75 KB raw in total). The `html` copy is the normal RSC cost of rendering anything: a server-rendered `CodeBlock` would still put the same string in the payload via `dangerouslySetInnerHTML`. The only real duplicate is the plain `code` (~1.75 KB raw, less gzipped), and removing it means changing how the copy button gets its text. Result: **no cheap fix**; nothing changed.

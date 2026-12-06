@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { MagnifyingGlassIcon } from "@phosphor-icons/react";
+import { MagnifyingGlassIcon } from "@phosphor-icons/react/ssr";
 
 import { Dialog, DialogContent, DialogTitle } from "@/components/expressive/dialog";
 import { TextField } from "@/components/expressive/text-field";

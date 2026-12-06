@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { Dialog as BaseDialog } from "@base-ui/react/dialog";
-import { ListIcon, XIcon } from "@phosphor-icons/react";
+import { ListIcon, XIcon } from "@phosphor-icons/react/ssr";
 
 import { IconButton } from "@/components/expressive/icon-button";
 import { Sidebar } from "./sidebar";

@@ -1,7 +1,5 @@
-"use client";
-
 import * as React from "react";
-import { useRender } from "@base-ui/react/use-render";
+import type { useRender } from "@base-ui/react/use-render";
 import { mergeProps } from "@base-ui/react/merge-props";
 import { cn } from "@/lib/expressive/utils";
 
@@ -16,6 +14,9 @@ import { cn } from "@/lib/expressive/utils";
  *     <BreadcrumbItem href="/docs">Docs</BreadcrumbItem>
  *     <BreadcrumbItem current>Button</BreadcrumbItem>
  *   </Breadcrumb>
+ *
+ * No hooks, so it renders as a Server Component (no client JS): `render` is
+ * applied the way Base UI's useRender does, by merging props into the element.
  */
 
 export interface BreadcrumbProps extends React.ComponentProps<"nav"> {
@@ -44,26 +45,28 @@ const separator = (
 );
 
 export function BreadcrumbItem({ className, current = false, icon, children, render, ref, ...props }: BreadcrumbItemProps) {
-  const link = useRender({
-    defaultTagName: "a",
-    render,
-    ref,
-    props: mergeProps<"a">(
-      {
-        className: cn(
-          "state-layer focus-ring inline-flex h-8 items-center gap-1.5 rounded-shape-full px-2 hover:text-on-surface [&_svg]:size-4.5",
-          className,
-        ),
-        children: (
-          <>
-            {icon}
-            {children}
-          </>
-        ),
-      } as React.ComponentProps<"a">,
-      props,
-    ),
-  });
+  const linkProps = mergeProps<"a">(
+    {
+      ref,
+      className: cn(
+        "state-layer focus-ring inline-flex h-8 items-center gap-1.5 rounded-shape-full px-2 hover:text-on-surface [&_svg]:size-4.5",
+        className,
+      ),
+      children: (
+        <>
+          {icon}
+          {children}
+        </>
+      ),
+    } as React.ComponentProps<"a">,
+    props,
+  );
+  const link =
+    typeof render === "function"
+      ? render(linkProps, {})
+      : render
+        ? React.cloneElement(render, mergeProps(linkProps, render.props as React.ComponentProps<"a">))
+        : <a {...linkProps} />;
   return (
     <li data-slot="breadcrumb-item" className="group/crumb flex items-center gap-0.5">
       {/* The separator precedes every item but the first. */}
