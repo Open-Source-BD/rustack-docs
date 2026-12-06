@@ -7,7 +7,7 @@ export const site = {
   /** False on previews and when no public URL is configured: pages get noindex. */
   indexable: process.env.SITE_INDEXABLE === "1",
   /** Google Search Console "HTML tag" verification token (rendered as <meta name="google-site-verification">). */
-  googleSiteVerification: "QrvcpFEZBHSJo9VYuAhFIc6lXJ7mJQWvJfw07jAoVRA",
+  googleSiteVerification: "tD9NlvXM1sCTHS1-KG68840-fOoAypmW2hqsED_9YKg",
   repo: "https://github.com/your-org/rustack-docs",
   /** Used for "Edit this page" links. */
   editBase: "https://github.com/your-org/rustack-docs/edit/main/content",
