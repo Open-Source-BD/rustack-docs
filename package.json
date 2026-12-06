@@ -8,6 +8,7 @@
     "prebuild": "node scripts/build-scheme-css.mjs && node scripts/copy-pglite.mjs",
     "build": "next build && pagefind --site out --output-subdir pagefind",
     "start": "serve out -l 4000",
+    "measure:perf": "node scripts/measure-perf.mjs",
     "lint": "eslint",
     "typecheck": "next typegen && tsc --noEmit",
     "verify:playground": "node --no-warnings scripts/verify-playground.mts",
