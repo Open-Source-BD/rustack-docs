@@ -44,7 +44,7 @@ function currentHeight(drawer: HTMLElement | null) {
  * Generated code. From `lg` it is a bottom drawer in the canvas column: a resize handle (`role="separator"`,
  * arrows ±24px, Home/End = min/max, or drag), a header row with the tabs, actions and a collapse chevron, then the
  * code. Its height is the `--sd-drawer` variable on `<html>` (stored; set before first paint), clamped by CSS to
- * 160px…60% of the workbench; collapsed (`<html data-sd-drawer=collapsed>`) it is just the 48px header row.
+ * 160px…60% of the workbench; collapsed (`<html data-sd-drawer=collapsed>`) it is just the 48px header row (plus 8px below it).
  * Below `lg` it is the Code tab's panel and fills it.
  */
 export function CodeDrawer({
@@ -171,12 +171,17 @@ export function CodeDrawer({
       aria-labelledby={tabPanelOf ?? "sd-output"}
       data-sd-drawer
       className={cn(
-        "relative flex min-h-0 flex-col bg-surface",
+        // `nokey`: Backspace / Delete on a focused tab or button here never deletes the selected table.
+        "nokey relative flex min-h-0 flex-col bg-surface",
         mobile
           ? "flex-1"
           : [
               "shrink-0 border-t border-outline-variant/60",
-              "h-[clamp(160px,var(--sd-drawer,40%),60%)] [[data-sd-drawer=collapsed]_&]:h-12",
+              "h-[clamp(160px,var(--sd-drawer,40%),60%)]",
+              // Collapsed: the 1px top border + the 48px header row + 8px below it, so the tabs' underline and the
+              // chevron's state layer sit inside the drawer and nothing overflows it (an overflow would make the
+              // workbench scrollable). Keep in step with the header row's h-12.
+              "[[data-sd-drawer=collapsed]_&]:h-[calc(3.5rem+1px)]",
               // Height animates after a user action only (never on load), and never while dragging.
               "motion-safe:[[data-sd-animate]_&]:[transition:height_200ms_cubic-bezier(.2,0,0,1)] [[data-sd-dragging]_&]:transition-none!",
             ],
@@ -208,7 +213,14 @@ export function CodeDrawer({
       {/* Header row: tabs, actions, collapse chevron (48px; all that shows while collapsed). */}
       <div className={cn("flex h-12 shrink-0 items-center gap-1 ps-2 pe-2", mobile && "ps-0 pe-0")}>
         <div className="min-w-0 flex-1">
-          <Tabs value={tab} onValueChange={(v) => setTab(v as OutputTab)}>
+          {/* Choosing a tab (click or arrow keys) opens a collapsed drawer; the onClicks cover the tab already chosen. */}
+          <Tabs
+            value={tab}
+            onValueChange={(v) => {
+              setTab(v as OutputTab);
+              if (folded) onCollapsedChange(false);
+            }}
+          >
             <TabsList aria-label={d.output} variant="secondary" scrollable className="border-b-0 [&>[data-slot=tab]]:h-12 [&>[data-slot=tab]]:px-3">
               <Tab value="sql" onClick={() => folded && onCollapsedChange(false)}>
                 {d.sql}
@@ -269,26 +281,31 @@ export function CodeDrawer({
       <div
         id="sd-output-body"
         inert={folded}
-        className={cn("flex min-h-0 flex-1 flex-col gap-2 px-3 pb-3", mobile && "px-0", folded && "invisible")}
+        // clip: the body shrinks to nothing while the drawer folds; its padded content is cut off here, never spilling
+        // below the drawer (an overflow would make the workbench scrollable).
+        className={cn("flex min-h-0 flex-1 flex-col overflow-clip", folded && "invisible")}
       >
-        {tab === "entities" && entities.length > 0 && (
-          <label className="flex items-center gap-2 text-label-medium text-on-surface-variant">
-            {d.file}
-            <select
-              className="focus-ring h-9 min-w-0 rounded-shape-small border border-outline-variant bg-surface-container-low px-2 font-mono text-body-small text-on-surface"
-              value={Math.min(entityFile, entities.length - 1)}
-              onChange={(e) => setEntityFile(Number(e.target.value))}
-            >
-              {entities.map((f, i) => (
-                <option key={f.path} value={i}>
-                  {f.path}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-        <div className="min-h-0 flex-1 overflow-hidden rounded-shape-large ring-1 ring-outline-variant/60">
-          <CodeView code={output.code} language={output.language} label={`${d.output}: ${output.filename}`} />
+        {/* 10px under the tabs, 14px at the sides and bottom (the playground's output rhythm). */}
+        <div className={cn("flex min-h-0 flex-1 flex-col gap-2 px-3.5 pt-2.5 pb-3.5", mobile && "px-0 pb-0")}>
+          {tab === "entities" && entities.length > 0 && (
+            <label className="flex items-center gap-2 text-label-medium text-on-surface-variant">
+              {d.file}
+              <select
+                className="focus-ring h-9 min-w-0 rounded-shape-small border border-outline-variant bg-surface-container-low px-2 font-mono text-body-small text-on-surface"
+                value={Math.min(entityFile, entities.length - 1)}
+                onChange={(e) => setEntityFile(Number(e.target.value))}
+              >
+                {entities.map((f, i) => (
+                  <option key={f.path} value={i}>
+                    {f.path}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <div data-sd-code-panel className="min-h-0 flex-1 overflow-hidden rounded-shape-large ring-1 ring-outline-variant/60">
+            <CodeView code={output.code} language={output.language} label={`${d.output}: ${output.filename}`} />
+          </div>
         </div>
       </div>
     </section>

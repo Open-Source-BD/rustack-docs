@@ -12,6 +12,8 @@ export type TableNodeData = {
   /** Column ids that are foreign keys. */
   fkColumns: Set<string>;
   hasError: boolean;
+  /** The PK / FK icons' accessible names, in the page's language. */
+  labels: { pk: string; fk: string };
 };
 
 export type TableNodeType = Node<TableNodeData, "table">;
@@ -25,7 +27,7 @@ const HANDLE = "sd-handle !size-2.5 !min-h-0 !min-w-0 !border-2 !border-surface-
  * one of the referenced column. Selected = a 2px `primary` ring; a table with an error has an `error` border.
  */
 export const TableNode = React.memo(function TableNode({ data, selected }: NodeProps<TableNodeType>) {
-  const { table, fkColumns, hasError } = data;
+  const { table, fkColumns, hasError, labels } = data;
   return (
     <div
       className={cn(
@@ -51,9 +53,9 @@ export const TableNode = React.memo(function TableNode({ data, selected }: NodeP
             <Handle type="target" position={Position.Left} id={`${c.id}:t`} className={cn(HANDLE, "!bg-outline")} />
             <span className="flex size-4 shrink-0 items-center justify-center">
               {c.pk ? (
-                <KeyIcon aria-label="primary key" weight="fill" className="size-3.5 text-primary" />
+                <KeyIcon aria-label={labels.pk} weight="fill" className="size-3.5 text-primary" />
               ) : fkColumns.has(c.id) ? (
-                <LinkSimpleIcon aria-label="foreign key" weight="bold" className="size-3.5 text-tertiary" />
+                <LinkSimpleIcon aria-label={labels.fk} weight="bold" className="size-3.5 text-tertiary" />
               ) : null}
             </span>
             <span className={cn("min-w-0 truncate", c.pk && "font-semibold")}>{c.name}</span>

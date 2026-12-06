@@ -15,8 +15,11 @@ const LIST_ID = "sd-tables-list";
 /** Table count of each template, for its one-line description. */
 export const templateTableCounts: Record<string, number> = Object.fromEntries(templates.map((t) => [t.id, t.schema().tables.length]));
 
-export function countLabel(n: number, one: string, many: string) {
-  return n === 1 ? one : many.replace("{n}", String(n));
+/** A number in the page's numerals (Bangla digits on bn pages, as the docs' reading time). */
+export const formatCount = (n: number, locale: Locale) => new Intl.NumberFormat(locale === "bn" ? "bn-BD" : "en").format(n);
+
+export function countLabel(n: number, one: string, many: string, locale: Locale) {
+  return n === 1 ? one : many.replace("{n}", formatCount(n, locale));
 }
 
 const ROW = "state-layer focus-ring flex w-full items-center gap-3 rounded-shape-medium px-3 text-start [--ex-control-height:2.5rem]";
@@ -58,9 +61,9 @@ export function TablesList({
               >
                 <span className="min-w-0 truncate font-mono text-[13px] leading-5 font-medium">{t.name}</span>
                 <span aria-hidden="true" className={cn("shrink-0 text-label-medium tabular-nums", current ? "text-on-secondary-container" : "text-on-surface-variant")}>
-                  {t.columns.length}
+                  {formatCount(t.columns.length, locale)}
                 </span>
-                <span className="sr-only">{`, ${countLabel(t.columns.length, d.columnCountOne, d.columnCount)}`}</span>
+                <span className="sr-only">{`, ${countLabel(t.columns.length, d.columnCountOne, d.columnCount, locale)}`}</span>
               </button>
             </li>
           );
@@ -85,7 +88,7 @@ export function TablesList({
                 <span className="flex min-w-0 flex-col">
                   <span className="truncate text-label-large">{tpl.title[locale]}</span>
                   <span className="truncate text-body-small text-on-surface-variant">
-                    {countLabel(templateTableCounts[tpl.id] ?? 0, d.tableCountOne, d.tableCount)}
+                    {countLabel(templateTableCounts[tpl.id] ?? 0, d.tableCountOne, d.tableCount, locale)}
                   </span>
                 </span>
               </button>
@@ -105,7 +108,7 @@ export function TablesRail({ state, onToggle, dict, children }: { state: SdPanel
   const d = dict.sd;
   const closed = state === "closed";
   return (
-    <nav aria-labelledby="sd-tables-title" className="flex min-h-0 flex-col overflow-hidden border-e border-outline-variant/60 bg-surface">
+    <nav aria-labelledby="sd-tables-title" className="nokey flex min-h-0 flex-col overflow-clip border-e border-outline-variant/60 bg-surface">
       {/* Closed (56px rail), the toggle sits centred: 10px end padding + 36px button. `justify-end` lets the title
           overflow at the start instead of pushing the button out of the rail. */}
       <div className="flex h-14 shrink-0 items-center justify-end gap-2 ps-5 pe-2.5">
@@ -131,7 +134,8 @@ export function TablesRail({ state, onToggle, dict, children }: { state: SdPanel
         id={LIST_ID}
         inert={closed}
         className={cn(
-          "min-h-0 min-w-[calc(16.5rem-1px)] flex-1 overflow-y-auto px-2.5 pt-1 pb-4",
+          // `relative`: sr-only text is contained here, not by <body> (see the Inspector rail).
+          "relative min-h-0 min-w-[calc(16.5rem-1px)] flex-1 overflow-y-auto px-2.5 pt-1 pb-4",
           // Fades out, then (visibility) leaves the focus order.
           "motion-safe:[transition:opacity_180ms,visibility_180ms] [[data-sd-tables=closed]_&]:invisible [[data-sd-tables=closed]_&]:opacity-0",
         )}

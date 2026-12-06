@@ -112,7 +112,8 @@ export function ColumnRow({
           expanded ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
         )}
       >
-        <div className="min-h-0 overflow-hidden">
+        {/* clip, not hidden: focus() during the 0fr→1fr animation cannot scroll it; relative contains the sr-only legend. */}
+        <div className="relative min-h-0 overflow-clip">
           <fieldset className="flex flex-col gap-3 px-3 pt-1 pb-3">
             <legend className="sr-only">{c.name}</legend>
             <div className="grid grid-cols-[minmax(0,1fr)_8rem] gap-2">

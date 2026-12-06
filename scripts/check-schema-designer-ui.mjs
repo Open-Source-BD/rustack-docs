@@ -54,6 +54,36 @@ const INSPECTOR_RAIL = 'aside[aria-labelledby="sd-inspector"]';
 const TOGGLE = { [TABLES_RAIL]: 'button[aria-controls="sd-tables-list"]', [INSPECTOR_RAIL]: 'button[aria-controls="sd-inspector-body"]' };
 const HANDLE = '[role="separator"][aria-orientation="horizontal"]';
 const DRAWER = "section[data-sd-drawer]";
+/** The collapsed drawer: 1px border + the 48px header row + 8px below it. */
+const COLLAPSED = 57;
+const CHEVRON = `${DRAWER} button[aria-controls="sd-output-body"]`;
+
+/**
+ * Nothing on the page has been scrolled that should not be: the window, the document, #main, the workbench grid,
+ * the canvas column and the canvas/drawer box. Returns a list of problems.
+ */
+const scrollProblems = (page) =>
+  page.evaluate(() => {
+    const out = [];
+    if (scrollY !== 0) out.push(`scrollY ${scrollY}`);
+    if (document.documentElement.scrollHeight > innerHeight) out.push(`document scrollHeight ${document.documentElement.scrollHeight} > ${innerHeight}`);
+    const canvas = document.getElementById("sd-canvas");
+    const named = {
+      main: document.getElementById("main"),
+      grid: canvas?.closest(".max-w-\\[120rem\\]"),
+      "canvas column": canvas?.parentElement?.parentElement,
+      "canvas+drawer box": canvas?.parentElement,
+    };
+    for (const [name, el] of Object.entries(named)) {
+      if (!el) out.push(`${name} not found`);
+      else if (el.scrollTop !== 0 || el.scrollLeft !== 0) out.push(`${name} scrollTop ${el.scrollTop} scrollLeft ${el.scrollLeft}`);
+    }
+    return out;
+  });
+const assertNoScroll = async (page, step) => {
+  const bad = await scrollProblems(page);
+  assert(!bad.length, `after ${step}: ${bad.join("; ")}`);
+};
 
 const width = (page, sel) => page.evaluate((s) => document.querySelector(s).getBoundingClientRect().width, sel);
 const height = (page, sel) => page.evaluate((s) => document.querySelector(s).getBoundingClientRect().height, sel);
@@ -322,16 +352,16 @@ const CHECKS = [
     },
   },
   {
-    name: "drawer: collapse to 48px (body not tabbable), state persists, expand again",
+    name: "drawer: collapse to its header row (57px: border, 48px row, 8px below; body not tabbable), state persists, expand again",
     viewport: { width: 1440, height: 900 },
     async run(page) {
       await open(page);
       await page.click(`${DRAWER} button[aria-controls="sd-output-body"]`);
       await sleep(350);
-      assert(Math.round(await height(page, DRAWER)) === 48, `collapsed height ${await height(page, DRAWER)}`);
+      assert(Math.round(await height(page, DRAWER)) === COLLAPSED, `collapsed height ${await height(page, DRAWER)}`);
       assert(await page.$eval("#sd-output-body", (b) => b.inert), "collapsed body is not inert");
       await open(page);
-      assert(Math.round(await height(page, DRAWER)) === 48, `collapsed after reload ${await height(page, DRAWER)}`);
+      assert(Math.round(await height(page, DRAWER)) === COLLAPSED, `collapsed after reload ${await height(page, DRAWER)}`);
       await page.click(`${DRAWER} button[aria-controls="sd-output-body"]`);
       await sleep(350);
       assert((await height(page, DRAWER)) > 160, `expanded height ${await height(page, DRAWER)}`);
@@ -930,6 +960,348 @@ const CHECKS = [
       await shot(page, "sd3-375x812-tables");
     },
   },
+
+  /* ------------------------------------------------- final review fixes */
+  ...[
+    { width: 1024, height: 768 },
+    { width: 1180, height: 820 },
+  ].flatMap((viewport) =>
+    ["en", "bn"].map((lang) => ({
+      name: `${viewport.width}x${viewport.height} (${lang}) default: Inspector rail 56px, header bar one row, no table clipped, last drawer tab visible, minimap only on a wide canvas`,
+      viewport,
+      async run(page) {
+        await open(page, lang);
+        await sleep(500);
+        if (viewport.width === 1024) await shot(page, `sdfix-1024x768-${lang}`);
+        assert(Math.round(await width(page, INSPECTOR_RAIL)) === 56, `Inspector rail ${await width(page, INSPECTOR_RAIL)}px`);
+        assert(await page.$eval(INSPECTOR_BODY, (b) => b.inert), "closed Inspector body is not inert");
+        assert((await page.$eval(`${INSPECTOR_RAIL} ${TOGGLE[INSPECTOR_RAIL]}`, (b) => b.getAttribute("aria-expanded"))) === "false", "Inspector toggle not aria-expanded=false");
+        const bar = await page.evaluate(() => document.querySelector("h1").closest("div.border-b").getBoundingClientRect().height);
+        assert(bar <= 60, `header bar is ${bar}px tall`);
+        const out = await cardsOutsideCanvas(page, 0);
+        assert(!out.length, `clipped: ${out.join("; ")}`);
+        const tabs = await page.evaluate((drawer) => {
+          const list = document.querySelector(`${drawer} [role="tablist"]`);
+          const all = list.querySelectorAll('[role="tab"]');
+          const last = all[all.length - 1].getBoundingClientRect();
+          const clip = list.getBoundingClientRect();
+          return { overflow: list.scrollWidth - list.clientWidth, inside: last.right <= clip.right + 0.5 && last.left >= clip.left - 0.5 };
+        }, DRAWER);
+        assert(tabs.overflow <= 0 && tabs.inside, `drawer tabs overflow ${tabs.overflow}px`);
+        const mm = await page.evaluate(() => ({
+          canvas: document.getElementById("sd-canvas").getBoundingClientRect().width,
+          shown: !!document.querySelector("#sd-canvas .react-flow__minimap")?.checkVisibility(),
+        }));
+        assert(mm.shown === mm.canvas >= 672, `minimap shown=${mm.shown} on a ${mm.canvas}px canvas`);
+        // Vertical only: at 1024px the shared site header (outside the designer) is 18px too wide on every page.
+        await assertNoScroll(page, "load");
+      },
+    })),
+  ),
+  {
+    name: "1024x768: both rails open (stored) leave a narrow canvas: no minimap",
+    viewport: { width: 1024, height: 768 },
+    async run(page) {
+      await storePanels(page, { inspector: "open" });
+      await open(page);
+      assert(Math.round(await width(page, INSPECTOR_RAIL)) === 320, `stored-open Inspector ${await width(page, INSPECTOR_RAIL)}px`);
+      assert(!(await visible(page, "#sd-canvas .react-flow__minimap")), "minimap shown on a 440px canvas");
+    },
+  },
+  {
+    name: "1024x768: selecting a table (rail or canvas) opens the default-closed Inspector for this visit, not stored",
+    viewport: { width: 1024, height: 768 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+      await open(page);
+      await page.click(`::-p-xpath(//*[@id='sd-tables-list']//li/button[starts-with(normalize-space(), 'posts')])`);
+      await page.waitForFunction(() => document.querySelector("#sd-inspector-body input")?.value === "posts", { timeout: 5_000 });
+      await sleep(300);
+      assert(Math.round(await width(page, INSPECTOR_RAIL)) === 320, `Inspector ${await width(page, INSPECTOR_RAIL)}px after selecting`);
+      assert(!(await page.$eval(INSPECTOR_BODY, (b) => b.inert)), "Inspector body still inert");
+      const stored = await page.evaluate((k) => localStorage.getItem(k), PANELS_KEY);
+      assert(!stored || !JSON.parse(stored).inspector, `reveal was stored: ${stored}`);
+      const out = await cardsOutsideCanvas(page, 0);
+      assert(!out.some((o) => o.startsWith("posts:")), `selected table clipped: ${out.join("; ")}`);
+      // A reload is roomy again; a canvas click opens it too.
+      await open(page);
+      assert(Math.round(await width(page, INSPECTOR_RAIL)) === 56, "Inspector open after reload");
+      await page.click("::-p-xpath(//*[@id='sd-canvas']//*[@data-sd-table-name][normalize-space()='users'])");
+      await sleep(300);
+      assert(Math.round(await width(page, INSPECTOR_RAIL)) === 320, `Inspector ${await width(page, INSPECTOR_RAIL)}px after a canvas click`);
+      // Closed by the user: stays closed on the next selection.
+      await toggle(page, INSPECTOR_RAIL);
+      await sleep(300);
+      await page.click(`::-p-xpath(//*[@id='sd-tables-list']//li/button[starts-with(normalize-space(), 'posts')])`);
+      await sleep(300);
+      assert(Math.round(await width(page, INSPECTOR_RAIL)) === 56, "a user-closed Inspector reopened");
+    },
+  },
+  {
+    name: "delete keys outside the canvas: Backspace / Delete on a focused rail row, drawer tab or toolbar button delete nothing",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+      await open(page);
+      const before = await nodeCount(page);
+      await selectInRail(page, "posts");
+      const targets = [
+        `::-p-xpath(//*[@id='sd-tables-list']//li/button[starts-with(normalize-space(), 'posts')])`,
+        `${TABLES_RAIL} ${TOGGLE[TABLES_RAIL]}`,
+        `${DRAWER} [role="tab"]`,
+        CHEVRON,
+        '[role="toolbar"] button[aria-label="Auto layout"]',
+      ];
+      for (const sel of targets) {
+        await page.$eval(sel, (el) => el.focus());
+        await page.keyboard.press("Backspace");
+        await page.keyboard.press("Delete");
+        await sleep(100);
+        assert((await nodeCount(page)) === before, `${sel}: ${await nodeCount(page)} table cards, was ${before}`);
+      }
+      const selected = await page.$eval("#sd-canvas .react-flow__node-table.selected [data-sd-table-name]", (n) => n.textContent).catch(() => null);
+      assert(selected === "posts", `selected card ${selected}`);
+      // On the canvas the keys still delete.
+      await page.$eval("#sd-canvas .react-flow__node-table.selected", (n) => n.focus());
+      await page.keyboard.press("Backspace");
+      await page.waitForFunction((n) => document.querySelectorAll("#sd-canvas .react-flow__node-table").length === n - 1, { timeout: 3_000 }, before);
+    },
+  },
+  {
+    name: "375x812: Backspace on a focused Tables row deletes nothing",
+    viewport: { width: 375, height: 812, isMobile: true, hasTouch: true },
+    async run(page) {
+      await open(page);
+      const before = await nodeCount(page);
+      await page.click(mobileTab("Tables"));
+      const row = await page.waitForSelector(`::-p-xpath(//*[@id='sd-tables-panel']//li/button[starts-with(normalize-space(), 'posts')])`, { visible: true });
+      await row.click();
+      await row.focus();
+      await page.keyboard.press("Backspace");
+      await page.keyboard.press("Delete");
+      await sleep(150);
+      assert((await nodeCount(page)) === before, `${await nodeCount(page)} table cards, was ${before}`);
+    },
+  },
+  ...[false, true].map((reduced) => ({
+    name: `drawer: collapsing and expanding re-fit the canvas${reduced ? " (reduced motion)" : ""}`,
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      if (reduced) await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+      await open(page);
+      await sleep(300);
+      const transform = () => page.$eval("#sd-canvas .react-flow__viewport", (v) => v.style.transform);
+      const t0 = await transform();
+      await page.click(CHEVRON);
+      await sleep(900);
+      const t1 = await transform();
+      assert(t1 !== t0, `no re-fit after collapsing (${t0})`);
+      const out = await cardsOutsideCanvas(page);
+      assert(!out.length, `after collapsing: ${out.join("; ")}`);
+      if (!reduced) await shot(page, "sdfix-1440x900-drawer-collapsed");
+      await page.click(CHEVRON);
+      await sleep(900);
+      assert((await transform()) !== t1, "no re-fit after expanding");
+      assert(!(await cardsOutsideCanvas(page)).length, "a card is outside the canvas after expanding");
+    },
+  })),
+  {
+    name: "drawer collapsed: choosing a tab by keyboard (ArrowRight, Enter) changes the tab and reopens the drawer",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+      await open(page);
+      await page.click(CHEVRON);
+      await sleep(200);
+      assert(Math.round(await height(page, DRAWER)) === COLLAPSED, "not collapsed");
+      await page.$eval(`${DRAWER} [role="tab"][aria-selected="true"]`, (t) => t.focus());
+      // Base UI tabs move focus with the arrows and activate with Enter / Space (no click event).
+      await page.keyboard.press("ArrowRight");
+      await page.keyboard.press("Enter");
+      await sleep(300);
+      const sel = await page.$eval(`${DRAWER} [role="tab"][aria-selected="true"]`, (t) => t.textContent);
+      assert(sel === "SeaORM migration", `selected tab ${sel}`);
+      assert((await height(page, DRAWER)) > 160, `drawer ${await height(page, DRAWER)}px after the arrow key`);
+    },
+  },
+  ...[
+    { width: 1288, height: 594 },
+    { width: 1440, height: 900 },
+  ].map((viewport) => ({
+    name: `${viewport.width}x${viewport.height}: drawer spacing: a gap under the tabs and room under the code, open; nothing clipped collapsed or mid-fold`,
+    viewport,
+    async run(page) {
+      await open(page);
+      const spacing = () =>
+        page.evaluate((drawer) => {
+          const section = document.querySelector(drawer);
+          const list = section.querySelector('[role="tablist"]').getBoundingClientRect();
+          const panel = section.querySelector("[data-sd-code-panel]").getBoundingClientRect();
+          const row = section.querySelector('[role="tablist"]').closest("div.h-12").getBoundingClientRect();
+          const chevron = section.querySelector('button[aria-controls="sd-output-body"]').getBoundingClientRect();
+          const box = section.getBoundingClientRect();
+          return {
+            gap: panel.top - list.bottom,
+            bottom: box.bottom - panel.bottom,
+            rowInside: row.bottom <= box.bottom + 0.5 && chevron.bottom <= box.bottom + 0.5,
+            overflow: section.scrollHeight - section.clientHeight,
+          };
+        }, DRAWER);
+      const open_ = await spacing();
+      assert(open_.gap >= 8, `code panel starts ${open_.gap}px under the tabs`);
+      assert(open_.bottom >= 12, `code panel ends ${open_.bottom}px above the drawer bottom`);
+      if (viewport.width === 1288) await shot(page, "sdfix-drawer-open");
+      await page.click(CHEVRON);
+      for (let i = 0; i < 6; i++) {
+        await sleep(35);
+        const mid = await spacing();
+        assert(mid.rowInside, `frame ${i}: header row or chevron below the drawer`);
+        if (i === 2 && viewport.width === 1288 && SHOTS) await page.screenshot({ path: join(SHOTS, "sdfix-drawer-mid.png") });
+      }
+      await sleep(400);
+      const closed = await spacing();
+      assert(closed.rowInside && closed.overflow <= 0, `collapsed: row inside ${closed.rowInside}, overflow ${closed.overflow}px`);
+      if (viewport.width === 1288) await shot(page, "sdfix-drawer-collapsed");
+    },
+  })),
+  {
+    name: "375x812: picking a table in the Tables tab scrolls the Inspector into view",
+    viewport: { width: 375, height: 812, isMobile: true, hasTouch: true },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+      await open(page);
+      await page.click(mobileTab("Tables"));
+      const row = await page.waitForSelector(`::-p-xpath(//*[@id='sd-tables-panel']//li/button[starts-with(normalize-space(), 'posts')])`, { visible: true });
+      await row.click();
+      await sleep(400);
+      const r = await page.evaluate(() => {
+        const panel = document.getElementById("sd-tables-panel").getBoundingClientRect();
+        const h = document.getElementById("sd-inspector").getBoundingClientRect();
+        return { top: h.top - panel.top, panel: panel.height, scrollY };
+      });
+      assert(r.top >= -1 && r.top < r.panel / 2, `Inspector heading at ${r.top}px in a ${r.panel}px panel`);
+      assert(r.scrollY === 0, `window scrolled ${r.scrollY}`);
+    },
+  },
+  {
+    name: "Checks: an issue chip centres its table on the canvas (like a Tables row)",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+      await page.evaluateOnNewDocument((key, value) => localStorage.setItem(key, value), SCHEMA_KEY, JSON.stringify(SCHEMA_WITH_ISSUES));
+      await open(page);
+      const chip = await page.$(`${INSPECTOR_BODY} button[data-sd-issue]`);
+      await chip.click();
+      await page.waitForFunction(() => document.querySelector("#sd-inspector-body input")?.value === "BookList", { timeout: 3_000 });
+      await sleep(400);
+      const d = await page.evaluate(() => {
+        const c = document.getElementById("sd-canvas").getBoundingClientRect();
+        const n = [...document.querySelectorAll("#sd-canvas .react-flow__node")].find((x) => x.querySelector("[data-sd-table-name]")?.textContent === "BookList").getBoundingClientRect();
+        return Math.hypot(n.left + n.width / 2 - (c.left + c.width / 2), n.top + n.height / 2 - (c.top + c.height / 2));
+      });
+      assert(d < 30, `BookList is ${Math.round(d)}px from the canvas centre`);
+    },
+  },
+  {
+    name: "bn: counts use Bangla digits; issue levels and PK/FK icons are labelled from i18n; the info button has no title",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.evaluateOnNewDocument((key, value) => localStorage.setItem(key, value), SCHEMA_KEY, JSON.stringify(SCHEMA_WITH_ISSUES));
+      await open(page, "bn");
+      const r = await page.evaluate(() => ({
+        counts: [...document.querySelectorAll("#sd-tables-list section li .text-body-small")].map((e) => e.textContent),
+        issue: document.querySelector("#sd-inspector-body button[data-sd-issue] .sr-only")?.textContent,
+        pk: document.querySelector("#sd-canvas .react-flow__node svg[aria-label]")?.getAttribute("aria-label"),
+        englishIcon: !!document.querySelector('svg[aria-label="error"], svg[aria-label="warning"], svg[aria-label="primary key"], svg[aria-label="foreign key"]'),
+        infoTitle: document.querySelector('button[aria-label="স্কিমা ডিজাইনার সম্পর্কে"]')?.getAttribute("title"),
+      }));
+      assert(r.counts.length === 3 && r.counts.every((c) => !/[0-9]/.test(c)), `template counts ${JSON.stringify(r.counts)}`);
+      assert(r.issue?.startsWith("ত্রুটি") || r.issue?.startsWith("সতর্কতা"), `issue level ${r.issue}`);
+      assert(r.pk === "Primary key", `PK icon label ${r.pk}`);
+      assert(!r.englishIcon, "a hard-coded English icon label");
+      assert(r.infoTitle === null, `info button title ${r.infoTitle}`);
+    },
+  },
+  ...[
+    { width: 1205, height: 608 },
+    { width: 1288, height: 594 },
+    { width: 1440, height: 900 },
+  ].map((viewport) => ({
+    name: `${viewport.width}x${viewport.height}: nothing scrolls the page or the workbench (drawer, template, select, expand, add column, popups, Tab x20, resize)`,
+    viewport,
+    async run(page) {
+      page.on("dialog", (d) => void d.accept());
+      await open(page);
+      await assertNoScroll(page, "load");
+      // Collapse the drawer, sampling mid-fold.
+      await page.click(CHEVRON);
+      for (let i = 0; i < 5; i++) {
+        await sleep(40);
+        await assertNoScroll(page, `collapse frame ${i}`);
+      }
+      await sleep(400);
+      await assertNoScroll(page, "collapse");
+      await page.click("::-p-xpath(//*[@role='toolbar']//button[normalize-space()='Templates'])");
+      const item = await page.waitForSelector("::-p-xpath(//*[@role='menuitem'][contains(., 'E-commerce')])", { visible: true });
+      await item.click();
+      await page.waitForSelector("::-p-xpath(//*[@id='sd-canvas']//*[@data-sd-table-name][normalize-space()='customers'])");
+      await sleep(500);
+      await assertNoScroll(page, "E-commerce");
+      await page.click("::-p-xpath(//*[@id='sd-canvas']//*[@data-sd-table-name][normalize-space()='customers'])");
+      await page.waitForFunction(() => document.querySelector("#sd-inspector-body input")?.value === "customers", { timeout: 5_000 });
+      await sleep(400);
+      await assertNoScroll(page, "select customers");
+      await (await page.$$(`${COLUMN_ROWS} > button`))[0].click();
+      for (let i = 0; i < 4; i++) {
+        await sleep(50);
+        await assertNoScroll(page, `expand frame ${i}`);
+      }
+      await sleep(300);
+      await assertNoScroll(page, "expand a column");
+      await page.click(`::-p-xpath(//*[@id='sd-inspector-body']//button[normalize-space()='Add column'])`);
+      await sleep(500);
+      await assertNoScroll(page, "Add column");
+      await page.click('button[aria-label="About the schema designer"]');
+      await page.waitForSelector("[data-sd-about]", { visible: true });
+      await assertNoScroll(page, "info open");
+      await page.keyboard.press("Escape");
+      await sleep(200);
+      await assertNoScroll(page, "info closed");
+      await page.click("::-p-xpath(//*[@role='toolbar']//button[normalize-space()='Templates'])");
+      await page.waitForSelector("[role='menu']", { visible: true });
+      await assertNoScroll(page, "Templates open");
+      await page.keyboard.press("Escape");
+      await sleep(200);
+      await assertNoScroll(page, "Templates closed");
+      for (let i = 0; i < 20; i++) {
+        await page.keyboard.press("Tab");
+        await sleep(30);
+        await assertNoScroll(page, `Tab ${i + 1}`);
+      }
+      // Click, then Tab to the chevron; expand (sampling mid-way); resize the drawer to its max; collapse again.
+      await page.$eval(CHEVRON, (b) => b.focus());
+      await assertNoScroll(page, "focus the chevron");
+      await page.keyboard.press("Enter");
+      for (let i = 0; i < 5; i++) {
+        await sleep(40);
+        await assertNoScroll(page, `expand drawer frame ${i}`);
+      }
+      await sleep(400);
+      await assertNoScroll(page, "expand drawer");
+      await page.focus(HANDLE);
+      await page.keyboard.press("End");
+      await sleep(400);
+      await assertNoScroll(page, "drawer resized to max");
+      await page.click(CHEVRON);
+      await sleep(450);
+      await assertNoScroll(page, "click the chevron");
+      await page.$eval(`${DRAWER} [role="tab"]`, (t) => t.focus());
+      await page.keyboard.press("Tab");
+      await sleep(400);
+      await assertNoScroll(page, "Tab through the drawer");
+      if (viewport.width === 1440) await shot(page, "sdfix-1440x900-sequence");
+    },
+  })),
 ];
 
 /* ------------------------------------------------------------------- main */

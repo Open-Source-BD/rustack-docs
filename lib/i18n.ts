@@ -163,6 +163,8 @@ const dict = {
       tableCountOne: "1 table",
       columnCount: "{n} columns",
       columnCountOne: "1 column",
+      error: "Error",
+      warning: "Warning",
     },
   },
   bn: {
@@ -326,6 +328,8 @@ const dict = {
       tableCountOne: "১টি টেবিল",
       columnCount: "{n}টি কলাম",
       columnCountOne: "১টি কলাম",
+      error: "ত্রুটি",
+      warning: "সতর্কতা",
     },
   },
 } as const;

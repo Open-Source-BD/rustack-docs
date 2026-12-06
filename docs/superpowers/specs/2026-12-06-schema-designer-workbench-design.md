@@ -14,7 +14,9 @@ so the two tools feel like one product, without changing what the designer can d
 ## Goals
 
 1. **Workbench shell (lg+):** fills `calc(100dvh - 4rem - 1px)` with no page scroll. Columns: left rail
-   **Tables** (264px open / 56px closed) · canvas (fluid) · right rail **Inspector** (320px open / 56px closed).
+   **Tables** (264px open / 56px closed) · canvas (fluid) · right rail **Inspector** (320px open / 56px closed;
+   open by default only from `xl`, like the playground's schema rail; below `xl` selecting a table or relation
+   opens it for the visit without storing it, and a rail the user closed stays closed).
    Rails slide like the playground (260ms `cubic-bezier(.2,0,0,1)`, content fade 180ms, closed content inert,
    toggles centred in the 56px rail, no animation on first load, state stored in localStorage and applied before
    first paint).
@@ -26,7 +28,7 @@ so the two tools feel like one product, without changing what the designer can d
    SeaORM migration / SeaORM entities / JSON) + actions (file picker, Copy, Download, Run in playground) + a
    collapse chevron. Height is draggable via a handle (`role="separator"`, `aria-orientation="horizontal"`,
    arrow keys ±24px, Home/End = min/max), clamped 160px…60% of the workbench, default 40%, stored in
-   localStorage. Collapsed = just the header row (48px). Height and collapse animate (200ms) except while dragging.
+   localStorage. Collapsed = just the header row (48px, plus 8px below it and the 1px border). Height and collapse animate (200ms) except while dragging.
 4. **Canvas:** fit view with 0.2 padding so no table is clipped; re-fit (animated 300ms) after Auto layout and
    after a rail toggles; minimap bottom-right in a rounded `surface-container` card; zoom controls as a vertical
    pill group bottom-left; dot grid on `surface-container-lowest`-ish background (token); attribution kept

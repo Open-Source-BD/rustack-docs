@@ -28,7 +28,7 @@ export default async function SchemaDesignerPage({ params }: PageProps<"/[lang]/
       <Header locale={locale} showMenu={false} />
       {/* Stored rail and code drawer choices, applied before first paint (the workbench's CSS reads them). */}
       <script dangerouslySetInnerHTML={{ __html: sdPanelPrefsScript }} />
-      <main id="main" tabIndex={-1} className="outline-none">
+      <main id="main" tabIndex={-1} className="overflow-clip outline-none">
         <DesignerLoader locale={locale} dict={t(locale)} />
       </main>
     </>

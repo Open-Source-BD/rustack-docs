@@ -39,6 +39,7 @@ import { Inspector, type Selection } from "./inspector";
 import { InspectorRail } from "./inspector-rail";
 import { TableNode, type TableNodeType } from "./table-node";
 import { TablesList, TablesRail } from "./tables-rail";
+import { scrollWithin } from "./scroll";
 import { HeaderBar } from "./toolbar";
 import { useSdPanels } from "./use-sd-panels";
 
@@ -215,6 +216,27 @@ const PHONE_MIN_ZOOM = 0.5;
 /** An animation length, or 0 under prefers-reduced-motion. */
 const motionMs = (ms: number) => (matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : ms);
 
+/**
+ * Runs `done` once `el`'s `property` transition has ended (a rail sliding, the drawer folding). Under reduced motion
+ * the size is final at once, but React Flow learns the new canvas size from a ResizeObserver, so it waits a frame
+ * (fitAll waits one more).
+ */
+function afterTransition(el: HTMLElement | null, property: string, done: () => void) {
+  if (!el || motionMs(1) === 0) return void requestAnimationFrame(done);
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    el.removeEventListener("transitionend", onEnd);
+    done();
+  };
+  const onEnd = (e: TransitionEvent) => {
+    if (e.target === el && e.propertyName === property) finish();
+  };
+  el.addEventListener("transitionend", onEnd);
+  setTimeout(finish, 400); // in case the transition never runs (or never ends)
+}
+
 type MobileTab = "diagram" | "tables" | "code";
 
 export function SchemaDesigner(props: { locale: Locale; dict: Dict }) {
@@ -269,12 +291,12 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
       id: t.id,
       type: "table",
       position: { x: t.x, y: t.y },
-      data: { table: t, fkColumns: fk, hasError: errorTables.has(t.id) },
+      data: { table: t, fkColumns: fk, hasError: errorTables.has(t.id), labels: { pk: d.pk, fk: d.fk } },
       selected: selection?.kind === "table" && selection.id === t.id,
       ariaLabel: `${t.name} (${t.columns.length})`,
       ...(sizes[t.id] ? { measured: sizes[t.id] } : {}),
     }));
-  }, [schema, selection, errorTables, sizes]);
+  }, [schema, selection, errorTables, sizes, d.pk, d.fk]);
 
   const edges = React.useMemo<Edge[]>(
     () =>
@@ -300,49 +322,48 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
     [schema, selection],
   );
 
-  const onNodesChange = React.useCallback(
-    (changes: NodeChangeset<TableNodeType>) => {
-      for (const ch of changes) {
-        if (ch.type === "dimensions" && ch.dimensions) {
-          const dim = ch.dimensions;
-          setSizes((cur) => (cur[ch.id]?.width === dim.width && cur[ch.id]?.height === dim.height ? cur : { ...cur, [ch.id]: dim }));
-        } else if (ch.type === "position" && ch.position) {
-          const { x, y } = ch.position;
-          if (ch.dragging && !dragStart.current) dragStart.current = schema;
-          replace((s) => ({ ...s, tables: s.tables.map((t) => (t.id === ch.id ? { ...t, x, y } : t)) }));
-          if (ch.dragging === false && dragStart.current) {
-            checkpoint(dragStart.current);
-            dragStart.current = null;
-          }
-        } else if (ch.type === "position" && ch.dragging === false && dragStart.current) {
+  // Plain functions (not memoised): selecting reveals the Inspector, which reads the current layout state.
+  const onNodesChange = (changes: NodeChangeset<TableNodeType>) => {
+    for (const ch of changes) {
+      if (ch.type === "dimensions" && ch.dimensions) {
+        const dim = ch.dimensions;
+        setSizes((cur) => (cur[ch.id]?.width === dim.width && cur[ch.id]?.height === dim.height ? cur : { ...cur, [ch.id]: dim }));
+      } else if (ch.type === "position" && ch.position) {
+        const { x, y } = ch.position;
+        if (ch.dragging && !dragStart.current) dragStart.current = schema;
+        replace((s) => ({ ...s, tables: s.tables.map((t) => (t.id === ch.id ? { ...t, x, y } : t)) }));
+        if (ch.dragging === false && dragStart.current) {
           checkpoint(dragStart.current);
           dragStart.current = null;
-        } else if (ch.type === "select") {
-          if (ch.selected) setSelection({ kind: "table", id: ch.id });
-          else setSelection((cur) => (cur?.kind === "table" && cur.id === ch.id ? null : cur));
-        } else if (ch.type === "remove") {
-          update((s) => ({ ...s, tables: s.tables.filter((t) => t.id !== ch.id) }));
-          setSelection(null);
         }
+      } else if (ch.type === "position" && ch.dragging === false && dragStart.current) {
+        checkpoint(dragStart.current);
+        dragStart.current = null;
+      } else if (ch.type === "select") {
+        if (ch.selected) {
+          setSelection({ kind: "table", id: ch.id });
+          revealInspector(() => keepInView(ch.id));
+        } else setSelection((cur) => (cur?.kind === "table" && cur.id === ch.id ? null : cur));
+      } else if (ch.type === "remove") {
+        update((s) => ({ ...s, tables: s.tables.filter((t) => t.id !== ch.id) }));
+        setSelection(null);
       }
-    },
-    [schema, replace, checkpoint, update],
-  );
+    }
+  };
 
-  const onEdgesChange = React.useCallback(
-    (changes: EdgeChangeset<Edge>) => {
-      for (const ch of changes) {
-        if (ch.type === "select") {
-          if (ch.selected) setSelection({ kind: "relation", id: ch.id });
-          else setSelection((cur) => (cur?.kind === "relation" && cur.id === ch.id ? null : cur));
-        } else if (ch.type === "remove") {
-          update((s) => ({ ...s, relations: s.relations.filter((r) => r.id !== ch.id) }));
-          setSelection(null);
-        }
+  const onEdgesChange = (changes: EdgeChangeset<Edge>) => {
+    for (const ch of changes) {
+      if (ch.type === "select") {
+        if (ch.selected) {
+          setSelection({ kind: "relation", id: ch.id });
+          revealInspector();
+        } else setSelection((cur) => (cur?.kind === "relation" && cur.id === ch.id ? null : cur));
+      } else if (ch.type === "remove") {
+        update((s) => ({ ...s, relations: s.relations.filter((r) => r.id !== ch.id) }));
+        setSelection(null);
       }
-    },
-    [update],
-  );
+    }
+  };
 
   /** source handle = the foreign-key column, target handle = the referenced column. */
   const onConnect = React.useCallback(
@@ -426,10 +447,44 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
     fitAll();
   };
 
-  /** Selects a table and, on the desktop canvas, centres it (animated). */
+  /**
+   * Below `xl` the Inspector rail starts closed (a roomy canvas). Selecting a table or a relation opens it for this
+   * visit (not stored), so the selection can be edited; a rail the user closed stays closed. `then` runs once the
+   * rail has slid open, or at once when nothing changed.
+   */
+  const revealInspector = (then?: () => void) => {
+    if (!narrow && panels.reveal("inspector")) afterTransition(workbenchGrid.current, "grid-template-columns", () => then?.());
+    else then?.();
+  };
+
+  /** Pans (same zoom) so a table the narrowed canvas cut off is whole again; a table in view does not move. */
+  const keepInView = (id: string) => {
+    const node = flow.getInternalNode(id);
+    const canvas = document.getElementById("sd-canvas")?.getBoundingClientRect();
+    if (!node || !canvas?.width) return;
+    const { x, y } = node.internals.positionAbsolute;
+    const w = node.measured.width ?? 0;
+    const h = node.measured.height ?? 0;
+    const a = flow.flowToScreenPosition({ x, y });
+    const b = flow.flowToScreenPosition({ x: x + w, y: y + h });
+    if (a.x >= canvas.left && b.x <= canvas.right && a.y >= canvas.top && b.y <= canvas.bottom) return;
+    void flow.setCenter(x + w / 2, y + h / 2, { zoom: flow.getZoom(), duration: motionMs(300) });
+  };
+
+  /**
+   * Selects a table and brings it into view: on the desktop canvas it is centred (animated, after the Inspector has
+   * opened); on a small screen the Tables panel scrolls to the Inspector below the list.
+   */
   const focusTable = (id: string) => {
     setSelection({ kind: "table", id });
-    if (!narrow) void flow.fitView({ nodes: [{ id }], duration: motionMs(300), maxZoom: 1 });
+    if (narrow) {
+      requestAnimationFrame(() => {
+        const heading = document.getElementById("sd-inspector");
+        if (heading) scrollWithin(heading, document.getElementById("sd-tables-panel"), "start");
+      });
+      return;
+    }
+    revealInspector(() => void flow.fitView({ nodes: [{ id }], duration: motionMs(300), maxZoom: 1 }));
   };
 
   const layout = () => {
@@ -453,22 +508,14 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
   /** Toggles a rail, then re-fits the diagram to the new canvas width once the rail has finished sliding. */
   const toggleRail = (rail: "tables" | "inspector") => {
     panels.toggle(rail);
-    const grid = workbenchGrid.current;
-    // Reduced motion: the width is final at once, but React Flow learns the new canvas size from a ResizeObserver;
-    // wait a frame for it (fitAll waits one more).
-    if (!grid || motionMs(1) === 0) return void requestAnimationFrame(() => fitAll(false));
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      grid.removeEventListener("transitionend", onEnd);
-      fitAll();
-    };
-    const onEnd = (e: TransitionEvent) => {
-      if (e.target === grid && e.propertyName === "grid-template-columns") finish();
-    };
-    grid.addEventListener("transitionend", onEnd);
-    setTimeout(finish, 400); // in case the transition never runs (or never ends)
+    afterTransition(workbenchGrid.current, "grid-template-columns", () => fitAll());
+  };
+
+  /** Folds or unfolds the code drawer, then re-fits the diagram to the new canvas height once the drawer has moved. */
+  const setDrawerCollapsed = (collapsed: boolean) => {
+    if (narrow || (document.documentElement.dataset.sdDrawer === "collapsed") === collapsed) return;
+    panels.setDrawerCollapsed(collapsed);
+    afterTransition(document.getElementById("sd-code"), "height", () => fitAll());
   };
 
   const chooseMobileTab = (tab: MobileTab) => {
@@ -512,7 +559,16 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
     />
   );
   const inspector = (
-    <Inspector schema={schema} selection={selection} issues={issues} locale={locale} dict={dict} update={update} select={setSelection} />
+    <Inspector
+      schema={schema}
+      selection={selection}
+      issues={issues}
+      locale={locale}
+      dict={dict}
+      update={update}
+      select={setSelection}
+      focusTable={focusTable}
+    />
   );
 
   return (
@@ -520,11 +576,16 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
       ref={workbenchGrid}
       className={cn(
         // Fills the viewport under the 64px header and its 1px bottom border; nothing scrolls the page.
-        "mx-auto flex h-[calc(100dvh-4rem-1px)] max-w-[120rem] flex-col overflow-hidden",
+        // `relative overflow-clip`: absolutely positioned descendants (sr-only text) are contained and clipped here, so
+        // they never make the document scrollable, and focus() / scrolling can never scroll the workbench itself.
+        "relative mx-auto flex h-[calc(100dvh-4rem-1px)] max-w-[120rem] flex-col overflow-clip",
         "lg:grid lg:grid-cols-[var(--sd-tables)_minmax(0,1fr)_var(--sd-inspector)] lg:grid-rows-1",
         // Rail widths: CSS defaults (open), overridden by <html data-sd-*> (set before first paint).
         "lg:[--sd-tables:16.5rem] lg:[[data-sd-tables=closed]_&]:[--sd-tables:3.5rem]",
-        "lg:[--sd-inspector:20rem] lg:[[data-sd-inspector=closed]_&]:[--sd-inspector:3.5rem]",
+        // The Inspector is open by default only from xl (as the playground's schema rail); a stored (or revealed)
+        // choice wins at any width (the attribute selectors outrank the plain ones).
+        "lg:[--sd-inspector:3.5rem] xl:[--sd-inspector:20rem]",
+        "lg:[[data-sd-inspector=open]_&]:[--sd-inspector:20rem] lg:[[data-sd-inspector=closed]_&]:[--sd-inspector:3.5rem]",
         // The rails slide only after a toggle (<html data-sd-animate>), never on load.
         "motion-safe:lg:[[data-sd-animate]_&]:[transition:grid-template-columns_260ms_cubic-bezier(.2,0,0,1)]",
       )}
@@ -536,7 +597,7 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
       )}
 
       {/* Canvas column: a container, so the header bar's labels follow its width, not the window's. */}
-      <div className="@container flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="@container relative flex min-h-0 min-w-0 flex-1 flex-col overflow-clip">
         <HeaderBar
           locale={locale}
           dict={dict}
@@ -552,7 +613,7 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
         />
 
         {narrow && (
-          <Tabs value={mobileTab} onValueChange={(v) => chooseMobileTab(v as MobileTab)} className="shrink-0 px-4 py-2">
+          <Tabs value={mobileTab} onValueChange={(v) => chooseMobileTab(v as MobileTab)} className="nokey shrink-0 px-4 py-2">
             <TabsList
               aria-label={d.title}
               // A pill track instead of the underline (as in the playground): the selected tab carries the colour.
@@ -572,7 +633,7 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
         )}
 
         {/* The workbench: canvas over the code drawer (the drawer's height is a share of this box). */}
-        <div className="relative flex min-h-0 flex-1 flex-col">
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-clip">
           <p
             role="status"
             aria-live="polite"
@@ -586,7 +647,8 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
 
           <div
             id="sd-canvas"
-            className={cn("relative min-h-0 flex-1", narrow && mobileTab !== "diagram" && "hidden")}
+            // A container: the minimap hides on a narrow canvas.
+            className={cn("@container relative min-h-0 flex-1", narrow && mobileTab !== "diagram" && "hidden")}
             // Below lg it is the Diagram tab's panel (the three panels stay mounted; the others are hidden).
             {...(narrow ? { role: "tabpanel", "aria-labelledby": "sd-tab-diagram" } : { role: "region", "aria-label": d.canvas })}
           >
@@ -609,7 +671,7 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
             >
               <Background variant={BackgroundVariant.Dots} gap={20} size={1.5} />
               <Controls showInteractive={false} />
-              <MiniMap pannable zoomable style={{ width: 160, height: 100 }} className="!hidden sm:!block" />
+              <MiniMap pannable zoomable style={{ width: 160, height: 100 }} className="@max-2xl:hidden!" />
               {schema.tables.length === 0 && (
                 // The empty canvas carries the page's lead (the header bar only has room for an ⓘ).
                 <Panel position="top-center" className="max-w-md rounded-shape-large bg-surface-container p-4 text-center text-on-surface-variant">
@@ -625,7 +687,8 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
               id="sd-tables-panel"
               role="tabpanel"
               aria-labelledby="sd-tab-tables"
-              className={cn("min-h-0 flex-1 overflow-y-auto px-4 pt-2 pb-8", mobileTab !== "tables" && "hidden")}
+              // `nokey`: Backspace / Delete on a focused row here never deletes the selected table.
+              className={cn("nokey relative min-h-0 flex-1 overflow-y-auto px-4 pt-2 pb-8", mobileTab !== "tables" && "hidden")}
             >
               <h2 id="sd-tables-title" className="mb-1 px-3 text-title-small text-on-surface">
                 {d.tables}
@@ -650,7 +713,7 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
             json={exported}
             hasErrors={hasErrors}
             collapsed={panels.drawerCollapsed}
-            onCollapsedChange={panels.setDrawerCollapsed}
+            onCollapsedChange={setDrawerCollapsed}
             mobile={narrow}
             tabPanelOf={narrow ? "sd-tab-code" : undefined}
             className={cn(narrow && mobileTab !== "code" && "hidden", narrow && "px-4 pb-4")}

@@ -63,7 +63,8 @@ export function HeaderBar({
   const d = dict.sd;
   const fileInput = React.useRef<HTMLInputElement>(null);
   return (
-    <div className="flex min-h-14 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-outline-variant/60 px-3 py-2 sm:px-4 lg:py-1.5">
+    // `nokey`: Backspace / Delete on a focused toolbar button never deletes the selected table (React Flow ignores them).
+    <div className="nokey flex min-h-14 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-outline-variant/60 px-3 py-2 sm:px-4 lg:py-1.5">
       <div className="flex min-w-0 items-center gap-2">
         <h1 className="truncate text-title-large text-on-surface @max-4xl:text-title-medium">{d.title}</h1>
         <span
@@ -89,12 +90,12 @@ export function HeaderBar({
             {d.templates}
             <CaretDownIcon aria-hidden="true" className="size-4!" />
           </MenuTrigger>
-          <MenuContent align="end" className="min-w-56">
+          <MenuContent align="end" className="nokey min-w-56">
             {templates.map((tpl) => (
               <MenuItem
                 key={tpl.id}
                 onClick={() => onLoadTemplate(tpl.id)}
-                supportingText={countLabel(templateTableCounts[tpl.id] ?? 0, d.tableCountOne, d.tableCount)}
+                supportingText={countLabel(templateTableCounts[tpl.id] ?? 0, d.tableCountOne, d.tableCount, locale)}
               >
                 {tpl.title[locale]}
               </MenuItem>
@@ -130,7 +131,7 @@ export function HeaderBar({
           >
             <DotsThreeVerticalIcon aria-hidden="true" weight="bold" />
           </MenuTrigger>
-          <MenuContent align="end" className="min-w-48">
+          <MenuContent align="end" className="nokey min-w-48">
             <MenuItem icon={<UploadSimpleIcon />} onClick={() => fileInput.current?.click()}>
               {d.importJson}
             </MenuItem>
@@ -167,7 +168,7 @@ function AboutToggletip({ dict }: { dict: Dict }) {
   return (
     <Popover.Root>
       <Popover.Trigger
-        render={<IconButton size="xs" aria-label={d.about} title={d.about} className="data-popup-open:bg-secondary-container data-popup-open:text-on-secondary-container [&_svg]:size-4.5" />}
+        render={<IconButton size="xs" aria-label={d.about} className="data-popup-open:bg-secondary-container data-popup-open:text-on-secondary-container [&_svg]:size-4.5" />}
       >
         <InfoIcon />
       </Popover.Trigger>
@@ -176,7 +177,7 @@ function AboutToggletip({ dict }: { dict: Dict }) {
           <Popover.Popup
             data-sd-about
             className={cn(
-              "flex max-w-[min(20rem,calc(100vw-1.5rem))] flex-col gap-1 rounded-shape-medium bg-surface-container px-4 py-3 text-body-medium text-on-surface-variant shadow-elevation-2 outline-none",
+              "nokey flex max-w-[min(20rem,calc(100vw-1.5rem))] flex-col gap-1 rounded-shape-medium bg-surface-container px-4 py-3 text-body-medium text-on-surface-variant shadow-elevation-2 outline-none",
               "origin-(--transform-origin) motion-safe:transition-[transform,opacity] motion-safe:duration-150",
               "data-starting-style:scale-95 data-starting-style:opacity-0 data-ending-style:scale-95 data-ending-style:opacity-0",
             )}

@@ -10,6 +10,8 @@ import { type Column, FK_ACTIONS, type FkAction, type Relation, type Schema, typ
 import type { Locale } from "@/lib/site";
 import { cn } from "@/lib/expressive/utils";
 import { ColumnRow, FIELD, LABEL } from "./column-editor";
+import { inspectorScroller, scrollWithin } from "./scroll";
+import { formatCount } from "./tables-rail";
 
 export type Selection = { kind: "table"; id: string } | { kind: "relation"; id: string } | null;
 
@@ -22,9 +24,11 @@ interface Props {
   /** `key` lets rapid edits to one field coalesce into a single undo step. */
   update: (fn: (s: Schema) => Schema, key?: string) => void;
   select: (sel: Selection) => void;
+  /** Selects a table and brings it into view (as a Tables row does); used by the issue chips. */
+  focusTable: (id: string) => void;
 }
 
-export function Inspector({ schema, selection, issues, locale, dict, update, select }: Props) {
+export function Inspector({ schema, selection, issues, locale, dict, update, select, focusTable }: Props) {
   let content: React.ReactNode = null;
   if (selection?.kind === "table") {
     const table = tableById(schema, selection.id);
@@ -50,13 +54,25 @@ export function Inspector({ schema, selection, issues, locale, dict, update, sel
   const key = content && selection ? `${selection.kind}:${selection.id}` : "empty";
   return (
     <div key={key} data-sd-inspector-content={key} className="nokey motion-safe:animate-[sd-fade-in_150ms_ease-out]">
-      {content ?? <EmptyInspector schema={schema} issues={issues} locale={locale} dict={dict} select={select} />}
+      {content ?? <EmptyInspector schema={schema} issues={issues} locale={locale} dict={dict} focusTable={focusTable} />}
     </div>
   );
 }
 
 /** Nothing selected: how to select, how to connect tables, and the schema's checks. */
-function EmptyInspector({ schema, issues, locale, dict, select }: { schema: Schema; issues: Issue[]; locale: Locale; dict: Dict; select: Props["select"] }) {
+function EmptyInspector({
+  schema,
+  issues,
+  locale,
+  dict,
+  focusTable,
+}: {
+  schema: Schema;
+  issues: Issue[];
+  locale: Locale;
+  dict: Dict;
+  focusTable: Props["focusTable"];
+}) {
   const d = dict.sd;
   return (
     <div className="flex flex-col gap-5">
@@ -68,7 +84,7 @@ function EmptyInspector({ schema, issues, locale, dict, select }: { schema: Sche
         <p className="text-body-medium text-on-surface-variant">{d.selectTable}</p>
       </div>
       <p className="px-1 text-body-small text-on-surface-variant">{d.hint}</p>
-      <IssueList issues={issues} locale={locale} dict={dict} schema={schema} select={select} />
+      <IssueList issues={issues} locale={locale} dict={dict} schema={schema} focusTable={focusTable} />
     </div>
   );
 }
@@ -79,33 +95,39 @@ const chip = (level: Issue["level"]) =>
     level === "error" ? "bg-error-container text-on-error-container" : "bg-tertiary-container text-on-tertiary-container",
   );
 
-function IssueIcon({ level }: { level: Issue["level"] }) {
-  return level === "error" ? (
-    <XCircleIcon aria-label="error" weight="fill" className="mt-px size-4 shrink-0" />
-  ) : (
-    <WarningIcon aria-label="warning" weight="fill" className="mt-px size-4 shrink-0" />
+/** The level's icon, with the level spelled out for screen readers in the page's language. */
+function IssueIcon({ level, dict }: { level: Issue["level"]; dict: Dict }) {
+  return (
+    <>
+      {level === "error" ? (
+        <XCircleIcon aria-hidden="true" weight="fill" className="mt-px size-4 shrink-0" />
+      ) : (
+        <WarningIcon aria-hidden="true" weight="fill" className="mt-px size-4 shrink-0" />
+      )}
+      <span className="sr-only">{`${level === "error" ? dict.sd.error : dict.sd.warning}: `}</span>
+    </>
   );
 }
 
-/** The schema's checks as tonal chips (error / warning); a chip selects its table. */
+/** The schema's checks as tonal chips (error / warning); a chip selects its table and brings it into view. */
 export function IssueList({
   issues,
   locale,
   dict,
   schema,
-  select,
+  focusTable,
 }: {
   issues: Issue[];
   locale: Locale;
   dict: Dict;
   schema: Schema;
-  select: (sel: Selection) => void;
+  focusTable: Props["focusTable"];
 }) {
   return (
     <section aria-labelledby="sd-issues" className="flex flex-col gap-2">
       <h3 id="sd-issues" className="text-title-small text-on-surface">
         {dict.sd.issues}
-        {issues.length > 0 && <span className="ms-2 text-label-medium text-on-surface-variant tabular-nums">{issues.length}</span>}
+        {issues.length > 0 && <span className="ms-2 text-label-medium text-on-surface-variant tabular-nums">{formatCount(issues.length, locale)}</span>}
       </h3>
       {issues.length === 0 ? (
         <p className="text-body-small text-on-surface-variant">{dict.sd.noIssues}</p>
@@ -119,15 +141,15 @@ export function IssueList({
                   <button
                     type="button"
                     data-sd-issue
-                    onClick={() => select({ kind: "table", id: target })}
+                    onClick={() => focusTable(target)}
                     className={cn("state-layer focus-ring", chip(issue.level))}
                   >
-                    <IssueIcon level={issue.level} />
+                    <IssueIcon level={issue.level} dict={dict} />
                     <span>{issue.message[locale]}</span>
                   </button>
                 ) : (
                   <p className={chip(issue.level)}>
-                    <IssueIcon level={issue.level} />
+                    <IssueIcon level={issue.level} dict={dict} />
                     <span>{issue.message[locale]}</span>
                   </p>
                 )}
@@ -170,10 +192,12 @@ function TableEditor({
     const input = document.getElementById(`sd-col-name-${id}`);
     if (!input) return;
     focusName.current = null;
-    // preventScroll: the editor's overflow-hidden box is still opening; scroll the row into view instead.
+    // preventScroll: the editor's box is still opening; scroll only the Inspector's scroller to the row (never the
+    // window or the workbench).
     input.focus({ preventScroll: true });
     (input as HTMLInputElement).select();
-    input.closest("li")?.scrollIntoView({ block: "nearest" });
+    const row = input.closest("li");
+    if (row) scrollWithin(row, inspectorScroller(row));
   });
 
   const setTable = (fn: (t: Table) => Table, key?: string) =>
@@ -243,7 +267,7 @@ function TableEditor({
         <ul aria-label={d.issues} className="flex flex-col gap-1.5">
           {issues.map((issue, i) => (
             <li key={i} className={chip(issue.level)}>
-              <IssueIcon level={issue.level} />
+              <IssueIcon level={issue.level} dict={dict} />
               <span>{issue.message[locale]}</span>
             </li>
           ))}
@@ -253,7 +277,7 @@ function TableEditor({
       <section aria-labelledby="sd-columns" className="flex flex-col gap-2">
         <h3 id="sd-columns" className="flex items-baseline gap-2 text-title-small text-on-surface">
           {d.columns}
-          <span className="text-label-medium text-on-surface-variant tabular-nums">{table.columns.length}</span>
+          <span className="text-label-medium text-on-surface-variant tabular-nums">{formatCount(table.columns.length, locale)}</span>
         </h3>
         <ol className="-mx-1 flex flex-col gap-0.5">
           {table.columns.map((c, i) => (
