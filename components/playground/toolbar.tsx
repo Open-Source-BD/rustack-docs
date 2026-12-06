@@ -35,7 +35,7 @@ export function Toolbar({
 }) {
   const d = dict.pg;
   return (
-    <div className={cn("flex flex-wrap items-center gap-2", className)}>
+    <div className={cn("@container flex flex-wrap items-center gap-2", className)}>
       <Button onClick={onRun} disabled={!ready || running} icon={<PlayIcon weight="fill" />} aria-keyshortcuts="Control+Enter Meta+Enter">
         {running ? d.running : d.run}
         <kbd className="hidden rounded-shape-small bg-current/15 px-1.5 py-0.5 font-sans text-label-small sm:inline">{shortcut}</kbd>

@@ -180,6 +180,11 @@ function smallChecks(viewport) {
 
 /* ----------------------------------------------------------------- checks */
 
+const EXAMPLES_RAIL = 'nav[aria-label="Examples"]';
+const SCHEMA_RAIL = 'aside[aria-labelledby="schema-title"]';
+const railWidth = (page, sel = EXAMPLES_RAIL) => page.evaluate((s) => document.querySelector(s).getBoundingClientRect().width, sel);
+const toggleExamples = (page) => page.click(`${EXAMPLES_RAIL} button[aria-controls="pg-examples-list"]`);
+
 const CHECKS = [
   {
     name: "1440x900: no page scroll",
@@ -295,8 +300,8 @@ const CHECKS = [
         now: document.querySelector('aside[aria-labelledby="schema-title"]')?.getBoundingClientRect().width,
         cls: window.__cls,
       }));
-      assert(typeof first === "number" && first <= 49, `schema width on first layout was ${first}`);
-      assert(now <= 49, `schema width after hydration is ${now}`);
+      assert(typeof first === "number" && first <= 57, `schema width on first layout was ${first}`);
+      assert(now <= 57, `schema width after hydration is ${now}`);
       assert(cls < 0.1, `CLS ${cls.toFixed(3)}`);
     },
   },
@@ -426,18 +431,147 @@ const CHECKS = [
         const other = headers[1];
         current.click();
         other.click();
+        const group = document.getElementById(other.getAttribute("aria-controls"));
+        // The fold animates (200ms); measure once it has settled.
         return new Promise((r) =>
-          requestAnimationFrame(() =>
-            r({
-              current: current.getAttribute("aria-expanded"),
-              other: other.getAttribute("aria-expanded"),
-              otherHidden: document.getElementById(other.getAttribute("aria-controls")).hidden,
-            }),
+          setTimeout(
+            () =>
+              r({
+                current: current.getAttribute("aria-expanded"),
+                other: other.getAttribute("aria-expanded"),
+                otherHidden: group.inert,
+                otherHeight: group.getBoundingClientRect().height,
+              }),
+            400,
           ),
         );
       });
       assert(result.current === "true", "the current example's group folded");
-      assert(result.other === "false" && result.otherHidden, `other group: ${JSON.stringify(result)}`);
+      assert(result.other === "false" && result.otherHidden && result.otherHeight === 0, `other group: ${JSON.stringify(result)}`);
+    },
+  },
+  {
+    name: "1440x900: the examples rail slides (width between 56 and 272 mid-way), then settles",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      assert(Math.round(await railWidth(page)) === 272, `open width ${await railWidth(page)}`);
+      await toggleExamples(page);
+      await sleep(100);
+      const mid = await railWidth(page);
+      assert(mid > 56 && mid < 272, `width 100ms after closing is ${mid}`);
+      await sleep(400);
+      assert(Math.round(await railWidth(page)) === 56, `closed width ${await railWidth(page)}`);
+      await shot(page, "playground-rails-examples-closed");
+      await toggleExamples(page);
+      await sleep(100);
+      const back = await railWidth(page);
+      assert(back > 56 && back < 272, `width 100ms after opening is ${back}`);
+    },
+  },
+  {
+    name: "1440x900: with reduced motion the rail width is final at once",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+      await open(page);
+      await toggleExamples(page);
+      const w = await page.evaluate(
+        (sel) => new Promise((r) => requestAnimationFrame(() => r(document.querySelector(sel).getBoundingClientRect().width))),
+        EXAMPLES_RAIL,
+      );
+      assert(Math.round(w) === 56, `width right after closing is ${w}`);
+    },
+  },
+  {
+    name: "closed examples rail: Tab never focuses anything inside it but its toggle",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.evaluateOnNewDocument((key) => localStorage.setItem(key, JSON.stringify({ examples: "closed" })), PANELS_KEY);
+      await open(page);
+      await page.waitForSelector("#pg-examples-list[inert]");
+      await page.evaluate(() => {
+        document.activeElement?.blur();
+        window.scrollTo(0, 0);
+      });
+      let toggleSeen = false;
+      for (let i = 0; i < 40; i++) {
+        await page.keyboard.press("Tab");
+        const where = await page.evaluate((sel) => {
+          const a = document.activeElement;
+          if (!a?.closest(sel)) return a?.closest(".cm-editor") ? "editor" : "outside";
+          return a.getAttribute("aria-controls") === "pg-examples-list" ? "toggle" : `inside: ${a.outerHTML.slice(0, 80)}`;
+        }, EXAMPLES_RAIL);
+        if (where === "toggle") toggleSeen = true;
+        assert(where === "toggle" || where === "outside" || where === "editor", `Tab ${i + 1} focused ${where}`);
+        if (where === "editor") break;
+      }
+      assert(toggleSeen, "the rail's toggle was never focused");
+    },
+  },
+  {
+    name: "stored examples closed: 56px rail at DOMContentLoaded, no width transition on load",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.evaluateOnNewDocument(
+        (key, sel) => {
+          localStorage.setItem(key, JSON.stringify({ examples: "closed" }));
+          document.addEventListener("DOMContentLoaded", () => {
+            window.__firstExamplesWidth = document.querySelector(sel)?.getBoundingClientRect().width;
+          });
+          window.addEventListener("load", () =>
+            setTimeout(() => {
+              window.__examplesWidth50 = document.querySelector(sel)?.getBoundingClientRect().width;
+            }, 50),
+          );
+        },
+        PANELS_KEY,
+        EXAMPLES_RAIL,
+      );
+      await page.goto(URL_, { waitUntil: "load" });
+      await page.waitForFunction(() => typeof window.__examplesWidth50 === "number");
+      const { first, at50, transitions } = await page.evaluate(() => ({
+        first: window.__firstExamplesWidth,
+        at50: window.__examplesWidth50,
+        transitions: document.getAnimations().filter((a) => a.transitionProperty === "grid-template-columns").length,
+      }));
+      assert(Math.round(first) === 56, `width at DOMContentLoaded is ${first}`);
+      assert(Math.round(at50) === 56, `width 50ms after load is ${at50}`);
+      assert(transitions === 0, `${transitions} grid transitions ran on load`);
+    },
+  },
+  {
+    name: "1440x900: both rails open without sideways overflow",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      await page.waitForSelector("#pg-schema-list li button");
+      await shot(page, "playground-rails-open");
+      const over = await page.evaluate((sels) => {
+        const out = [];
+        for (const sel of sels)
+          for (const el of document.querySelectorAll(sel))
+            if (el.scrollWidth > el.clientWidth) out.push(`${sel}: ${el.scrollWidth} > ${el.clientWidth}`);
+        return out;
+      }, [EXAMPLES_RAIL, SCHEMA_RAIL, "#pg-examples-list", "#pg-schema-list", "#pg-schema-list button", "#pg-examples-list button"]);
+      assert(over.length === 0, over.join("; "));
+    },
+  },
+  {
+    name: "1440x900: both rails closed, light mode (screenshot)",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.evaluateOnNewDocument((key) => localStorage.setItem(key, JSON.stringify({ examples: "closed", schema: "closed" })), PANELS_KEY);
+      await open(page);
+      for (const sel of [EXAMPLES_RAIL, SCHEMA_RAIL]) {
+        const w = await railWidth(page, sel);
+        assert(Math.round(w) === 56, `${sel} is ${w}px`);
+      }
+      await shot(page, "playground-rails-closed");
+      await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "light" }]);
+      await page.evaluateOnNewDocument((key) => localStorage.setItem(key, "{}"), PANELS_KEY);
+      await open(page);
+      await shot(page, "playground-rails-light");
     },
   },
   {

@@ -70,3 +70,19 @@ export function parsePanels(raw: string | null): { examples?: PanelState; schema
 export function panelPrefsScript(): string {
   return `(function(){try{var p=JSON.parse(localStorage.getItem(${JSON.stringify(PANELS_KEY)})||"{}");var d=document.documentElement.dataset;if(p&&(p.examples==="open"||p.examples==="closed"))d.pgExamples=p.examples;if(p&&(p.schema==="open"||p.schema==="closed"))d.pgSchema=p.schema;}catch(e){}})();`;
 }
+
+const SHORT_PG_TYPES: Record<string, string> = {
+  integer: "int4",
+  bigint: "int8",
+  smallint: "int2",
+  "character varying": "varchar",
+  "timestamp with time zone": "timestamptz",
+  "timestamp without time zone": "timestamp",
+  boolean: "bool",
+  "double precision": "float8",
+};
+
+/** Short PostgreSQL type alias (as `information_schema` reports it); unknown names are returned unchanged. */
+export function shortPgType(type: string): string {
+  return SHORT_PG_TYPES[type] ?? type;
+}

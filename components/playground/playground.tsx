@@ -386,7 +386,8 @@ export function Playground({
       id="pg-schema"
       schema={schema}
       onInsert={insertFromSchema}
-      state={schemaState}
+      // Below lg it is a tab, always open (its rail state would make the list inert).
+      state={narrow ? undefined : schemaState}
       onToggle={() => panels.toggle("schema")}
       dict={dict}
       className={cn(mobileTab !== "schema" && "max-lg:hidden")}
@@ -400,8 +401,10 @@ export function Playground({
         "mx-auto max-w-[110rem] lg:grid lg:h-[calc(100dvh-4rem-1px)] lg:overflow-hidden",
         "lg:grid-cols-[var(--pg-examples)_minmax(0,1fr)_var(--pg-schema)]",
         // Panel widths: CSS defaults, overridden by <html data-pg-*> (set before first paint).
-        "lg:[--pg-examples:16rem] lg:[[data-pg-examples=closed]_&]:[--pg-examples:3rem]",
-        "lg:[--pg-schema:3rem] lg:[[data-pg-schema=open]_&]:[--pg-schema:15rem] xl:[--pg-schema:15rem] xl:[[data-pg-schema=closed]_&]:[--pg-schema:3rem]",
+        "lg:[--pg-examples:17rem] lg:[[data-pg-examples=closed]_&]:[--pg-examples:3.5rem]",
+        "lg:[--pg-schema:3.5rem] lg:[[data-pg-schema=open]_&]:[--pg-schema:16.5rem] xl:[--pg-schema:16.5rem] xl:[[data-pg-schema=closed]_&]:[--pg-schema:3.5rem]",
+        // The rails slide only after a toggle (<html data-pg-animate>), never on load.
+        "motion-safe:lg:[[data-pg-animate]_&]:[transition:grid-template-columns_260ms_cubic-bezier(.2,0,0,1)]",
       )}
     >
       <ExampleList

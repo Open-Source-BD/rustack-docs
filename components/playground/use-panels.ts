@@ -73,9 +73,13 @@ export function usePanels(): {
     if (stored.schema) data.pgSchema = stored.schema;
   }, []);
 
+  // `data-pg-animate` turns the rails' width transition on; only a toggle sets it, so a stored state never animates in.
+  React.useEffect(() => () => void delete document.documentElement.dataset.pgAnimate, []);
+
   const toggle = React.useCallback((panel: Panel) => {
     const current = readPanel(panel) ?? (panel === "schema" && !matchMedia(WIDE_QUERY).matches ? "closed" : "open");
     const next: PanelState = current === "open" ? "closed" : "open";
+    document.documentElement.dataset.pgAnimate = "";
     document.documentElement.dataset[ATTR[panel]] = next;
     try {
       const stored = parsePanels(localStorage.getItem(PANELS_KEY));

@@ -6,6 +6,7 @@ import {
   neighbors,
   panelPrefsScript,
   parsePanels,
+  shortPgType,
   shouldAutoRun,
   sqlMutates,
 } from "../lib/playground/workbench.ts";
@@ -55,4 +56,17 @@ test("panelPrefsScript is self-contained and survives bad storage", () => {
   new Function("document", "localStorage", panelPrefsScript())(fake.document, fake.localStorage);
   assert.deepEqual(set, { pgSchema: "open" });
   assert.doesNotThrow(() => new Function("document", "localStorage", panelPrefsScript())(fake.document, { getItem() { throw new Error("blocked"); } }));
+});
+
+test("shortPgType", () => {
+  assert.equal(shortPgType("integer"), "int4");
+  assert.equal(shortPgType("bigint"), "int8");
+  assert.equal(shortPgType("smallint"), "int2");
+  assert.equal(shortPgType("character varying"), "varchar");
+  assert.equal(shortPgType("timestamp with time zone"), "timestamptz");
+  assert.equal(shortPgType("timestamp without time zone"), "timestamp");
+  assert.equal(shortPgType("boolean"), "bool");
+  assert.equal(shortPgType("double precision"), "float8");
+  assert.equal(shortPgType("text"), "text");
+  assert.equal(shortPgType("USER-DEFINED"), "USER-DEFINED");
 });

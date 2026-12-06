@@ -61,10 +61,11 @@ export function StatusPill({
       <span className={cn("tabular-nums", run ? "text-on-surface" : undefined)}>{run ? run.text : d.ready}</span>
       {!compact && (
         <>
-          <span aria-hidden="true" className="max-sm:hidden">
+          {/* Dropped (still in the tooltip) when the toolbar container is too narrow to hold it on one row. */}
+          <span aria-hidden="true" className="max-sm:hidden @max-[45rem]:hidden">
             ·
           </span>
-          <span className="max-sm:hidden">PostgreSQL 19</span>
+          <span className="max-sm:hidden @max-[45rem]:hidden">PostgreSQL 19</span>
         </>
       )}
     </span>
