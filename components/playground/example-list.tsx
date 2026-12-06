@@ -47,8 +47,9 @@ export function ExampleList({
   const d = dict.pg;
   return (
     <nav aria-label={d.examples} className="hidden min-h-0 flex-col overflow-hidden border-e border-outline-variant/60 lg:flex">
-      {/* Closed (56px rail), the toggle sits centred: 10px end padding + 36px button. */}
-      <div className="flex h-13 shrink-0 items-center gap-2 ps-5 pe-2.5">
+      {/* Closed (56px rail), the toggle sits centred: 10px end padding + 36px button. `justify-end` lets the
+          (empty) title overflow at the start instead of pushing the button out of the rail. */}
+      <div className="flex h-13 shrink-0 items-center justify-end gap-2 ps-5 pe-2.5">
         <p className={cn("min-w-0 flex-1 truncate text-title-small text-on-surface motion-safe:transition-opacity motion-safe:duration-180", CLOSED)}>{d.examples}</p>
         <IconButton
           size="xs"
@@ -142,8 +143,14 @@ export function ExampleGroups({
                 open ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
               )}
             >
-              {/* The 6px padding (cancelled by the margin) keeps focus rings inside the clip. */}
-              <ul className="-m-1.5 flex min-h-0 flex-col gap-0.5 overflow-hidden p-1.5">
+              {/* The 6px padding (cancelled by the margin) keeps focus rings inside the clip. Folded, the padding box
+                  would still show 12px of rows: it turns invisible once the fold has finished. */}
+              <ul
+                className={cn(
+                  "-m-1.5 flex min-h-0 flex-col gap-0.5 overflow-hidden p-1.5 motion-safe:[transition:visibility_200ms]",
+                  !open && "invisible",
+                )}
+              >
                 {items.map((e) => {
                   const active = e.id === current;
                   return (

@@ -441,13 +441,15 @@ const CHECKS = [
                 other: other.getAttribute("aria-expanded"),
                 otherHidden: group.inert,
                 otherHeight: group.getBoundingClientRect().height,
+                // Its rows' padding box would still paint 12px unless the folded list is invisible.
+                otherPaints: getComputedStyle(group.querySelector("ul")).visibility !== "hidden",
               }),
             400,
           ),
         );
       });
       assert(result.current === "true", "the current example's group folded");
-      assert(result.other === "false" && result.otherHidden && result.otherHeight === 0, `other group: ${JSON.stringify(result)}`);
+      assert(result.other === "false" && result.otherHidden && result.otherHeight === 0 && !result.otherPaints, `other group: ${JSON.stringify(result)}`);
     },
   },
   {
@@ -558,7 +560,7 @@ const CHECKS = [
     },
   },
   {
-    name: "1440x900: both rails closed, light mode (screenshot)",
+    name: "1440x900: both rails closed: 56px, toggles inside and centred; light mode (screenshot)",
     viewport: { width: 1440, height: 900 },
     async run(page) {
       await page.evaluateOnNewDocument((key) => localStorage.setItem(key, JSON.stringify({ examples: "closed", schema: "closed" })), PANELS_KEY);
@@ -567,6 +569,14 @@ const CHECKS = [
         const w = await railWidth(page, sel);
         assert(Math.round(w) === 56, `${sel} is ${w}px`);
       }
+      const centred = await page.evaluate((sels) =>
+        sels.map((sel) => {
+          const rail = document.querySelector(sel).getBoundingClientRect();
+          const t = document.querySelector(`${sel} button[aria-controls]`).getBoundingClientRect();
+          return { sel, inside: t.left >= rail.left && t.right <= rail.right, offset: t.left + t.width / 2 - (rail.left + rail.width / 2) };
+        }),
+      [EXAMPLES_RAIL, SCHEMA_RAIL]);
+      for (const c of centred) assert(c.inside && Math.abs(c.offset) <= 2, `${c.sel} toggle: ${JSON.stringify(c)}`);
       await shot(page, "playground-rails-closed");
       await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "light" }]);
       await page.evaluateOnNewDocument((key) => localStorage.setItem(key, "{}"), PANELS_KEY);
