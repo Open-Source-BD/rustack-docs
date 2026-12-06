@@ -21,7 +21,7 @@ pipeline {
     }
     stage('Build site') {
       steps {
-        sh 'npm run build'
+        sh 'npm run build && npm run verify:seo'
         archiveArtifacts artifacts: 'out/**', fingerprint: false
       }
     }

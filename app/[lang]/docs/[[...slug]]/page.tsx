@@ -11,6 +11,7 @@ import { allSlugs, getDoc } from "@/lib/content";
 import { t } from "@/lib/i18n";
 import { renderMdx } from "@/lib/mdx";
 import { extractToc } from "@/lib/toc";
+import { pageMetadata } from "@/lib/seo";
 import { docHref, findPage, neighbours } from "@/lib/nav";
 import { isLocale, locales, site, type Locale } from "@/lib/site";
 import { cn } from "@/lib/expressive/utils";
@@ -34,15 +35,13 @@ export async function generateMetadata({ params }: PageProps<"/[lang]/docs/[[...
   const { locale, slug } = await resolve(params);
   const doc = slug ? getDoc(locale, slug) : null;
   if (!doc) return {};
-  return {
+  return pageMetadata({
+    locale,
     title: doc.frontmatter.title,
     description: doc.frontmatter.description,
-    alternates: {
-      canonical: docHref(locale, slug),
-      languages: Object.fromEntries(locales.map((l) => [l, docHref(l, slug)])),
-    },
-    openGraph: { title: doc.frontmatter.title, description: doc.frontmatter.description, type: "article" },
-  };
+    pathFor: (l) => docHref(l, slug),
+    type: "article",
+  });
 }
 
 export default async function DocPage({ params }: PageProps<"/[lang]/docs/[[...slug]]">) {

@@ -11,12 +11,10 @@ export function generateStaticParams() {
   return locales.map((lang) => ({ lang }));
 }
 
-export async function generateMetadata({ params }: LayoutProps<"/[lang]">): Promise<Metadata> {
-  const { lang } = await params;
+export function generateMetadata(): Metadata {
   return {
     metadataBase: new URL(site.url),
     title: { default: site.name, template: `%s · ${site.name}` },
-    description: isLocale(lang) ? t(lang).footer : undefined,
     icons: { icon: "/favicon.svg" },
   };
 }

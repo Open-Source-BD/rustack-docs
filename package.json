@@ -13,6 +13,7 @@
     "typecheck": "next typegen && tsc --noEmit",
     "verify:playground": "node --no-warnings scripts/verify-playground.mts",
     "verify:schema-designer": "node --no-warnings scripts/verify-schema-designer.mts",
+    "verify:seo": "node --no-warnings scripts/verify-seo.mts",
     "test": "node --no-warnings --test \"tests/**/*.test.mts\""
   },
   "dependencies": {

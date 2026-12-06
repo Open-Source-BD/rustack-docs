@@ -24,6 +24,9 @@ check: install ## Lint, typecheck and verify playground + schema designer code
 	npm run verify:schema-designer
 	npm test
 
+verify-seo: build ## Build, then check canonical/hreflang/OG/noindex in out/
+	npm run verify:seo
+
 env: ## Create .env from .env.example with a random JWT_SECRET (if missing)
 	@if [ ! -f .env ]; then \
 	  cp .env.example .env; \
@@ -53,4 +56,4 @@ zip: build ## Create rustack-docs-static.zip from out/ (for Netlify drop, S3, cP
 clean: ## Remove build outputs
 	rm -rf .next out public/pglite app/scheme.css rustack-docs-static.zip
 
-.PHONY: help install dev build preview check env docker-up docker-api docker-down deploy rollback zip clean
+.PHONY: help install dev build preview check verify-seo env docker-up docker-api docker-down deploy rollback zip clean

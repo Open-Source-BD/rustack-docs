@@ -3,16 +3,20 @@ import type { Metadata } from "next";
 import { Header } from "@/components/docs/header";
 import { DesignerLoader } from "@/components/schema-designer/designer-loader";
 import { t } from "@/lib/i18n";
-import { isLocale, locales, type Locale } from "@/lib/site";
+import { pageMetadata } from "@/lib/seo";
+import { isLocale, type Locale } from "@/lib/site";
 
 export async function generateMetadata({ params }: PageProps<"/[lang]/schema-designer">): Promise<Metadata> {
   const { lang } = await params;
-  const d = t(isLocale(lang) ? lang : "en").sd;
-  return {
+  const locale = (isLocale(lang) ? lang : "en") as Locale;
+  const d = t(locale).sd;
+  return pageMetadata({
+    locale,
     title: d.title,
     description: d.lead,
-    alternates: { languages: Object.fromEntries(locales.map((l) => [l, `/${l}/schema-designer/`])) },
-  };
+    pathFor: (l) => `/${l}/schema-designer/`,
+    type: "website",
+  });
 }
 
 export default async function SchemaDesignerPage({ params }: PageProps<"/[lang]/schema-designer">) {

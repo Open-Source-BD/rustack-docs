@@ -18,6 +18,7 @@ import { LevelBadge } from "@/components/docs/level-badge";
 import { highlight } from "@/lib/highlight";
 import { t } from "@/lib/i18n";
 import { docHref, findPage, learningPaths } from "@/lib/nav";
+import { pageMetadata } from "@/lib/seo";
 import { isLocale, site, type Level, type Locale } from "@/lib/site";
 
 const copy = {
@@ -95,7 +96,15 @@ async fn main() {
 export async function generateMetadata({ params }: PageProps<"/[lang]">): Promise<Metadata> {
   const { lang } = await params;
   const c = copy[isLocale(lang) ? lang : "en"];
-  return { title: { absolute: `${site.name} — ${c.eyebrow}` }, description: c.lead.replace(/`/g, "") };
+  const locale = (isLocale(lang) ? lang : "en") as Locale;
+  return pageMetadata({
+    locale,
+    title: `${site.name} — ${c.eyebrow}`,
+    absoluteTitle: true,
+    description: c.lead.replace(/`/g, ""),
+    pathFor: (l) => `/${l}/`,
+    type: "website",
+  });
 }
 
 function inlineCode(text: string) {

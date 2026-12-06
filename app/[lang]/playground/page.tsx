@@ -6,16 +6,20 @@ import { highlight } from "@/lib/highlight";
 import { t } from "@/lib/i18n";
 import { categories, examples } from "@/lib/playground/examples";
 import { SEED_SQL } from "@/lib/playground/seed";
-import { isLocale, locales, type Locale } from "@/lib/site";
+import { pageMetadata } from "@/lib/seo";
+import { isLocale, type Locale } from "@/lib/site";
 
 export async function generateMetadata({ params }: PageProps<"/[lang]/playground">): Promise<Metadata> {
   const { lang } = await params;
-  const d = t(isLocale(lang) ? lang : "en").pg;
-  return {
+  const locale = (isLocale(lang) ? lang : "en") as Locale;
+  const d = t(locale).pg;
+  return pageMetadata({
+    locale,
     title: d.title,
     description: d.lead,
-    alternates: { languages: Object.fromEntries(locales.map((l) => [l, `/${l}/playground/`])) },
-  };
+    pathFor: (l) => `/${l}/playground/`,
+    type: "website",
+  });
 }
 
 export default async function PlaygroundPage({ params }: PageProps<"/[lang]/playground">) {
