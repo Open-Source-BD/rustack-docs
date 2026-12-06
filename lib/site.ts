@@ -8,10 +8,10 @@ export const site = {
   indexable: process.env.SITE_INDEXABLE === "1",
   /** Google Search Console "HTML tag" verification token (rendered as <meta name="google-site-verification">). */
   googleSiteVerification: "tD9NlvXM1sCTHS1-KG68840-fOoAypmW2hqsED_9YKg",
-  repo: "https://github.com/your-org/rustack-docs",
+  repo: "https://github.com/Open-Source-BD/rustack-docs",
   /** Used for "Edit this page" links. */
-  editBase: "https://github.com/your-org/rustack-docs/edit/main/content",
-  exampleRepo: "https://github.com/your-org/rustack-blog-api",
+  editBase: "https://github.com/Open-Source-BD/rustack-docs/edit/main/content",
+  exampleRepo: "https://github.com/Open-Source-BD/rustack-docs/tree/main/examples/blog-api",
   versions: {
     rust: "1.97",
     edition: "2024",
