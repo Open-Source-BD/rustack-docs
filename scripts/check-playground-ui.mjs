@@ -71,6 +71,21 @@ const hasResultsTable = (page) => page.evaluate(() => !!document.querySelector("
 const statusText = (page) => page.evaluate(() => document.querySelector('main [role="status"]')?.textContent ?? "");
 const outputText = (page) => page.evaluate(() => document.querySelector("[data-pg-output]")?.textContent ?? "");
 
+/** In the page: any CSS colour (rgb, oklch, ...) to [r, g, b] 0–255, via a 1px canvas. */
+const COLOR_HELPERS = `
+  window.__rgb = (css) => {
+    const c = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    c.fillStyle = css;
+    c.fillRect(0, 0, 1, 1);
+    return [...c.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+  };
+  window.__luminance = (css) => {
+    const lin = (v) => ((v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    const [r, g, b] = window.__rgb(css).map(lin);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+`;
+
 /* ----------------------------------------------------- small screens (<lg) */
 
 const SMALL = [
@@ -124,7 +139,7 @@ function smallChecks(viewport) {
         assert(text.startsWith("SELECT t.name, count(*) AS posts"), `editor holds "${text.slice(0, 40)}"`);
         // The auto-run's row count lands on the Results tab label.
         await page.waitForFunction(
-          () => /^Results\s*\d+.*rows?$/.test(document.querySelector('main [role="tablist"][aria-label="Query Playground"] [aria-controls="pg-output"]')?.textContent.trim() ?? ""),
+          () => /^Results · \d+\s+\d+ rows?$/.test(document.querySelector('main [role="tablist"][aria-label="Query Playground"] [aria-controls="pg-output"]')?.textContent.trim() ?? ""),
           { timeout: 10_000 },
         );
         await noSideScroll(page, "after the sheet");
@@ -814,6 +829,68 @@ const CHECKS = [
     },
   },
   ...SMALL.flatMap(smallChecks),
+  {
+    name: "375x812: bottom bar: Run, Reset and Copy link are at least 44px tall; Reset and Copy link are labelled",
+    viewport: { width: 375, height: 812 },
+    async run(page) {
+      await open(page);
+      const buttons = await page.evaluate(() =>
+        [...document.querySelector('main [role="status"]').parentElement.querySelectorAll(":scope > button")].map((b) => {
+          const r = b.getBoundingClientRect();
+          return { name: b.getAttribute("aria-label") ?? b.textContent.trim(), w: r.width, h: r.height };
+        }),
+      );
+      assert(buttons.length === 3, `${buttons.length} buttons in the bar`);
+      for (const b of buttons) assert(b.h >= 44 && b.w >= 44, `${b.name}: ${b.w.toFixed(0)}x${b.h.toFixed(0)}`);
+      for (const name of ["Reset database", "Copy link"]) assert(buttons.some((b) => b.name === name), `no button labelled ${name}`);
+    },
+  },
+  {
+    name: "375x812: Code | Results | Schema is a segmented control: 36px tabs, one selected, on a pill track",
+    viewport: { width: 375, height: 812 },
+    async run(page) {
+      await open(page);
+      const r = await page.evaluate(() => {
+        const list = document.querySelector('main [role="tablist"][aria-label="Query Playground"]');
+        const tabs = [...list.querySelectorAll('[role="tab"]')];
+        const sel = tabs.find((t) => t.getAttribute("aria-selected") === "true");
+        return {
+          heights: tabs.map((t) => Math.round(t.getBoundingClientRect().height)),
+          selected: tabs.filter((t) => t.getAttribute("aria-selected") === "true").length,
+          trackBg: getComputedStyle(list).backgroundColor,
+          selBg: getComputedStyle(sel).backgroundColor,
+          otherBg: getComputedStyle(tabs.find((t) => t !== sel)).backgroundColor,
+        };
+      });
+      assert(r.heights.every((h) => h === 36), `tab heights ${r.heights}`);
+      assert(r.selected === 1, `${r.selected} tabs selected`);
+      assert(r.trackBg !== "rgba(0, 0, 0, 0)", "the track has no background");
+      assert(r.selBg !== r.otherBg && r.selBg !== "rgba(0, 0, 0, 0)", `selected ${r.selBg}, other ${r.otherBg}`);
+      // Arrow keys still move between the tabs.
+      await page.focus('main [role="tablist"][aria-label="Query Playground"] [role="tab"][aria-selected="true"]');
+      await page.keyboard.press("ArrowRight");
+      const focused = await page.evaluate(() => document.activeElement?.textContent.trim());
+      assert(focused?.startsWith("Results"), `ArrowRight focused ${focused}`);
+    },
+  },
+  {
+    name: "1440x900 light: code card background is light; the lesson badge has 4.5:1 contrast",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "light" }]);
+      await page.evaluateOnNewDocument(COLOR_HELPERS);
+      await open(page);
+      await shot(page, "playground-1440x900-light");
+      const r = await page.evaluate(() => {
+        const card = getComputedStyle(document.querySelector("#pg-sql-pane"));
+        const badge = getComputedStyle(document.querySelector("[data-pg-lesson-badge]"));
+        const [a, b] = [window.__luminance(badge.color), window.__luminance(badge.backgroundColor)];
+        return { card: window.__luminance(card.backgroundColor), contrast: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) };
+      });
+      assert(r.card > 0.5, `card luminance ${r.card.toFixed(3)}`);
+      assert(r.contrast >= 4.5, `badge contrast ${r.contrast.toFixed(2)}:1`);
+    },
+  },
   {
     name: "375x812: Results tab shows the database loading stage",
     viewport: { width: 375, height: 812 },

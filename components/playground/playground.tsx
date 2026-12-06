@@ -459,23 +459,27 @@ export function Playground({
           </div>
         )}
 
-        {/* Code | Results | Schema below lg: each is shown or hidden with CSS, so desktop keeps all of them. */}
+        {/* Code | Results · N | Schema below lg, as a segmented control (still tabs): each panel is shown or
+            hidden with CSS, so desktop keeps all of them. */}
         <Tabs value={mobileTab} onValueChange={(v) => setMobileTab(v as typeof mobileTab)} className="lg:hidden">
-          <TabsList aria-label={d.title}>
-            <Tab value="code" aria-controls="pg-code">
+          <TabsList
+            aria-label={d.title}
+            // A pill track instead of the underline: the selected tab carries the colour, so no indicator.
+            className="grid grid-cols-3 gap-1 rounded-pill border-0 bg-surface-container-low p-1 [&>span[aria-hidden=true]]:hidden"
+          >
+            <Tab value="code" aria-controls="pg-code" className={SEGMENT}>
               {d.code}
             </Tab>
-            <Tab value="results" aria-controls="pg-output">
+            <Tab value="results" aria-controls="pg-output" className={SEGMENT}>
               {d.results}
               {runRows !== undefined && (
                 <>
-                  {" "}
-                  <span aria-hidden="true" className="ms-1 rounded-pill bg-secondary-container px-1.5 py-0.5 text-label-small text-on-secondary-container tabular-nums">{runRows}</span>
-                  <span className="sr-only">{`${runRows} ${d.rows}`}</span>
+                  <span aria-hidden="true" className="tabular-nums">{` · ${runRows}`}</span>
+                  <span className="sr-only">{` ${runRows} ${d.rows}`}</span>
                 </>
               )}
             </Tab>
-            <Tab value="schema" aria-controls="pg-schema">
+            <Tab value="schema" aria-controls="pg-schema" className={SEGMENT}>
               {d.schema}
             </Tab>
           </TabsList>
@@ -527,7 +531,7 @@ export function Playground({
               label={d.rustReadOnly}
               actions={
                 example && (
-                  <IconButton size="xs" aria-label={d.seaormInfo} title={d.seaormNote} className="[&_svg]:size-4.5">
+                  <IconButton size="xs" aria-label={d.seaormInfo} aria-description={d.seaormNote} title={d.seaormNote} className="[&_svg]:size-4.5">
                     <InfoIcon />
                   </IconButton>
                 )
@@ -539,13 +543,17 @@ export function Playground({
             >
               {example ? (
                 // Scrolls inside the card from lg; below it the card grows with the code and only scrolls sideways.
+                // Focusable so it can be scrolled from the keyboard, hence the region role and name.
                 <div
                   data-pg-card-body
                   tabIndex={0}
+                  role="region"
+                  aria-label={d.seaormName}
                   className={cn(
                     "focus-ring min-h-0 flex-1 outline-none max-lg:overflow-x-auto lg:overflow-auto",
                     "[&_pre]:m-0 [&_pre]:w-max [&_pre]:min-w-full [&_pre]:bg-transparent! [&_pre]:px-4 [&_pre]:py-3 [&_pre]:font-mono [&_pre]:text-[14px] [&_pre]:leading-[1.6]",
                   )}
+                  // Trusted: Shiki's HTML for our own SeaORM samples, generated at build time.
                   dangerouslySetInnerHTML={{ __html: example.seaormHtml }}
                 />
               ) : (
@@ -623,6 +631,9 @@ export function Playground({
     </div>
   );
 }
+
+/** One segment of the small-screen Code | Results | Schema control: 36px, the selected one tonal. */
+const SEGMENT = "h-9 rounded-pill px-2 data-active:bg-secondary-container data-active:text-on-secondary-container";
 
 function noop() {
   return () => {};

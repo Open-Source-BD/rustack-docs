@@ -10,7 +10,8 @@ import type { Dict } from "@/lib/i18n";
 /**
  * A "3/25" badge and the title, what the example teaches, Prev/Next through all examples in order, and a
  * progress bar. Desktop: title and description, outlined Previous and tonal Next on the right. Below `lg`:
- * ◀ title ▶ and `menu` (the ☰ that opens the example sheet) in one row, the description under it.
+ * an outlined ‹, badge and title, a tonal › and `menu` (the ☰ that opens the example sheet) in one row of
+ * 36px buttons, the description under it.
  */
 export function LessonBar({
   index,
@@ -42,24 +43,24 @@ export function LessonBar({
   const goPrev = () => prev && onNavigate(prev);
   const goNext = () => next && onNavigate(next);
   return (
-    <div className="flex flex-col gap-2.5">
+    <div className="flex flex-col gap-2 lg:gap-2.5">
       {/* One grid for both layouts: hidden items take no cell, the rest are placed explicitly from `lg`. */}
-      <div className="grid grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1 gap-y-1 lg:grid-cols-[minmax(0,1fr)_auto] lg:gap-x-4 lg:gap-y-1.5">
-        <IconButton size="sm" disabled={!prev} aria-keyshortcuts="[" aria-label={d.prev} title={`${d.prev} ([)`} onClick={goPrev} className="lg:hidden">
+      <div className="grid grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-2 lg:grid-cols-[minmax(0,1fr)_auto] lg:gap-x-4 lg:gap-y-1.5">
+        <IconButton variant="outlined" size="sm" disabled={!prev} aria-keyshortcuts="[" aria-label={d.prev} title={`${d.prev} ([)`} onClick={goPrev} className={SMALL_NAV}>
           <CaretLeftIcon className="rtl:rotate-180" />
         </IconButton>
-        <p className="flex min-w-0 items-center gap-2.5 text-title-medium text-on-surface lg:col-start-1 lg:row-start-1 lg:text-title-large">
+        <p className="ms-0.5 flex min-w-0 items-center gap-2 text-title-small text-on-surface lg:col-start-1 lg:row-start-1 lg:ms-0 lg:gap-2.5 lg:text-title-large">
           {index >= 0 && (
-            <span className="shrink-0 rounded-shape-small bg-secondary-container px-2 py-0.5 text-label-medium font-semibold text-on-secondary-container tabular-nums">
+            <span data-pg-lesson-badge className="shrink-0 rounded-shape-small bg-secondary-container px-2 py-0.5 text-label-medium font-semibold text-on-secondary-container tabular-nums">
               {d.progress.replace("{n}", String(index + 1)).replace("{total}", String(total))}
             </span>
           )}
           <span className="truncate font-semibold">{title}</span>
         </p>
-        <IconButton size="sm" disabled={!next} aria-keyshortcuts="]" aria-label={d.next} title={`${d.next} (])`} onClick={goNext} className="lg:hidden">
+        <IconButton variant="tonal" size="sm" disabled={!next} aria-keyshortcuts="]" aria-label={d.next} title={`${d.next} (])`} onClick={goNext} className={SMALL_NAV}>
           <CaretRightIcon className="rtl:rotate-180" />
         </IconButton>
-        {menu && <div className="flex lg:hidden">{menu}</div>}
+        {menu && <div className="flex lg:hidden [&_button]:w-9 [&_button]:[--ex-control-height:2.25rem]">{menu}</div>}
         <p className="col-span-full text-body-medium text-on-surface-variant lg:col-span-1 lg:col-start-1 lg:row-start-2 lg:line-clamp-2">{description}</p>
         <div className="hidden shrink-0 items-center gap-1.5 lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:flex lg:self-start">
           <Button
@@ -89,3 +90,6 @@ export function LessonBar({
     </div>
   );
 }
+
+/** The 36px ‹ / › of the small-screen row (from `lg` the labelled pills take over). */
+const SMALL_NAV = "w-9 [--ex-control-height:2.25rem] lg:hidden";
