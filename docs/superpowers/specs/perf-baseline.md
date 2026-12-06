@@ -194,3 +194,29 @@ Mobile, median of 3 runs, 2026-12-06.
 | /en/ | 17.6 | 752.9 | 240.3 | 17.6 | 100 | 0.91 | 30 | 0.000 | 555.0 |
 | /en/docs/axum/routing/ | 22.5 | 756.2 | 242.3 | 17.6 | 100 | 0.91 | 15 | 0.008 | 393.1 |
 | /bn/docs/tutorial/crud/ | 39.7 | 756.2 | 242.3 | 17.6 | 100 | 0.92 | 65 | 0.022 | 527.6 |
+
+## playground-workbench
+
+Mobile, median of 3 runs, 2026-12-06.
+
+| Page | HTML gz (KB) | JS raw (KB) | JS gz (KB) | CSS gz (KB) | Score | LCP (s) | TBT (ms) | CLS | Transfer (KB) |
+|---|---|---|---|---|---|---|---|---|---|
+| /en/ | 17.7 | 753.0 | 240.8 | 18.8 | 96 | 0.91 | 242 | 0.000 | 570.2 |
+| /en/docs/axum/routing/ | 22.6 | 756.4 | 242.7 | 18.8 | 100 | 0.91 | 52 | 0.008 | 397.8 |
+| /bn/docs/tutorial/crud/ | 39.8 | 756.4 | 242.7 | 18.8 | 95 | 0.91 | 247 | 0.000 | 532.2 |
+| /en/playground/ | 27.0 | 1183.3 | 381.2 | 18.8 | 70 | 0.91 | 5075 | 0.009 | 10202.3 |
+
+## playground-workbench-rerun
+
+Mobile, median of 3 runs, 2026-12-06.
+
+| Page | HTML gz (KB) | JS raw (KB) | JS gz (KB) | CSS gz (KB) | Score | LCP (s) | TBT (ms) | CLS | Transfer (KB) |
+|---|---|---|---|---|---|---|---|---|---|
+| /en/ | 17.7 | 753.0 | 240.8 | 18.8 | 100 | 0.91 | 31 | 0.000 | 570.2 |
+| /en/docs/axum/routing/ | 22.6 | 756.4 | 242.7 | 18.8 | 100 | 0.91 | 54 | 0.008 | 397.8 |
+| /bn/docs/tutorial/crud/ | 39.8 | 756.4 | 242.7 | 18.8 | 100 | 0.91 | 40 | 0.000 | 532.2 |
+| /en/playground/ | 27.0 | 1183.3 | 381.2 | 18.8 | 70 | 0.91 | 4205 | 0.009 | 10202.4 |
+
+### Playground workbench note
+
+The `playground-workbench` run (first table above) was taken while the machine was heavily loaded (load average about 10): even the docs pages, whose code did not change, showed TBT of 240 ms. The `playground-workbench-rerun` run is the cleaner one. Compared with `final` (TBT 3791 ms, CLS 0.000), the workbench playground has TBT 4205 ms and CLS 0.009 (limit 0.1). The TBT difference (about 10%) is within run-to-run noise on this machine but is not proven to be zero; JS grew by 19 KB raw (6 KB gz) and CSS by 1.2 KB gz for the workbench UI. No optimisation attempted.

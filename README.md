@@ -93,6 +93,11 @@ npm run verify:schema-designer   # validates + runs generated SQL in PGlite for 
 [PGlite](https://pglite.dev) (WebAssembly), seeded with the tutorial's blog data
 (users, posts, tags, post_tags). Each example shows the SQL and the equivalent SeaORM 2.0 code.
 
+The page is a full-screen learning workbench: pick an example from the list (or step with `[` and `]`, previous and next),
+read what it teaches, and edit the SQL. Examples run on their own once the database is ready, except those that change
+data (they carry `mutates: true` and wait for Run, with a note). Reset database restores the sample data; Copy link shares
+the current example or SQL in the URL hash. `npm run check:playground-ui` drives the built site in headless Chrome to check the layout and behaviour.
+
 | Path | What |
 | --- | --- |
 | `lib/playground/examples.ts` | Examples: id, category, EN/BN title and description, SQL, SeaORM code |

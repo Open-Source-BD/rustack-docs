@@ -517,6 +517,90 @@ const CHECKS = [
       assert(focused, `focus is on ${await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 80))}`);
     },
   },
+  {
+    name: "three quick ] presses land on example 4 and its own results",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      const total = await page.evaluate(() => document.querySelectorAll("#pg-examples-list li button").length);
+      await page.evaluate(() => document.activeElement?.blur());
+      for (let i = 0; i < 3; i++) await page.keyboard.press("]");
+      const progress = await lessonProgress(page);
+      assert(progress === `4/${total}`, `lesson bar shows ${progress}, expected 4/${total}`);
+      // Example 4 ("search") selects id, title; the earlier examples' results have other columns.
+      await page.waitForFunction(
+        () => [...document.querySelectorAll("[data-pg-output] table thead th")].map((th) => th.textContent.trim()).join(",") === "id,title",
+        { timeout: 15_000 },
+      );
+      await sleep(1_500);
+      const heads = await page.evaluate(() => [...document.querySelectorAll("[data-pg-output] table thead th")].map((th) => th.textContent.trim()).join(","));
+      assert(heads === "id,title", `results columns settled on "${heads}", not example 4's`);
+    },
+  },
+  {
+    name: "typing ARRAY[1,2] in the editor keeps the lesson bar index",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      const before = await lessonProgress(page);
+      await page.click("#pg-sql-pane .cm-content");
+      await page.keyboard.type("ARRAY[1,2]");
+      const text = await editorText(page);
+      assert(text.includes("ARRAY[1,2]"), `editor holds "${text}"`);
+      const after = await lessonProgress(page);
+      assert(after === before, `lesson bar changed from ${before} to ${after}`);
+    },
+  },
+  {
+    name: "#sql= link of SELECT 1 loads the SQL and does not run it",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: `#sql=${b64url("SELECT 1")}` });
+      await sleep(2_000);
+      const text = await editorText(page);
+      assert(text.trim() === "SELECT 1", `editor holds "${text}"`);
+      assert(!(await hasResultsTable(page)), "a results table appeared without Run");
+    },
+  },
+  {
+    name: "Copy link after a schema click shares #sql=, not #example=",
+    viewport: { width: 1440, height: 900 },
+    async run(page, ctx) {
+      await ctx.overridePermissions(ORIGIN, ["clipboard-read", "clipboard-write", "clipboard-sanitized-write"]);
+      await open(page);
+      await page.waitForSelector("#pg-schema-list li button");
+      const name = await page.evaluate(() => {
+        const text = document.querySelector("#pg-sql-pane .cm-content")?.textContent ?? "";
+        const target = [...document.querySelectorAll("#pg-schema-list li button")].find((b) => !text.includes(b.querySelector("span")?.textContent ?? ""));
+        target?.click();
+        return target?.querySelector("span")?.textContent;
+      });
+      assert(name, "no schema column absent from the editor to try");
+      await page.waitForFunction((n) => document.querySelector("#pg-sql-pane .cm-content")?.textContent.includes(n), { timeout: 5_000 }, name);
+      await page.evaluate(() => history.replaceState(null, "", location.pathname));
+      const share = await page.waitForSelector("::-p-xpath(//main//button[normalize-space()='Copy link'])");
+      await share.click();
+      await page.waitForFunction(() => /^#(example|sql)=/.test(location.hash), { timeout: 5_000 });
+      const hash = await page.evaluate(() => location.hash);
+      assert(hash.startsWith("#sql="), `hash is ${hash.slice(0, 30)}`);
+    },
+  },
+  {
+    name: "/bn/playground/ shows the Bangla lesson bar",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.goto(`${ORIGIN}/bn/playground/`, { waitUntil: "load" });
+      await waitReady(page);
+      const r = await page.evaluate(() => ({
+        title: [...document.querySelectorAll("main p span.truncate")].map((e) => e.textContent).join("|"),
+        labels: [...document.querySelectorAll("main [aria-label]")].map((e) => e.getAttribute("aria-label")),
+        lang: document.documentElement.lang,
+      }));
+      assert(r.lang === "bn", `html lang is ${r.lang}`);
+      assert(r.title.includes("সব ইউজারের তালিকা"), `lesson title is "${r.title}"`);
+      assert(r.labels.includes("পরের"), `no পরের button among ${JSON.stringify(r.labels.slice(0, 12))}`);
+    },
+  },
   ...SMALL.flatMap(smallChecks),
   {
     name: "375x812: Results tab shows the database loading stage",
@@ -589,6 +673,7 @@ async function waitForServer() {
 }
 
 let failed = 0;
+let passed = 0;
 const browser = await puppeteer.launch({ executablePath: CHROME, headless: true });
 try {
   await waitForServer();
@@ -598,6 +683,7 @@ try {
     await page.setViewport(check.viewport);
     try {
       const note = await check.run(page, ctx);
+      if (!check.info) passed++;
       console.log(check.info ? `INFO ${check.name}: ${note}` : `PASS ${check.name}`);
     } catch (e) {
       if (check.info) {
@@ -613,4 +699,5 @@ try {
 } finally {
   await browser.close();
 }
+console.log(`${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
