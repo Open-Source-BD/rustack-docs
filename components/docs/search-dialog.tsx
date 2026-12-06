@@ -6,6 +6,7 @@ import { MagnifyingGlassIcon } from "@phosphor-icons/react/ssr";
 
 import { Dialog, DialogContent, DialogTitle } from "@/components/expressive/dialog";
 import { TextField } from "@/components/expressive/text-field";
+import { useEnterTransition } from "./use-enter-transition";
 
 interface Result {
   url: string;
@@ -56,6 +57,7 @@ export function SearchDialog({
   const [unavailable, setUnavailable] = React.useState(false);
   const q = query.trim();
   const shown = q.length >= 2 ? results : [];
+  const visible = useEnterTransition(open);
 
   React.useEffect(() => {
     if (open) void loadPagefind().then((pf) => setUnavailable(!pf));
@@ -79,7 +81,7 @@ export function SearchDialog({
   }, [q]);
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={visible} onOpenChange={onOpenChange}>
       <DialogContent finalFocus={finalFocus} className="w-[min(40rem,calc(100vw-2rem))] max-w-none gap-4 self-start sm:mt-[10vh]">
         <DialogTitle className="sr-only">{labels.search}</DialogTitle>
         <TextField
