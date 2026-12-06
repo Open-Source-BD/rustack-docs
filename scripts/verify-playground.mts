@@ -2,10 +2,15 @@
 // Usage: node scripts/verify-playground.mts
 import { PGlite } from "@electric-sql/pglite";
 import { examples } from "../lib/playground/examples.ts";
+import { sqlMutates } from "../lib/playground/workbench.ts";
 import { SEED_SQL } from "../lib/playground/seed.ts";
 import { writeFileSync } from "node:fs";
 let fails = 0;
 for (const ex of examples) {
+  if (sqlMutates(ex.sql) !== !!ex.mutates) {
+    fails++;
+    console.log(`FLAG ${ex.id.padEnd(24)} mutates flag does not match SQL`);
+  }
   const db = await PGlite.create();
   await db.exec(SEED_SQL);
   try {

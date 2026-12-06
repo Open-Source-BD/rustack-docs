@@ -239,6 +239,7 @@
   },
   {
     "id": "insert",
+    "mutates": true,
     "category": "writes",
     "title": {
       "en": "Insert and return the row",
@@ -253,6 +254,7 @@
   },
   {
     "id": "update-views",
+    "mutates": true,
     "category": "writes",
     "title": {
       "en": "Atomic counter update",
@@ -267,6 +269,7 @@
   },
   {
     "id": "upsert",
+    "mutates": true,
     "category": "writes",
     "title": {
       "en": "Upsert (ON CONFLICT)",
@@ -281,6 +284,7 @@
   },
   {
     "id": "unique-violation",
+    "mutates": true,
     "category": "writes",
     "title": {
       "en": "Unique constraint error",
@@ -295,6 +299,7 @@
   },
   {
     "id": "transaction",
+    "mutates": true,
     "category": "writes",
     "title": {
       "en": "Transaction",
@@ -309,6 +314,7 @@
   },
   {
     "id": "cascade",
+    "mutates": true,
     "category": "writes",
     "title": {
       "en": "Delete with ON DELETE CASCADE",
@@ -323,6 +329,7 @@
   },
   {
     "id": "explain-index",
+    "mutates": true,
     "category": "performance",
     "title": {
       "en": "EXPLAIN: before and after an index",

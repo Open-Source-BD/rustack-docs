@@ -13,6 +13,8 @@ export interface Example {
   title: { en: string; bn: string };
   description: { en: string; bn: string };
   sql: string;
+  /** True when the SQL writes data or changes the schema; such examples are never auto-run. */
+  mutates?: boolean;
   /** SeaORM 2.0 code; `db` is a `&DatabaseConnection`, entities live in `crate::entities`. */
   seaorm: string;
 }
@@ -430,6 +432,7 @@ ORDER BY author_id, views DESC;`,
   // ------------------------------------------------------------------ writes
   {
     id: "insert",
+    mutates: true,
     category: "writes",
     title: { en: "Insert and return the row", bn: "Insert করে row ফেরত নেওয়া" },
     description: {
@@ -451,6 +454,7 @@ RETURNING id, title, created_at;`,
   },
   {
     id: "update-views",
+    mutates: true,
     category: "writes",
     title: { en: "Atomic counter update", bn: "Atomic counter আপডেট" },
     description: {
@@ -470,6 +474,7 @@ assert_eq!(res.rows_affected, 1);`,
   },
   {
     id: "upsert",
+    mutates: true,
     category: "writes",
     title: { en: "Upsert (ON CONFLICT)", bn: "Upsert (ON CONFLICT)" },
     description: {
@@ -492,6 +497,7 @@ let result = tag::Entity::insert(tag)
   },
   {
     id: "unique-violation",
+    mutates: true,
     category: "writes",
     title: { en: "Unique constraint error", bn: "Unique constraint এরর" },
     description: {
@@ -520,6 +526,7 @@ match result {
   },
   {
     id: "transaction",
+    mutates: true,
     category: "writes",
     title: { en: "Transaction", bn: "Transaction" },
     description: {
@@ -548,6 +555,7 @@ txn.commit().await?; // returning early with ? would roll back`,
   },
   {
     id: "cascade",
+    mutates: true,
     category: "writes",
     title: { en: "Delete with ON DELETE CASCADE", bn: "ON DELETE CASCADE সহ delete" },
     description: {
@@ -570,6 +578,7 @@ let left = post::Entity::find()
   // ------------------------------------------------------------- performance
   {
     id: "explain-index",
+    mutates: true,
     category: "performance",
     title: { en: "EXPLAIN: before and after an index", bn: "EXPLAIN: index-এর আগে ও পরে" },
     description: {
