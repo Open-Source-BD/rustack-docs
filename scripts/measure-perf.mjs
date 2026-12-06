@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// Usage: node scripts/measure-perf.mjs [--label <name>]
+// Usage: node scripts/measure-perf.mjs [--label <name>] [--with-playground]
 // Measures bundle sizes from out/ and Lighthouse (mobile, median of 3) against
 // `npx serve out -l 4000`, prints a Markdown table and appends it to
 // docs/superpowers/specs/perf-baseline.md under "## <label>".
 import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, appendFileSync, existsSync, mkdirSync } from "node:fs";
+import net from "node:net";
 import { gzipSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,7 +15,9 @@ const OUT = join(ROOT, "out");
 const REPORT = join(ROOT, "docs/superpowers/specs/perf-baseline.md");
 const PORT = 4000;
 const RUNS = 3;
-const PAGES = ["/en/", "/en/docs/axum/routing/", "/bn/docs/tutorial/crud/", "/en/playground/"];
+const LIGHTHOUSE = "lighthouse@13.7.0"; // pinned so runs are comparable
+const WITH_PLAYGROUND = process.argv.includes("--with-playground");
+const PAGES = ["/en/", "/en/docs/axum/routing/", "/bn/docs/tutorial/crud/", ...(WITH_PLAYGROUND ? ["/en/playground/"] : [])];
 
 const argIdx = process.argv.indexOf("--label");
 const label = argIdx > -1 && process.argv[argIdx + 1] ? process.argv[argIdx + 1] : "run";
@@ -72,7 +75,7 @@ async function waitForServer() {
 function lighthouse(url) {
   const r = spawnSync(
     "npx",
-    ["-y", "lighthouse", url, "--form-factor=mobile", "--only-categories=performance",
+    ["-y", LIGHTHOUSE, url, "--form-factor=mobile", "--only-categories=performance",
       "--output=json", "--quiet", "--chrome-flags=--headless=new"],
     { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, env: process.env },
   );
@@ -89,6 +92,15 @@ function lighthouse(url) {
 }
 
 const rows = [];
+const portBusy = await new Promise((res) => {
+  const c = net.connect(PORT, "127.0.0.1");
+  c.on("connect", () => { c.destroy(); res(true); });
+  c.on("error", () => res(false));
+});
+if (portBusy) {
+  console.error(`Port ${PORT} is already in use; stop the other server and retry.`);
+  process.exit(1);
+}
 const server = spawn("npx", ["serve", "out", "-l", String(PORT)], {
   cwd: ROOT, stdio: "ignore", detached: true,
 });
