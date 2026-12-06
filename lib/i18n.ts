@@ -77,6 +77,10 @@ const dict = {
       mutatesNote: "This example changes data, so press Run",
       dbChanged: "Database changed",
       runShortcut: "Ctrl + Enter",
+      stageEngine: "Downloading PostgreSQL (about 3 MB)…",
+      stageSeed: "Creating the sample tables…",
+      rowsTime: "{rows} rows · {ms} ms",
+      failed: "Error",
     },
     schemaDesigner: "Schema Designer",
     sd: {
@@ -206,6 +210,10 @@ const dict = {
       mutatesNote: "এই উদাহরণ ডাটা বদলায়, তাই চালান চাপুন",
       dbChanged: "ডাটাবেস বদলেছে",
       runShortcut: "Ctrl + Enter",
+      stageEngine: "PostgreSQL ডাউনলোড হচ্ছে (প্রায় ৩ MB)…",
+      stageSeed: "স্যাম্পল টেবিল তৈরি হচ্ছে…",
+      rowsTime: "{rows}টি row · {ms} ms",
+      failed: "এরর",
     },
     schemaDesigner: "স্কিমা ডিজাইনার",
     sd: {

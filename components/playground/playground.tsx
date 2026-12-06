@@ -8,7 +8,7 @@ import { Tab, Tabs, TabsList, TabsPanel } from "@/components/expressive/tabs";
 import { cn } from "@/lib/expressive/utils";
 import type { Dict } from "@/lib/i18n";
 import type { Category, Example } from "@/lib/playground/examples";
-import { neighbors, type PanelState } from "@/lib/playground/workbench";
+import { neighbors, shouldAutoRun, sqlMutates, type PanelState } from "@/lib/playground/workbench";
 import type { Locale } from "@/lib/site";
 import { createDatabase, readSchema, type DbState, type PgDb, type RunState } from "./db";
 import { ExampleList } from "./example-list";
@@ -18,6 +18,7 @@ import { SchemaPanel } from "./schema-panel";
 import { SqlEditor, type SqlEditorHandle } from "./sql-editor";
 import { Toolbar } from "./toolbar";
 import { usePanels, useWideScreen } from "./use-panels";
+import { useVisited } from "./use-visited";
 
 /* ------------------------------------------------------------------ types */
 
@@ -55,6 +56,7 @@ function parseHash(hash: string): { exampleId?: string; sql?: string; empty: boo
   }
 }
 
+const IDLE_OUTPUT: { wanted: number; run: RunState } = { wanted: 0, run: { kind: "idle" } };
 
 /* -------------------------------------------------------------- component */
 
@@ -72,19 +74,38 @@ export function Playground({
   seed: string;
 }) {
   const d = dict.pg;
-  const [db, setDb] = React.useState<DbState>({ status: "loading" });
+  const [db, setDb] = React.useState<DbState>({ status: "loading", stage: "engine" });
   const [schema, setSchema] = React.useState<Record<string, { name: string; type: string }[]>>({});
   const [exampleId, setExampleId] = React.useState(examples[0]!.id);
   const [sql, setSql] = React.useState(examples[0]!.sql);
-  const [run, setRun] = React.useState<RunState>({ kind: "idle" });
+  // `wanted` is the token of the run whose result should be shown (0: none). Selecting another example
+  // clears it, so a query still running for the previous one finishes but its result is dropped.
+  const [output, setOutput] = React.useState<{ wanted: number; run: RunState }>(IDLE_OUTPUT);
+  const run = output.run;
   const [running, setRunning] = React.useState(false);
+  // Run the current example as soon as the database is ready (see the effect below).
+  const [pendingRun, setPendingRun] = React.useState(() =>
+    shouldAutoRun({ mutates: examples[0]!.mutates, fromSqlLink: false, emptyDb: false }),
+  );
+  const [dbChanged, setDbChanged] = React.useState(false);
   const [codeTab, setCodeTab] = React.useState<"sql" | "seaorm">("sql");
+  const [outputTab, setOutputTab] = React.useState<"results" | "messages">("results");
   const [notice, setNotice] = React.useState("");
   const editor = React.useRef<SqlEditorHandle>(null);
   const dbRef = React.useRef<PgDb | null>(null);
+  const runCounter = React.useRef(0);
+  const { visited, markVisited } = useVisited();
 
   const example = examples.find((e) => e.id === exampleId);
   const edited = !example || example.sql !== sql;
+
+  /** Loads an example's SQL; it runs once the database is ready unless it changes data (or the database is empty). */
+  const select = (next: Example, empty: boolean) => {
+    setExampleId(next.id);
+    setSql(next.sql);
+    setOutput(IDLE_OUTPUT);
+    setPendingRun(shouldAutoRun({ mutates: next.mutates, fromSqlLink: false, emptyDb: empty }));
+  };
 
   // Shared links: #example=<id> or #sql=<base64url>. Applied while rendering
   // ("adjusting state when an input changes"), so there's no effect-driven re-render.
@@ -94,27 +115,37 @@ export function Playground({
   if (hash !== appliedHash) {
     setAppliedHash(hash);
     const fromHash = parseHash(hash);
-    if (fromHash.empty !== emptyDb) setEmptyDb(fromHash.empty);
-    if (fromHash.sql !== undefined && fromHash.sql !== sql) {
-      setExampleId("");
-      setSql(fromHash.sql);
-    } else if (fromHash.exampleId && fromHash.exampleId !== exampleId && examples.some((e) => e.id === fromHash.exampleId)) {
-      setExampleId(fromHash.exampleId);
-      setSql(examples.find((e) => e.id === fromHash.exampleId)!.sql);
+    if (fromHash.empty !== emptyDb) {
+      setEmptyDb(fromHash.empty);
+      setDbChanged(false);
+    }
+    const target = examples.find((e) => e.id === fromHash.exampleId);
+    if (fromHash.sql !== undefined) {
+      // Code from a link is never run without the learner pressing Run.
+      setPendingRun(false);
+      if (fromHash.sql !== sql) {
+        setExampleId("");
+        setSql(fromHash.sql);
+        setOutput(IDLE_OUTPUT);
+      }
+    } else if (target && target.id !== exampleId) {
+      select(target, fromHash.empty);
+    } else if (fromHash.empty) {
+      setPendingRun(false);
     }
   }
 
-  // Boot the database once.
+  // Boot the database once (again when #empty=1 is added or removed).
   React.useEffect(() => {
     let cancelled = false;
-    createDatabase(emptyDb ? "" : seed)
+    createDatabase(emptyDb ? "" : seed, (stage) => !cancelled && setDb({ status: "loading", stage }))
       .then(async (instance) => {
         if (cancelled) return void instance.close();
         dbRef.current = instance;
         setSchema(await readSchema(instance));
         setDb({ status: "ready", db: instance });
       })
-      .catch((e: unknown) => setDb({ status: "failed", message: e instanceof Error ? e.message : String(e) }));
+      .catch((e: unknown) => !cancelled && setDb({ status: "failed", message: e instanceof Error ? e.message : String(e) }));
     return () => {
       cancelled = true;
       void dbRef.current?.close();
@@ -125,41 +156,76 @@ export function Playground({
   const execute = React.useCallback(async () => {
     const instance = dbRef.current;
     if (!instance || running || !sql.trim()) return;
+    const token = ++runCounter.current;
+    const text = sql;
+    setOutput((o) => ({ ...o, wanted: token }));
     setRunning(true);
     const started = performance.now();
+    let result: RunState;
     try {
-      const results = await instance.exec(sql, { rowMode: "array" });
-      setRun({ kind: "ok", results, ms: performance.now() - started });
+      const results = await instance.exec(text, { rowMode: "array" });
+      result = { kind: "ok", token, results, ms: performance.now() - started };
+      // The data may now differ from the sample, whichever example is showing.
+      if (sqlMutates(text)) setDbChanged(true);
     } catch (e) {
       const err = e as { message?: string; detail?: string; hint?: string };
-      setRun({ kind: "error", message: err.message ?? String(e), detail: err.detail, hint: err.hint, ms: performance.now() - started });
+      result = { kind: "error", token, message: err.message ?? String(e), detail: err.detail, hint: err.hint, ms: performance.now() - started };
       // A failed statement inside BEGIN leaves the session aborted; start clean next time.
       await instance.exec("ROLLBACK").catch(() => {});
-    } finally {
-      setSchema(await readSchema(instance).catch(() => schema));
-      setRunning(false);
     }
+    // Only the latest run's result is shown.
+    setOutput((o) => (o.wanted === token ? { wanted: token, run: result } : o));
+    setSchema(await readSchema(instance).catch(() => schema));
+    setRunning(false);
   }, [running, sql, schema]);
+
+  // The pending auto-run fires once the database is ready and nothing else is running.
+  const runPending = React.useEffectEvent(() => {
+    setPendingRun(false);
+    void execute();
+  });
+  React.useEffect(() => {
+    if (pendingRun && db.status === "ready" && db.db === dbRef.current && !running) runPending();
+  }, [pendingRun, db, running]);
+
+  // On an error, show Messages, where the error is (its role="alert" announces it once).
+  const [seenError, setSeenError] = React.useState(0);
+  if (run.kind === "error" && run.token !== seenError) {
+    setSeenError(run.token);
+    setOutputTab("messages");
+  }
+
+  // Visited: marked when selected, after hydration so the hash has been applied.
+  const isHydrated = React.useSyncExternalStore(
+    noop,
+    () => true,
+    () => false,
+  );
+  React.useEffect(() => {
+    if (isHydrated && examples.some((e) => e.id === exampleId)) markVisited(exampleId);
+  }, [isHydrated, exampleId, examples, markVisited]);
 
   const choose = (id: string) => {
     const next = examples.find((e) => e.id === id);
     if (!next) return;
-    setExampleId(id);
-    setSql(next.sql);
-    setRun({ kind: "idle" });
+    // The new hash has no empty=1, so the sample data is (re)loaded.
+    select(next, false);
     history.replaceState(null, "", `#example=${id}`);
   };
 
   const reset = async () => {
-    setDb({ status: "loading" });
+    setOutput(IDLE_OUTPUT);
+    setDbChanged(false);
+    // Re-run the current example once the fresh database is ready, as when it was selected.
+    setPendingRun(!!example && !edited && shouldAutoRun({ mutates: example.mutates, fromSqlLink: false, emptyDb }));
+    setDb({ status: "loading", stage: "engine" });
     await dbRef.current?.close().catch(() => {});
     dbRef.current = null;
     try {
-      const instance = await createDatabase(emptyDb ? "" : seed);
+      const instance = await createDatabase(emptyDb ? "" : seed, (stage) => setDb({ status: "loading", stage }));
       dbRef.current = instance;
       setSchema(await readSchema(instance));
       setDb({ status: "ready", db: instance });
-      setRun({ kind: "idle" });
       setNotice(d.resetDone);
     } catch (e) {
       setDb({ status: "failed", message: e instanceof Error ? e.message : String(e) });
@@ -185,35 +251,66 @@ export function Playground({
   );
 
   const ready = db.status === "ready";
+  const canReset = db.status !== "loading" && !running;
   const isMacLike = React.useSyncExternalStore(
     noop,
     () => /Mac|iPhone|iPad/.test(navigator.platform),
     () => false,
   );
-  const isHydrated = React.useSyncExternalStore(
-    noop,
-    () => true,
-    () => false,
-  );
+  // One platform-correct shortcut text for the Run button and the idle hints.
+  const forPlatform = (text: string) => (isMacLike ? text.replace("Ctrl", "⌘") : text);
+  const shortcut = forPlatform(d.runShortcut);
+  const runHint = forPlatform(d.runHint);
 
   const ids = React.useMemo(() => examples.map((e) => e.id), [examples]);
   const { index, prev, next } = neighbors(ids, exampleId);
+  const nextId = index === -1 ? ids[0] : next;
   const panels = usePanels();
   const wide = useWideScreen();
   const examplesState: PanelState | undefined = isHydrated ? (panels.examples ?? "open") : undefined;
   const schemaState: PanelState | undefined = isHydrated ? (panels.schema ?? (wide ? "open" : "closed")) : undefined;
-  const [outputTab, setOutputTab] = React.useState<"results" | "messages">("results");
 
-  // Rows of the last statement that returned a result set, for the status line.
-  const lastSet = run.kind === "ok" ? [...run.results].reverse().find((r) => r.fields.length) : undefined;
+  // `[` / `]`: previous / next example, unless typing somewhere or a modifier is held.
+  const onLessonKey = React.useEffectEvent((e: KeyboardEvent) => {
+    if ((e.key !== "[" && e.key !== "]") || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.target instanceof Element && e.target.closest('.cm-editor, input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+    const target = e.key === "[" ? prev : nextId;
+    if (!target) return;
+    e.preventDefault();
+    choose(target);
+  });
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => onLessonKey(e);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // Status: database stage, then the last run's rows and time (the last statement that returned rows, else rows affected).
+  let runStatus: string | undefined;
+  if (run.kind === "error") runStatus = d.failed;
+  else if (run.kind === "ok") {
+    const last = [...run.results].reverse();
+    const rows = last.find((r) => r.fields.length)?.rows.length ?? last.find((r) => typeof r.affectedRows === "number")?.affectedRows ?? 0;
+    runStatus = d.rowsTime.replace("{rows}", String(rows)).replace("{ms}", run.ms.toFixed(1));
+  }
   const status = (
     <>
       <DbStatus state={db} dict={dict} />
-      {run.kind !== "idle" && (
-        <span className="shrink-0 tabular-nums">
-          {run.kind === "error" ? d.error : lastSet ? `${lastSet.rows.length} ${lastSet.rows.length === 1 ? d.row : d.rows}` : "OK"} · {run.ms.toFixed(1)} {d.ms}
+      {dbChanged && (
+        <span className="inline-flex shrink-0 items-center gap-1 rounded-pill bg-secondary-container py-0.5 ps-2.5 pe-1 text-label-medium text-on-secondary-container">
+          {d.dbChanged}
+          <span aria-hidden="true">·</span>
+          <button
+            type="button"
+            onClick={reset}
+            disabled={!canReset}
+            className="state-layer focus-ring rounded-pill px-1.5 py-0.5 text-label-medium underline underline-offset-4 disabled:opacity-60 [--ex-control-height:1.5rem]"
+          >
+            {d.reset}
+          </button>
         </span>
       )}
+      {runStatus && <span className="shrink-0 tabular-nums">{runStatus}</span>}
       {notice && (
         <span className="truncate" title={notice}>
           {notice}
@@ -238,6 +335,7 @@ export function Playground({
         examples={examples}
         categories={categories}
         current={exampleId}
+        visited={visited}
         onChoose={choose}
         state={examplesState}
         onToggle={() => panels.toggle("examples")}
@@ -277,7 +375,7 @@ export function Playground({
           title={example ? example.title[locale] : d.title}
           description={example ? example.description[locale] : d.lead}
           prev={prev}
-          next={index === -1 ? ids[0] : next}
+          next={nextId}
           onNavigate={choose}
           dict={dict}
         />
@@ -346,7 +444,17 @@ export function Playground({
           </div>
         </Tabs>
 
-        <Toolbar onRun={execute} onReset={reset} onShare={share} running={running} ready={ready} status={status} isMacLike={isMacLike} dict={dict} />
+        <Toolbar
+          onRun={execute}
+          onReset={reset}
+          onShare={share}
+          running={running}
+          ready={ready}
+          canReset={canReset}
+          status={status}
+          shortcut={shortcut}
+          dict={dict}
+        />
 
         {/* Results | Messages: takes the rest of the height. */}
         <section aria-label={d.results} data-pg-output className="flex min-h-64 flex-col lg:min-h-0 lg:flex-1">
@@ -356,10 +464,16 @@ export function Playground({
               <Tab value="messages">{d.messages}</Tab>
             </TabsList>
             <TabsPanel value="results" className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-shape-large bg-surface-container-low p-3">
-              <Results run={run} dict={dict} db={db} onShowMessages={() => setOutputTab("messages")} />
+              <Results
+                run={run}
+                dict={dict}
+                db={db}
+                idleHint={example?.mutates && !edited ? d.mutatesNote : runHint}
+                onShowMessages={() => setOutputTab("messages")}
+              />
             </TabsPanel>
-            <TabsPanel value="messages" className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-shape-large bg-surface-container-low p-3">
-              <Messages run={run} dict={dict} note={emptyDb ? d.localNoteEmpty : d.localNote} />
+            <TabsPanel keepMounted value="messages" className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-shape-large bg-surface-container-low p-3">
+              <Messages run={run} dict={dict} runHint={runHint} note={emptyDb ? d.localNoteEmpty : d.localNote} />
             </TabsPanel>
           </Tabs>
         </section>

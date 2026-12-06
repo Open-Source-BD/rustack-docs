@@ -42,10 +42,10 @@ export function LessonBar({
         <p className="line-clamp-2 text-body-medium text-on-surface-variant">{description}</p>
       </div>
       <div className="flex shrink-0 items-center gap-1">
-        <Button variant="text" size="sm" disabled={!prev} onClick={() => prev && onNavigate(prev)} icon={<CaretLeftIcon aria-hidden="true" className="rtl:rotate-180" />}>
+        <Button variant="text" size="sm" disabled={!prev} aria-keyshortcuts="[" title={`${d.prev} ([)`} onClick={() => prev && onNavigate(prev)} icon={<CaretLeftIcon aria-hidden="true" className="rtl:rotate-180" />}>
           {d.prev}
         </Button>
-        <Button variant="text" size="sm" disabled={!next} onClick={() => next && onNavigate(next)} >
+        <Button variant="text" size="sm" disabled={!next} aria-keyshortcuts="]" title={`${d.next} (])`} onClick={() => next && onNavigate(next)}>
           {d.next}
           <CaretRightIcon aria-hidden="true" className="rtl:rotate-180" />
         </Button>

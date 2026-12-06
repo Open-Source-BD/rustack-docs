@@ -54,8 +54,22 @@ const noPageScroll = async (page) => {
 async function shot(page, name) {
   if (!SHOTS) return;
   mkdirSync(SHOTS, { recursive: true });
+  // Let the Run button finish its enabled colour transition.
+  await new Promise((r) => setTimeout(r, 600));
   await page.screenshot({ path: join(SHOTS, `${name}.png`) });
 }
+
+const RUN = 'main button[aria-keyshortcuts~="Control+Enter"]';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const b64url = (text) => Buffer.from(text).toString("base64url");
+
+/** "n/total" from the lesson bar. */
+const lessonProgress = (page) =>
+  page.evaluate(() => [...document.querySelectorAll("main span")].map((s) => s.textContent.trim()).find((t) => /^\d+\/\d+/.test(t))?.replace(/\s*·$/, ""));
+
+const hasResultsTable = (page) => page.evaluate(() => !!document.querySelector("[data-pg-output] table"));
+const statusText = (page) => page.evaluate(() => document.querySelector('main [role="status"]')?.textContent ?? "");
+const outputText = (page) => page.evaluate(() => document.querySelector("[data-pg-output]")?.textContent ?? "");
 
 /* ----------------------------------------------------------------- checks */
 
@@ -168,6 +182,161 @@ const CHECKS = [
       const share = await page.waitForSelector("::-p-xpath(//main//button[normalize-space()='Copy link'])");
       await share.click();
       await page.waitForFunction(() => /^#(example|sql)=/.test(location.hash), { timeout: 5_000 });
+    },
+  },
+  {
+    name: "1440x900: first example auto-runs (table and rows/time status, no click)",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      await page.waitForSelector("[data-pg-output] table", { timeout: 15_000 });
+      const status = await statusText(page);
+      assert(/\d+ rows · [\d.]+ ms/.test(status), `status line is "${status}"`);
+      await shot(page, "playground-1440x900-autorun");
+    },
+  },
+  {
+    name: "#example=insert: waits for Run and shows the mutates note",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: "#example=insert" });
+      await sleep(2_000);
+      assert(!(await hasResultsTable(page)), "a results table appeared without Run");
+      const text = await outputText(page);
+      assert(text.includes("This example changes data, so press Run"), `results area says "${text.slice(0, 80)}"`);
+    },
+  },
+  {
+    name: "#example=insert set before the database is ready: no auto-run",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.goto(URL_, { waitUntil: "domcontentloaded" });
+      // After hydration (the first example's visited mark appears), since Next resets the URL while hydrating.
+      await page.waitForSelector("#pg-examples-list li button span[aria-hidden] svg", { timeout: 15_000 });
+      const early = await page.evaluate((sel) => {
+        location.hash = "#example=insert";
+        return !!document.querySelector(sel)?.disabled;
+      }, RUN);
+      assert(early, "the database was already ready; the race was not exercised");
+      await waitReady(page);
+      await sleep(2_000);
+      const current = await page.evaluate(() => document.querySelector('#pg-examples-list button[aria-current="true"]')?.textContent);
+      assert(current === "Insert and return the row", `selected example is ${current}`);
+      assert(!(await hasResultsTable(page)), "insert (or the first example) ran and rendered a table");
+    },
+  },
+  {
+    name: "] / [ on the page move through examples; ] in the editor types",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      const total = await page.evaluate(() => document.querySelectorAll("#pg-examples-list li button").length);
+      await page.evaluate(() => document.activeElement?.blur());
+      await page.keyboard.press("]");
+      let progress = await lessonProgress(page);
+      assert(progress === `2/${total}`, `after ] the lesson bar shows ${progress}, expected 2/${total}`);
+      await page.keyboard.press("[");
+      progress = await lessonProgress(page);
+      assert(progress === `1/${total}`, `after [ the lesson bar shows ${progress}`);
+      await page.click("#pg-sql-pane .cm-content");
+      await page.keyboard.press("]");
+      progress = await lessonProgress(page);
+      assert(progress === `1/${total}`, `] in the editor navigated (${progress})`);
+    },
+  },
+  {
+    name: "visited examples keep their check mark after reload",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      await page.evaluate(() => document.activeElement?.blur());
+      await page.keyboard.press("]");
+      await sleep(300);
+      await page.reload({ waitUntil: "load" });
+      await waitReady(page);
+      const marks = await page.evaluate(() => [...document.querySelectorAll("#pg-examples-list li button")].map((b) => !!b.querySelector("span[aria-hidden] svg")));
+      assert(marks[0] && marks[1], `first two marks: ${marks.slice(0, 2)}`);
+      assert(!marks[2], "third example is marked without being visited");
+    },
+  },
+  {
+    name: "category groups fold; the current example's group stays open",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      const result = await page.evaluate(() => {
+        const headers = [...document.querySelectorAll("#pg-examples-list h2 button")];
+        const current = headers[0];
+        const other = headers[1];
+        current.click();
+        other.click();
+        return new Promise((r) =>
+          requestAnimationFrame(() =>
+            r({
+              current: current.getAttribute("aria-expanded"),
+              other: other.getAttribute("aria-expanded"),
+              otherHidden: document.getElementById(other.getAttribute("aria-controls")).hidden,
+            }),
+          ),
+        );
+      });
+      assert(result.current === "true", "the current example's group folded");
+      assert(result.other === "false" && result.otherHidden, `other group: ${JSON.stringify(result)}`);
+    },
+  },
+  {
+    name: "Run insert shows the Database changed chip; its Reset clears it",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: "#example=insert" });
+      await page.click(RUN);
+      await page.waitForFunction(() => document.querySelector('main [role="status"]')?.textContent.includes("Database changed"), { timeout: 10_000 });
+      await page.click('main [role="status"] button');
+      await page.waitForFunction(() => !document.querySelector('main [role="status"]')?.textContent.includes("Database changed"), { timeout: 10_000 });
+      await waitReady(page);
+    },
+  },
+  {
+    name: "an error switches to Messages with one alert",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: `#sql=${b64url("SELEC 1;")}` });
+      await page.click(RUN);
+      await page.waitForSelector('[data-pg-output] [role="alert"]', { timeout: 10_000 });
+      const { tab, alerts, status } = await page.evaluate(() => ({
+        tab: document.querySelector('[data-pg-output] [role="tab"][aria-selected="true"]')?.textContent,
+        alerts: document.querySelectorAll('[role="alert"]').length,
+        status: document.querySelector('main [role="status"]')?.textContent ?? "",
+      }));
+      assert(tab === "Messages", `selected tab is ${tab}`);
+      assert(alerts === 1, `${alerts} alerts`);
+      assert(status.includes("Error"), `status line is "${status}"`);
+    },
+  },
+  {
+    name: "Reset is enabled after the database fails to load",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.setRequestInterception(true);
+      page.on("request", (req) => (req.url().includes("/pglite/") ? req.abort() : req.continue()));
+      await page.goto(URL_, { waitUntil: "load" });
+      await page.waitForFunction(() => document.querySelector('main [role="status"]')?.textContent.includes("Couldn't start"), { timeout: 30_000 });
+      const disabled = await page.evaluate(() => [...document.querySelectorAll("main button")].find((b) => b.textContent.trim() === "Reset database")?.disabled);
+      assert(disabled === false, `Reset disabled: ${disabled}`);
+    },
+  },
+  {
+    name: "one platform shortcut text on Run and in the idle hint",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: `#sql=${b64url("SELECT 1;")}` });
+      const { kbd, hint } = await page.evaluate((sel) => ({
+        kbd: document.querySelector(`${sel} kbd`)?.textContent ?? "",
+        hint: document.querySelector("[data-pg-output] [role=tabpanel]")?.textContent ?? "",
+      }), RUN);
+      const key = kbd.split(" ")[0];
+      assert(key === "⌘" || key === "Ctrl", `Run shows "${kbd}"`);
+      assert(hint.includes(`${key} + Enter`), `idle hint "${hint}" doesn't use ${key}`);
     },
   },
   {

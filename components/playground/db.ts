@@ -12,23 +12,31 @@ export interface PgDb {
   close(): Promise<void>;
 }
 
-export type DbState = { status: "loading" } | { status: "ready"; db: PgDb } | { status: "failed"; message: string };
+export type DbStage = "engine" | "seed";
 
+export type DbState = { status: "loading"; stage: DbStage } | { status: "ready"; db: PgDb } | { status: "failed"; message: string };
+
+/** `token` identifies the run that produced a result; only the latest run's result is shown. */
 export type RunState =
   | { kind: "idle" }
-  | { kind: "ok"; results: PgResult[]; ms: number }
-  | { kind: "error"; message: string; detail?: string; hint?: string; ms: number };
+  | { kind: "ok"; token: number; results: PgResult[]; ms: number }
+  | { kind: "error"; token: number; message: string; detail?: string; hint?: string; ms: number };
 
 /**
  * PGlite is self-hosted from /pglite (see scripts/copy-pglite.mjs) and loaded
  * on demand, so documentation pages never download the 3 MB (gzipped) engine.
+ * `onStage` reports progress: "engine" while PGlite downloads and starts, "seed" while the sample tables are created.
  */
-export async function createDatabase(seed: string): Promise<PgDb> {
+export async function createDatabase(seed: string, onStage?: (stage: DbStage) => void): Promise<PgDb> {
+  onStage?.("engine");
   const mod = (await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ "/pglite/index.js" as string)) as {
     PGlite: { create(): Promise<PgDb> };
   };
   const db = await mod.PGlite.create();
-  await db.exec(seed);
+  if (seed) {
+    onStage?.("seed");
+    await db.exec(seed);
+  }
   return db;
 }
 

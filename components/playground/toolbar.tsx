@@ -13,8 +13,9 @@ export function Toolbar({
   onShare,
   running,
   ready,
+  canReset,
   status,
-  isMacLike,
+  shortcut,
   dict,
 }: {
   onRun: () => void;
@@ -22,19 +23,21 @@ export function Toolbar({
   onShare: () => void;
   running: boolean;
   ready: boolean;
+  /** Also true after a failed load, so Reset works as a retry. */
+  canReset: boolean;
   status: React.ReactNode;
-  isMacLike: boolean;
+  /** Run shortcut text for this platform ("Ctrl + Enter" or "⌘ + Enter"). */
+  shortcut: string;
   dict: Dict;
 }) {
   const d = dict.pg;
-  const shortcut = isMacLike ? d.runShortcut.replace("Ctrl", "⌘") : d.runShortcut;
   return (
     <div className="flex flex-wrap items-center gap-2">
       <Button onClick={onRun} disabled={!ready || running} icon={<PlayIcon weight="fill" />} aria-keyshortcuts="Control+Enter Meta+Enter">
         {running ? d.running : d.run}
         <kbd className="hidden font-sans text-label-small opacity-80 sm:inline">{shortcut}</kbd>
       </Button>
-      <Button variant="text" onClick={onReset} disabled={!ready || running} icon={<ArrowCounterClockwiseIcon />}>
+      <Button variant="text" onClick={onReset} disabled={!canReset} icon={<ArrowCounterClockwiseIcon />}>
         {d.reset}
       </Button>
       <Button variant="text" onClick={onShare} icon={<LinkSimpleIcon />}>
