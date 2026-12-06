@@ -233,7 +233,7 @@ export function CodeDrawer({
               )}
             >
               <PlayIcon aria-hidden="true" weight="fill" className="size-4" />
-              <span className="@max-2xl:sr-only">{d.openInPlayground}</span>
+              <span className="@max-3xl:sr-only">{d.openInPlayground}</span>
             </Link>
           )}
           <Tooltip content={copied ? d.copied : d.copy}>

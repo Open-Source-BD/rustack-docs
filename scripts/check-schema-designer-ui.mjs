@@ -6,8 +6,9 @@
 // SD_UI_SCREENSHOTS=<dir> also saves screenshots (sd-1440x900.png, sd-1280x720.png, sd-375x812-*.png, ...).
 // Add a check by appending { name, viewport, run(page, ctx) } to CHECKS; throw to fail.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import net from "node:net";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer-core";
@@ -32,9 +33,9 @@ function assert(cond, message) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Opens the designer and waits until React Flow has measured its table cards. */
-async function open(page) {
-  await page.goto(URL_, { waitUntil: "load" });
+/** Opens the designer (English unless `lang` is given) and waits until React Flow has measured its table cards. */
+async function open(page, lang = "en") {
+  await page.goto(`${ORIGIN}/${lang}/schema-designer/`, { waitUntil: "load" });
   await page.waitForSelector("#sd-canvas .react-flow__node-table", { visible: true, timeout: 30_000 });
 }
 
@@ -75,6 +76,45 @@ const noPageScroll = async (page) => {
 /** A tab of the small-screen Diagram | Tables | Code control. */
 const mobileTab = (label) => `::-p-xpath(//*[@role='tablist'][@aria-label='Schema Designer']/*[@role='tab'][normalize-space()='${label}'])`;
 const visible = (page, sel) => page.evaluate((s) => !!document.querySelector(s)?.checkVisibility(), sel);
+
+/** Table cards not inside the canvas with at least `margin` px to spare (the fit padding), as "name: rect" strings. */
+const cardsOutsideCanvas = (page, margin = 8) =>
+  page.evaluate((m) => {
+    const c = document.getElementById("sd-canvas").getBoundingClientRect();
+    return [...document.querySelectorAll("#sd-canvas .react-flow__node")]
+      .map((n) => ({ name: n.querySelector("[data-sd-table-name]")?.textContent ?? n.dataset.id, r: n.getBoundingClientRect() }))
+      .filter(({ r }) => r.left < c.left + m || r.top < c.top + m || r.right > c.right - m || r.bottom > c.bottom - m)
+      .map(({ name, r }) => `${name}: ${Math.round(r.left)},${Math.round(r.top)}-${Math.round(r.right)},${Math.round(r.bottom)} (canvas ${Math.round(c.left)},${Math.round(c.top)}-${Math.round(c.right)},${Math.round(c.bottom)})`);
+  }, margin);
+
+/**
+ * In the page: resolves CSS colours to sRGB through a 1px canvas, and gives WCAG relative luminance and contrast.
+ * Installed as window.__sdColor.
+ */
+const installColorHelpers = (page) =>
+  page.evaluate(() => {
+    const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+    const rgb = (css) => {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = css;
+      ctx.fillRect(0, 0, 1, 1);
+      return [...ctx.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+    };
+    const lum = (css) => {
+      const [r, g, b] = rgb(css).map((v) => {
+        const c = v / 255;
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const contrast = (a, b) => {
+      const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+      return (hi + 0.05) / (lo + 0.05);
+    };
+    window.__sdColor = { rgb, lum, contrast };
+  });
+
+const autoLayout = (page) => page.click('[role="toolbar"] button[aria-label="Auto layout"]');
 
 /* ----------------------------------------------------------------- checks */
 
@@ -345,14 +385,159 @@ const CHECKS = [
     },
   },
   {
-    name: "1440x900 light mode renders (screenshot)",
+    name: "1440x900 light mode: light canvas, cards stand off it (luminance >= 0.04), header text contrast >= 4.5",
     viewport: { width: 1440, height: 900 },
     async run(page) {
       await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "light" }]);
       await open(page);
-      const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-      assert(bg !== "rgb(0, 0, 0)", `body background ${bg}`);
-      await shot(page, "sd-1440x900-light");
+      await installColorHelpers(page);
+      const r = await page.evaluate(() => {
+        const { lum, contrast } = window.__sdColor;
+        const bg = (el) => getComputedStyle(el).backgroundColor;
+        const card = document.querySelector("#sd-canvas .react-flow__node-table > div");
+        const header = card.firstElementChild;
+        const name = header.querySelector("[data-sd-table-name]");
+        const canvas = bg(document.querySelector("#sd-canvas .react-flow__background"));
+        return {
+          page: lum(bg(document.body)),
+          canvas: lum(canvas),
+          card: lum(bg(card)),
+          header: contrast(getComputedStyle(name).color, bg(header)),
+          row: contrast(getComputedStyle(card.querySelector("li")).color, bg(card)),
+        };
+      });
+      assert(r.page > 0.8 && r.canvas > 0.8, `not light: page luminance ${r.page.toFixed(3)}, canvas ${r.canvas.toFixed(3)}`);
+      assert(Math.abs(r.canvas - r.card) >= 0.04, `card ${r.card.toFixed(3)} vs canvas ${r.canvas.toFixed(3)} luminance`);
+      assert(r.header >= 4.5, `header text contrast ${r.header.toFixed(2)}`);
+      assert(r.row >= 4.5, `row text contrast ${r.row.toFixed(2)}`);
+      await shot(page, "sd2-1440x900-light");
+    },
+  },
+  ...[
+    { width: 1440, height: 900 },
+    { width: 1280, height: 720 },
+  ].map((viewport) => ({
+    name: `${viewport.width}x${viewport.height}: every table card is inside the canvas after load, Auto layout and closing both rails`,
+    viewport,
+    async run(page) {
+      await open(page);
+      await sleep(300);
+      let out = await cardsOutsideCanvas(page);
+      assert(!out.length, `after load: ${out.join("; ")}`);
+      await shot(page, `sd2-${viewport.width}x${viewport.height}`);
+      await autoLayout(page);
+      await sleep(700);
+      out = await cardsOutsideCanvas(page);
+      assert(!out.length, `after Auto layout: ${out.join("; ")}`);
+      // Both rails at once: the canvas widens; the diagram re-fits after the slide (the viewport transform moves).
+      const viewportTransform = () => page.$eval("#sd-canvas .react-flow__viewport", (v) => v.style.transform);
+      const fitted = await viewportTransform();
+      await toggle(page, TABLES_RAIL);
+      await toggle(page, INSPECTOR_RAIL);
+      await sleep(1000);
+      out = await cardsOutsideCanvas(page);
+      assert(!out.length, `after closing both rails: ${out.join("; ")}`);
+      assert((await viewportTransform()) !== fitted, `no re-fit after the rails closed (transform still ${fitted})`);
+      // The re-fit used the extra room: the cards span most of the canvas width or height.
+      const fill = await page.evaluate(() => {
+        const c = document.getElementById("sd-canvas").getBoundingClientRect();
+        const rs = [...document.querySelectorAll("#sd-canvas .react-flow__node")].map((n) => n.getBoundingClientRect());
+        const w = Math.max(...rs.map((r) => r.right)) - Math.min(...rs.map((r) => r.left));
+        const h = Math.max(...rs.map((r) => r.bottom)) - Math.min(...rs.map((r) => r.top));
+        return Math.max(w / c.width, h / c.height);
+      });
+      assert(fill > 0.5, `after closing both rails the diagram fills only ${Math.round(fill * 100)}% of the canvas (no re-fit?)`);
+      await shot(page, `sd2-${viewport.width}x${viewport.height}-rails-closed`);
+    },
+  })),
+  {
+    name: "table cards: rows 32px with 13px text; handles hidden until hover",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      const rows = await page.evaluate(() =>
+        [...document.querySelectorAll("#sd-canvas .react-flow__node-table li")].map((li) => ({ h: li.offsetHeight, f: getComputedStyle(li).fontSize })),
+      );
+      assert(rows.length > 0, "no rows");
+      const bad = rows.filter((r) => Math.abs(r.h - 32) > 1 || r.f !== "13px");
+      assert(!bad.length, `rows off spec: ${JSON.stringify(bad.slice(0, 3))}`);
+      const opacity = () => page.evaluate(() => getComputedStyle(document.querySelector("#sd-canvas .react-flow__node-table .sd-handle")).opacity);
+      assert((await opacity()) === "0", `handle opacity before hover ${await opacity()}`);
+      await page.hover("#sd-canvas .react-flow__node-table");
+      await sleep(250);
+      assert((await opacity()) === "1", `handle opacity on hover ${await opacity()}`);
+    },
+  },
+  {
+    name: "a selected table card has a 2px primary ring (and its handles show)",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      const before = await page.$eval("#sd-canvas .react-flow__node-table > div", (c) => getComputedStyle(c).boxShadow);
+      await page.click("::-p-xpath(//*[@id='sd-tables-list']//li/button[starts-with(normalize-space(), 'posts')])");
+      await sleep(400);
+      await page.mouse.move(5, 5);
+      const r = await page.evaluate(() => {
+        const card = document.querySelector("#sd-canvas .react-flow__node-table.selected > div");
+        if (!card) return null;
+        const s = getComputedStyle(card);
+        const probe = document.createElement("span");
+        probe.style.color = "var(--ex-color-primary)";
+        card.append(probe);
+        const primary = getComputedStyle(probe).color;
+        probe.remove();
+        return { shadow: s.boxShadow, outline: s.outlineStyle, primary, handle: getComputedStyle(card.querySelector(".sd-handle")).opacity };
+      });
+      assert(r, "no selected card");
+      const ring = r.shadow !== "none" && r.shadow.includes("0px 0px 0px 2px") && r.shadow.includes(r.primary);
+      assert(ring || r.outline !== "none", `selected box-shadow ${r.shadow} (primary ${r.primary}), before ${before}`);
+      assert(r.handle === "1", `selected card handle opacity ${r.handle}`);
+      await shot(page, "sd2-1440x900-selected");
+    },
+  },
+  ...["en", "bn"].map((lang) => ({
+    name: `1280x720 (${lang}): with both rails open the drawer's last tab is fully visible`,
+    viewport: { width: 1280, height: 720 },
+    async run(page) {
+      await open(page, lang);
+      const r = await page.evaluate((drawer) => {
+        const section = document.querySelector(drawer);
+        const list = section.querySelector('[role="tablist"]');
+        const tabs = list.querySelectorAll('[role="tab"]');
+        const last = tabs[tabs.length - 1].getBoundingClientRect();
+        // The visible box is the tab list's scroll area clipped by the drawer.
+        const clip = list.getBoundingClientRect();
+        const box = section.getBoundingClientRect();
+        return {
+          label: tabs[tabs.length - 1].textContent,
+          inside: last.left >= Math.max(clip.left, box.left) - 0.5 && last.right <= Math.min(clip.right, box.right) + 0.5,
+          scrolled: list.scrollLeft,
+          last: [Math.round(last.left), Math.round(last.right)],
+          clip: [Math.round(clip.left), Math.round(clip.right)],
+          overflow: list.scrollWidth - list.clientWidth,
+        };
+      }, DRAWER);
+      assert(r.inside && r.overflow <= 0, `last tab "${r.label}" at ${r.last} in ${r.clip} (overflow ${r.overflow}px, scrollLeft ${r.scrolled})`);
+    },
+  })),
+  {
+    name: "an import error shows as a status chip and clears on the next schema change",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      const file = join(mkdtempSync(join(tmpdir(), "sd-ui-")), "not-a-schema.json");
+      writeFileSync(file, JSON.stringify({ hello: "world" }));
+      await open(page);
+      await page.click('[role="toolbar"] button[aria-label="More actions"]');
+      const importItem = await page.waitForSelector("::-p-xpath(//*[@role='menuitem'][normalize-space()='Import JSON'])", { visible: true });
+      const [chooser] = await Promise.all([page.waitForFileChooser({ timeout: 5_000 }), importItem.click()]);
+      await chooser.accept([file]);
+      const chip = '[role="status"][aria-live="polite"]';
+      await page.waitForFunction((s) => document.querySelector(s)?.textContent.trim().length > 0, { timeout: 5_000 }, chip);
+      const shown = await page.$eval(chip, (el) => ({ text: el.textContent, srOnly: el.classList.contains("sr-only") }));
+      assert(!shown.srOnly && shown.text.includes("isn't a schema"), `chip ${JSON.stringify(shown)}`);
+      await page.click('[role="toolbar"] button[aria-label="Add table"]');
+      await page.waitForFunction((s) => document.querySelector(s)?.textContent.trim() === "", { timeout: 2_000 }, chip);
+      assert(await page.$(chip), "the status region was removed (it must stay to announce the next error)");
     },
   },
   {
@@ -368,6 +553,7 @@ const CHECKS = [
       const canvas = await height(page, "#sd-canvas");
       assert(canvas >= 812 * 0.5, `canvas is only ${canvas}px tall`);
       await shot(page, "sd-375x812-diagram");
+      await shot(page, "sd2-375x812-diagram");
       await page.click(mobileTab("Tables"));
       await page.waitForSelector("#sd-tables-panel", { visible: true });
       assert(!(await visible(page, "#sd-canvas")), "canvas shown on Tables");

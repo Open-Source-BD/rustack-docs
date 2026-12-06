@@ -527,22 +527,25 @@ input[type="search"]::-webkit-search-cancel-button {
 
 /* React Flow (schema designer) mapped onto the Expressive color roles. */
 .sd-flow {
-  --xy-background-color: var(--ex-color-surface-container-low);
+  --xy-background-color: var(--ex-color-surface-container-lowest);
   --xy-background-pattern-color: var(--ex-color-outline-variant);
   --xy-edge-stroke: var(--ex-color-outline);
   --xy-edge-stroke-selected: var(--ex-color-primary);
   --xy-connectionline-stroke: var(--ex-color-primary);
-  --xy-edge-label-background-color: var(--ex-color-surface-container-lowest);
+  --xy-edge-label-background-color: var(--ex-color-surface-container-high);
   --xy-edge-label-color: var(--ex-color-on-surface);
   --xy-node-background-color: transparent;
   --xy-node-border: none;
   --xy-node-boxshadow-selected: none;
   --xy-node-boxshadow-hover: none;
   --xy-handle-background-color: var(--ex-color-primary);
-  --xy-handle-border-color: var(--ex-color-surface);
+  --xy-handle-border-color: var(--ex-color-surface-container-low);
   --xy-minimap-background-color: var(--ex-color-surface-container);
-  --xy-minimap-mask-background-color: color-mix(in oklab, var(--ex-color-scrim) 20%, transparent);
-  --xy-minimap-node-background-color: var(--ex-color-primary-container);
+  --xy-minimap-mask-background-color: color-mix(in oklab, var(--ex-color-scrim) 18%, transparent);
+  --xy-minimap-mask-stroke-color: var(--ex-color-outline-variant);
+  --xy-minimap-node-background-color: var(--ex-color-surface-container-highest);
+  --xy-minimap-node-stroke-color: var(--ex-color-outline-variant);
+  --xy-controls-box-shadow: none;
   --xy-controls-button-background-color: var(--ex-color-surface-container-high);
   --xy-controls-button-background-color-hover: var(--ex-color-secondary-container);
   --xy-controls-button-color: var(--ex-color-on-surface);
@@ -560,12 +563,67 @@ input[type="search"]::-webkit-search-cancel-button {
   outline: 3px solid var(--ex-color-primary);
   outline-offset: 3px;
 }
+/* Column handles: hidden until the card is hovered, focused or selected, or a connection is being drawn. */
+.sd-flow .sd-handle {
+  opacity: 0;
+}
+.sd-flow .react-flow__node:hover .sd-handle,
+.sd-flow .react-flow__node:focus-within .sd-handle,
+.sd-flow .react-flow__node.selected .sd-handle,
+.sd-flow.sd-connecting .sd-handle {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sd-flow .sd-handle {
+    transition: opacity 150ms cubic-bezier(0.2, 0, 0, 1);
+  }
+}
+/* Edge labels ("N : 1"): an 11px mono pill (the rect's radius comes from labelBgBorderRadius). */
 .sd-flow .react-flow__edge-textbg {
-  fill: var(--ex-color-surface-container-lowest);
+  fill: var(--ex-color-surface-container-high);
+  stroke: var(--ex-color-outline-variant);
+  stroke-width: 1px;
 }
 .sd-flow .react-flow__edge-text {
   fill: var(--ex-color-on-surface);
   font: 500 11px var(--font-mono);
+}
+/* Minimap: a rounded surface-container card, bottom-right. */
+.sd-flow .react-flow__minimap {
+  overflow: hidden;
+  border: 1px solid var(--ex-color-outline-variant);
+  border-radius: var(--ex-shape-corner-large);
+  box-shadow: var(--ex-elevation-1);
+}
+/* Zoom controls: a vertical pill group, bottom-left. */
+.sd-flow .react-flow__controls {
+  overflow: hidden;
+  border: 1px solid var(--ex-color-outline-variant);
+  border-radius: var(--ex-shape-corner-full);
+  background: var(--ex-color-surface-container-high);
+  box-shadow: var(--ex-elevation-1);
+}
+.sd-flow .react-flow__controls-button {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-bottom: 1px solid var(--ex-color-outline-variant);
+}
+.sd-flow .react-flow__controls-button:last-child {
+  border-bottom: none;
+}
+.sd-flow .react-flow__controls-button svg {
+  max-width: 14px;
+  max-height: 14px;
+}
+.sd-flow .react-flow__controls-button:focus-visible {
+  outline: 2px solid var(--ex-color-primary);
+  outline-offset: -2px;
+}
+/* Attribution: kept (license), but quiet. */
+.sd-flow .react-flow__attribution {
+  opacity: 0.6;
+  font-size: 9px;
 }
 .sd-flow .react-flow__attribution a {
   color: var(--ex-color-on-surface-variant);

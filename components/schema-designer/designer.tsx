@@ -18,6 +18,7 @@ import {
   type EdgeChangeset,
   type FitViewOptions,
   type NodeChangeset,
+  useConnection,
   useReactFlow,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
@@ -173,7 +174,7 @@ function autoLayout(
   for (const t of schema.tables) {
     const size = sizes[t.id] ?? {
       width: 260,
-      height: 44 + t.columns.length * 33,
+      height: 42 + t.columns.length * 32,
     };
     g.setNode(t.id, size);
   }
@@ -200,6 +201,12 @@ function autoLayout(
 /* -------------------------------------------------------------- component */
 
 /** An animation length, or 0 under prefers-reduced-motion. */
+/**
+ * Room around the diagram when it is fitted: the spec's "0.2" in React Flow 11/12 terms (the diagram took 1/1.2 of
+ * the canvas, ~8% a side). React Flow 13 reads a bare number as pixels, so it is given as a share of each side.
+ */
+const FIT_PADDING = "8%";
+
 const motionMs = (ms: number) => (matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : ms);
 
 type MobileTab = "diagram" | "tables" | "code";
@@ -219,7 +226,8 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
   const history = useSchemaHistory(() => loadSaved() ?? templates[0]!.schema());
   const { schema, update, replace, checkpoint } = history;
   const [selection, setSelection] = React.useState<Selection>(null);
-  const [message, setMessage] = React.useState("");
+  // The import error, shown until the schema next changes or for 6s (it is tied to the schema it was raised on).
+  const [importError, setImportError] = React.useState<{ text: string; schema: Schema } | null>(null);
   // Measured node sizes (React Flow reports them as "dimensions" changes); used for rendering and auto layout.
   const [sizes, setSizes] = React.useState<Record<string, { width: number; height: number }>>({});
   const dragStart = React.useRef<Schema | null>(null);
@@ -229,7 +237,17 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
   const narrow = useNarrowScreen();
   const [mobileTab, setMobileTab] = React.useState<MobileTab>("diagram");
   // On a phone, fit no smaller than 50% (the diagram then pans sideways) so the tables stay readable.
-  const fitOptions: FitViewOptions = narrow ? { padding: 0.15, minZoom: 0.5 } : { padding: 0.15 };
+  const fitOptions: FitViewOptions = narrow ? { padding: FIT_PADDING, minZoom: 0.5 } : { padding: FIT_PADDING };
+  // While a connection is drawn every column handle shows (.sd-connecting), not just the hovered card's.
+  const connecting = useConnection((c) => c.inProgress);
+  const workbenchGrid = React.useRef<HTMLDivElement>(null);
+  const message = importError && importError.schema === schema ? importError.text : "";
+
+  React.useEffect(() => {
+    if (!importError) return;
+    const timer = setTimeout(() => setImportError(null), 6000);
+    return () => clearTimeout(timer);
+  }, [importError]);
 
   // Autosave (an effect that only writes to an external system).
   React.useEffect(() => save(schema), [schema]);
@@ -267,6 +285,8 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
           selected,
           label: fc?.unique ? "1 : 1" : "N : 1",
           markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
+          labelBgPadding: [6, 3] as [number, number],
+          labelBgBorderRadius: 10,
           style: { strokeWidth: selected ? 2.5 : 1.5 },
           ariaLabel: `${fc?.name ?? ""} references ${tableById(schema, r.to.table)?.name ?? ""}`,
         };
@@ -393,11 +413,30 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
       if (!isSchema(parsed)) throw new Error("invalid");
       update(() => parsed);
       setSelection(null);
-      setMessage("");
+      setImportError(null);
       fitAll(false);
     } catch {
-      setMessage(d.importFailed);
+      setImportError({ text: d.importFailed, schema });
     }
+  };
+
+  /** Toggles a rail, then re-fits the diagram to the new canvas width once the rail has finished sliding. */
+  const toggleRail = (rail: "tables" | "inspector") => {
+    panels.toggle(rail);
+    const grid = workbenchGrid.current;
+    if (!grid || motionMs(1) === 0) return fitAll();
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      grid.removeEventListener("transitionend", onEnd);
+      fitAll();
+    };
+    const onEnd = (e: TransitionEvent) => {
+      if (e.target === grid && e.propertyName === "grid-template-columns") finish();
+    };
+    grid.addEventListener("transitionend", onEnd);
+    setTimeout(finish, 400); // in case the transition never runs (or never ends)
   };
 
   const chooseMobileTab = (tab: MobileTab) => {
@@ -446,6 +485,7 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
 
   return (
     <div
+      ref={workbenchGrid}
       className={cn(
         // Fills the viewport under the 64px header and its 1px bottom border; nothing scrolls the page.
         "mx-auto flex h-[calc(100dvh-4rem-1px)] max-w-[120rem] flex-col overflow-hidden",
@@ -458,7 +498,7 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
       )}
     >
       {!narrow && (
-        <TablesRail state={panels.tables} onToggle={() => panels.toggle("tables")} dict={dict}>
+        <TablesRail state={panels.tables} onToggle={() => toggleRail("tables")} dict={dict}>
           {tablesList}
         </TablesRail>
       )}
@@ -533,7 +573,7 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
               fitViewOptions={fitOptions}
               minZoom={0.2}
               proOptions={{ hideAttribution: false }}
-              className="sd-flow"
+              className={cn("sd-flow", connecting && "sd-connecting")}
             >
               <Background variant={BackgroundVariant.Dots} gap={20} size={1.5} />
               <Controls showInteractive={false} />
@@ -581,7 +621,7 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
       </div>
 
       {!narrow && (
-        <InspectorRail state={panels.inspector} onToggle={() => panels.toggle("inspector")} dict={dict}>
+        <InspectorRail state={panels.inspector} onToggle={() => toggleRail("inspector")} dict={dict}>
           {inspector}
         </InspectorRail>
       )}
