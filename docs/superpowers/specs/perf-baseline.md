@@ -130,3 +130,15 @@ Mobile, median of 3 runs, 2026-12-06.
 **Server sidebar retry (Task 9) — decision: reverted.** With the drawer lazy, `Sidebar` was made hook-free (server component in the docs layout; still a client component inside the lazy drawer chunk) with a small client `SidebarLink` doing the `usePathname` active check. This time JS does drop, because `lib/nav` + the sidebar list now leave the initial bundle (they stay only in the drawer chunk): docs JS gz 243.5 → 242.0 KB (−1.5). But the same content moves into the HTML as server markup + RSC payload: HTML gz 22.5 → 24.1 (en, +1.6) and 39.7 → 40.9 (bn, +1.2), and Lighthouse transfer goes up (+1.8 KB en, +1.9 KB bn). LCP 0.90/0.91 → 0.91/0.91 s, TBT unchanged within noise. Net bytes per docs page are flat to slightly worse, and the added bytes are in the render-blocking HTML instead of async JS, so the change does not buy anything. Reverted; `Sidebar` stays a client component.
 
 **Language menu (Task 9) — no change.** `LangSwitch` is not a menu: with two locales it is a single `next/link` to the same page in the other language, using `usePathname` (both already in the shared runtime) and the `TranslateIcon` from `/ssr`. There is no heavy part to split out (the component itself is a few hundred bytes), and the link must be in the initial HTML for crawlers and no-JS users, so lazy loading it would add a request and save nothing. Left as is.
+
+## lazy retry
+
+Mobile, median of 3 runs, 2026-12-06.
+
+| Page | HTML gz (KB) | JS raw (KB) | JS gz (KB) | CSS gz (KB) | Score | LCP (s) | TBT (ms) | CLS | Transfer (KB) |
+|---|---|---|---|---|---|---|---|---|---|
+| /en/ | 17.6 | 752.9 | 240.3 | 17.6 | 100 | 0.91 | 43 | 0.000 | 555.0 |
+| /en/docs/axum/routing/ | 22.5 | 756.2 | 242.3 | 17.6 | 100 | 0.91 | 17 | 0.008 | 393.1 |
+| /bn/docs/tutorial/crud/ | 39.7 | 756.2 | 242.3 | 17.6 | 100 | 0.91 | 60 | 0.000 | 527.6 |
+
+**Lazy retry (Task 9 fix) — kept.** `next/dynamic` was replaced by a shared `components/docs/use-lazy-dialog.ts` (`lazyLoader` + `useLazyDialog`): the dialog component is rendered only after its module resolves (no Suspense, nothing throws during render), and a failed load closes the dialog, puts focus back and forgets the failed request so the next open retries. Without `next/dynamic`'s wrapper the initial JS also drops slightly: docs 243.5 → 242.3 KB gz, home 241.5 → 240.3. LCP 0.91 s everywhere; CLS unchanged. The machine was loaded (load average 13–16) during this run, so TBT was noisy (home 43 ms in the table, 15 ms median of 5 reruns). An interleaved A/B on `/bn/docs/tutorial/crud/`, 6 runs each served side by side, gave the same LCP and TBT medians of about 36 ms (previous commit 6223ae1) vs about 33 ms (this change).

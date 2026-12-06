@@ -1,24 +1,19 @@
 "use client";
 
 import * as React from "react";
-import dynamic from "next/dynamic";
 import { MagnifyingGlassIcon } from "@phosphor-icons/react/ssr";
 
 import { cn } from "@/lib/expressive/utils";
 import type { SearchLabels } from "./search-dialog";
+import { lazyLoader, useLazyDialog } from "./use-lazy-dialog";
 
 // The dialog (Base UI Dialog, TextField, Pagefind client) is fetched on first
 // hover/focus of the trigger, or on open, so it stays out of the page's initial JS.
-const loadDialog = () => import("./search-dialog");
-const SearchDialog = dynamic(() => loadDialog().then((m) => m.SearchDialog), { ssr: false });
-const preload = () => void loadDialog().catch(() => {}); // a failed preload retries on open
+const loadDialog = lazyLoader(() => import("./search-dialog").then((m) => m.SearchDialog));
 
 const noopSubscribe = () => () => {};
 
 export function Search({ labels }: { labels: SearchLabels }) {
-  const [open, setOpen] = React.useState(false);
-  // Mount the dialog on first open and keep it mounted (query survives, exit animation plays).
-  const [mounted, setMounted] = React.useState(false);
   // Read once on the client; the server renders "Ctrl".
   const isMac = React.useSyncExternalStore(
     noopSubscribe,
@@ -30,14 +25,15 @@ export function Search({ labels }: { labels: SearchLabels }) {
   // On close, focus goes back to what had it before opening (e.g. a link, when opened
   // with the shortcut), else to the trigger.
   const returnFocusRef = React.useRef<HTMLElement | null>(null);
+  // Once loaded, the dialog stays mounted (query survives, exit animation plays).
+  const { Dialog: SearchDialog, open, setOpen, show: openDialog, preload } = useLazyDialog(loadDialog, returnFocusRef);
 
   const show = React.useCallback(() => {
     const active = document.activeElement;
     const keep = active instanceof HTMLElement && active !== document.body && !active.closest('[role="dialog"]');
     returnFocusRef.current = keep ? active : triggerRef.current;
-    setMounted(true);
-    setOpen(true);
-  }, []);
+    openDialog();
+  }, [openDialog]);
 
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -72,7 +68,7 @@ export function Search({ labels }: { labels: SearchLabels }) {
         </kbd>
       </button>
 
-      {mounted && <SearchDialog open={open} onOpenChange={setOpen} finalFocus={returnFocusRef} labels={labels} />}
+      {SearchDialog && <SearchDialog open={open} onOpenChange={setOpen} finalFocus={returnFocusRef} labels={labels} />}
     </>
   );
 }
