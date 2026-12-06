@@ -13,7 +13,7 @@ PostgreSQL (PGlite) database, example by example.
 
 1. Picking an example shows its result immediately; no empty results box.
 2. SQL and SeaORM are visible side by side on desktop.
-3. Each example says what it teaches, and Prev/Next walks the 31 examples as a path; visited ones are marked.
+3. Each example says what it teaches, and Prev/Next walks the 25 examples as a path; visited ones are marked.
 4. Editor, results and schema fit in one screen on a laptop (1280×720 and up) without page scrolling.
 5. Errors are readable and point at the mistake.
 6. Mobile (375px+) fits the screen with no horizontal scrolling.
@@ -56,7 +56,7 @@ PostgreSQL (PGlite) database, example by example.
 - **A. Polish the current page**: keep the docs header and 3-column layout, add auto-run, side-by-side, Prev/Next,
   mobile fix. Smallest change, but stays a docs page, so it misses the Prisma feel.
 - **B. Full-screen workbench (chosen)**: an app-style page that fills the viewport; covers all seven needs.
-- **C. Lesson mode**: B plus a challenge per example with answer checking. Best for learning but needs 31
+- **C. Lesson mode**: B plus a challenge per example with answer checking. Best for learning but needs 25
   written and tested challenges; possible later on top of B.
 
 ## Design
@@ -65,7 +65,7 @@ PostgreSQL (PGlite) database, example by example.
 
 ```
 ┌ slim header: logo · Playground · search · language · theme ───────────────────────┐
-│ Examples (≈16rem, │ 3/31 · Find one by primary key          ◀ Prev  Next ▶ │ Schema │
+│ Examples (≈16rem, │ 3/25 · Find one by primary key          ◀ Prev  Next ▶ │ Schema │
 │ collapsible)      │ what this example teaches (description, 1–2 lines)      │ (≈15rem,│
 │ ▾ Basics          │ ┌ SQL (editable) ────────────┬ SeaORM 2.0 (read-only) ┐ │ collap- │
 │   ✓ List all users│ │                            │                        │ │ sible) │
@@ -91,7 +91,7 @@ PostgreSQL (PGlite) database, example by example.
   Visited ✓ marks fill in after hydration inside a fixed-width slot, so they cause no shift.
 - Example list: categories as collapsible groups; current example highlighted; visited examples show a ✓
   (stored in `localStorage` key `rustack.playground.visited`, array of ids). Clicking a group title toggles it.
-- Lesson bar: "N/31 · title", the example's `description`, Prev/Next buttons, also the `[` and `]` keys when focus
+- Lesson bar: "N/25 · title", the example's `description`, Prev/Next buttons, also the `[` and `]` keys when focus
   is not in the editor or any text field (Alt+arrows is browser Back and word-jump in the editor). Prev/Next
   follow `examples` order across categories.
 - Toolbar: Run (primary, with platform-correct shortcut hint), Reset database, Share (copies link; existing
@@ -130,7 +130,7 @@ PostgreSQL (PGlite) database, example by example.
 
 ```
 ┌ header ───────────────────────┐
-│ ◀ 3/31 Find one by id   ▶  ☰  │   ☰ opens the example list as a sheet
+│ ◀ 3/25 Find one by id   ▶  ☰  │   ☰ opens the example list as a sheet
 │ description                   │
 │ [ Code | Results | Schema ]   │   segmented tabs, one panel visible at a time
 │ panel content (scrolls)       │
@@ -157,7 +157,7 @@ PostgreSQL (PGlite) database, example by example.
 - `npm run verify:playground` (all example SQL still runs), `make check`, `npm run build`, `npm run verify:seo`.
 - Headless browser checks at 1440×900, 1280×720, 768×1024 and 375×812: no horizontal page scroll; results
   visible without page scrolling at ≥1280×720; auto-run shows rows for a `basics` example; a `writes`
-  example does not run until Run; Prev/Next and `Alt+←/→` move through examples; visited ✓ survives reload;
+  example does not run until Run; Prev/Next and `[`/`]` move through examples; visited ✓ survives reload;
   `#example=`, `#sql=` and `#empty=1` links behave as before; an error query underlines the position.
 - Lighthouse on `/en/playground/` with `npm run measure:perf -- --with-playground`: CLS < 0.1, no worse TBT
   than the recorded final (≈3.8 s, dominated by PGlite).

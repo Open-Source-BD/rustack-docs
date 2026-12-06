@@ -8,7 +8,7 @@ import { IconButton } from "@/components/expressive/icon-button";
 import type { Dict } from "@/lib/i18n";
 
 /**
- * "3/31 · title", what the example teaches, and Prev/Next through all examples in order.
+ * "3/25 · title", what the example teaches, and Prev/Next through all examples in order.
  * Desktop: title and description, labelled Prev/Next on the right. Below `lg`: ◀ title ▶ and `menu`
  * (the ☰ that opens the example sheet) in one row, the description under it.
  */

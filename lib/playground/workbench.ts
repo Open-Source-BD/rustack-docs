@@ -1,14 +1,13 @@
 // Pure, DOM-free logic for the playground workbench.
 
-const WRITE_RE = /\b(?:INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|COPY)\b/i;
+const WRITE_RE = /\b(?:INSERT|UPDATE|DELETE|MERGE|CREATE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|COPY)\b|\bSELECT\b[^;]*\bINTO\b/i;
+
+// Strings (plain, E'..', $tag$..$tag$) and comments, matched in source order so one never hides inside another.
+const IGNORED_RE = /[eE]?'(?:[^'\\]|\\.|'')*'|\$(\w*)\$[\s\S]*?\$\1\$|--[^\n]*|\/\*[\s\S]*?\*\//g;
 
 /** True if the SQL (ignoring comments and string literals) contains a write/DDL keyword. */
 export function sqlMutates(sql: string): boolean {
-  const stripped = sql
-    .replace(/--[^\n]*/g, " ")
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/'(?:[^']|'')*'/g, "''");
-  return WRITE_RE.test(stripped);
+  return WRITE_RE.test(sql.replace(IGNORED_RE, " "));
 }
 
 export function neighbors(

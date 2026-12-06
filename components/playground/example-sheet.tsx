@@ -57,7 +57,7 @@ export function ExampleSheet({
           </DialogClose>
         </div>
         <div className="min-h-0 overflow-y-auto overscroll-contain px-3 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-          <ExampleGroups idPrefix="pg-sheet" locale={locale} examples={examples} categories={categories} current={current} visited={visited} onChoose={onChoose} />
+          <ExampleGroups idPrefix="pg-sheet" visitedLabel={d.visited} locale={locale} examples={examples} categories={categories} current={current} visited={visited} onChoose={onChoose} />
         </div>
       </DialogContent>
     </Dialog>

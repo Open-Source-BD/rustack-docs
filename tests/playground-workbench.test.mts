@@ -15,6 +15,11 @@ test("sqlMutates detects writes and ignores comments/strings", () => {
   assert.equal(sqlMutates("insert into tags(name) values ('x')"), true);
   assert.equal(sqlMutates("SELECT 'DELETE me' AS t; -- UPDATE later"), false);
   assert.equal(sqlMutates("/* DROP */ SELECT updated_at FROM posts"), false);
+  assert.equal(sqlMutates("SELECT '--x'; DELETE FROM posts"), true);
+  assert.equal(sqlMutates("SELECT $$DELETE$$"), false);
+  assert.equal(sqlMutates("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE"), true);
+  assert.equal(sqlMutates("SELECT 1 INTO TEMP t"), true);
+  assert.equal(sqlMutates("SELECT E'it\\'s DELETE'"), false);
   assert.equal(sqlMutates("EXPLAIN SELECT 1; CREATE INDEX i ON posts(title);"), true);
 });
 test("every example's mutates flag matches its SQL", () => {

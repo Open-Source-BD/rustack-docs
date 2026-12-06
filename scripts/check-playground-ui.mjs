@@ -124,7 +124,7 @@ function smallChecks(viewport) {
         assert(text.startsWith("SELECT t.name, count(*) AS posts"), `editor holds "${text.slice(0, 40)}"`);
         // The auto-run's row count lands on the Results tab label.
         await page.waitForFunction(
-          () => /^Results\s*\d+$/.test(document.querySelector('main [role="tablist"][aria-label="Query Playground"] [aria-controls="pg-output"]')?.textContent.trim() ?? ""),
+          () => /^Results\s*\d+.*rows?$/.test(document.querySelector('main [role="tablist"][aria-label="Query Playground"] [aria-controls="pg-output"]')?.textContent.trim() ?? ""),
           { timeout: 10_000 },
         );
         await noSideScroll(page, "after the sheet");
@@ -140,6 +140,24 @@ function smallChecks(viewport) {
         const tab = await selectedMobileTab(page);
         assert(tab?.startsWith("Results"), `selected tab is ${tab}`);
         await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
+      },
+    },
+    {
+      name: `${size}: Mod-Enter in the editor shows Results and focus lands in the output, not <body>`,
+      viewport,
+      async run(page) {
+        await open(page, { hash: "#example=insert" });
+        await page.click("#pg-sql-pane .cm-content");
+        const mod = (await page.evaluate(() => /Mac|iPhone|iPad/.test(navigator.platform))) ? "Meta" : "Control";
+        await page.keyboard.down(mod);
+        await page.keyboard.press("Enter");
+        await page.keyboard.up(mod);
+        await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
+        const where = await page.evaluate(() => {
+          const a = document.activeElement;
+          return a === document.body ? "body" : a?.closest("[data-pg-output]") ? "output" : (a?.tagName ?? "none");
+        });
+        assert(where === "output", `focus is on ${where}`);
       },
     },
     {
@@ -235,10 +253,11 @@ const CHECKS = [
     },
   },
   {
-    name: "1440x900: Run renders a results table",
+    name: "1440x900: Run renders a results table (only after Run, on a non-auto-run example)",
     viewport: { width: 1440, height: 900 },
     async run(page) {
-      await open(page);
+      await open(page, { hash: "#example=insert" });
+      assert(!(await hasResultsTable(page)), "a results table showed before Run");
       await page.click('main button[aria-keyshortcuts~="Control+Enter"]');
       await page.waitForSelector("[data-pg-output] table", { timeout: 15_000 });
     },
@@ -309,7 +328,7 @@ const CHECKS = [
       assert(early, "the database was already ready; the race was not exercised");
       await waitReady(page);
       await sleep(2_000);
-      const current = await page.evaluate(() => document.querySelector('#pg-examples-list button[aria-current="true"]')?.textContent);
+      const current = await page.evaluate(() => document.querySelector('#pg-examples-list button[aria-current="true"] .flex-1')?.textContent);
       assert(current === "Insert and return the row", `selected example is ${current}`);
       assert(!(await hasResultsTable(page)), "insert (or the first example) ran and rendered a table");
     },

@@ -57,7 +57,7 @@ export function ExampleList({
         </IconButton>
       </div>
       <div id={LIST_ID} className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pt-2 pb-6 @max-[6rem]:hidden">
-        <ExampleGroups idPrefix="pg-examples" locale={locale} examples={examples} categories={categories} current={current} visited={visited} onChoose={onChoose} />
+        <ExampleGroups idPrefix="pg-examples" visitedLabel={d.visited} locale={locale} examples={examples} categories={categories} current={current} visited={visited} onChoose={onChoose} />
       </div>
     </nav>
   );
@@ -70,6 +70,7 @@ export function ExampleList({
  */
 export function ExampleGroups({
   idPrefix,
+  visitedLabel,
   locale,
   examples,
   categories,
@@ -78,6 +79,7 @@ export function ExampleGroups({
   onChoose,
 }: {
   idPrefix: string;
+  visitedLabel: string;
   locale: Locale;
   examples: ExampleView[];
   categories: { id: Category; title: Record<Locale, string> }[];
@@ -103,7 +105,8 @@ export function ExampleGroups({
             <h2>
               <button
                 type="button"
-                onClick={() => toggleGroup(c.id)}
+                // The group holding the current example always stays open, so folding it would only hide state.
+                onClick={() => !items.some((e) => e.id === current) && toggleGroup(c.id)}
                 aria-expanded={open}
                 aria-controls={groupId}
                 className="state-layer focus-ring flex w-full items-center gap-2 rounded-pill px-3 py-1 text-start text-label-medium font-semibold text-on-surface-variant [--ex-control-height:2rem]"
@@ -131,6 +134,7 @@ export function ExampleGroups({
                         {visited.has(e.id) && <CheckIcon weight="bold" className="size-3.5 text-primary" />}
                       </span>
                       <span className="min-w-0 flex-1">{e.title[locale]}</span>
+                      {visited.has(e.id) && <span className="sr-only">{visitedLabel}</span>}
                     </button>
                   </li>
                 );

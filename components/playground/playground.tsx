@@ -98,6 +98,7 @@ export function Playground({
   const [codeTab, setCodeTab] = React.useState<"sql" | "seaorm">("sql");
   const [outputTab, setOutputTab] = React.useState<"results" | "messages">("results");
   // Below `lg` one panel shows at a time.
+  const outputRef = React.useRef<HTMLElement>(null);
   const [mobileTab, setMobileTab] = React.useState<"code" | "results" | "schema">("code");
   const [notice, setNotice] = React.useState("");
   const editor = React.useRef<SqlEditorHandle>(null);
@@ -209,7 +210,10 @@ export function Playground({
 
   /** Run pressed (button or shortcut): below `lg` show where the result lands. */
   const runNow = () => {
-    setMobileTab("results");
+    // Switching tabs hides the focused editor; hand focus to the output so it does not fall to <body>.
+    flushSync(() => setMobileTab("results"));
+    const active = document.activeElement;
+    if (!active || active === document.body || !active.checkVisibility()) outputRef.current?.focus({ preventScroll: true });
     void execute();
   };
 
@@ -463,7 +467,8 @@ export function Playground({
               {runRows !== undefined && (
                 <>
                   {" "}
-                  <span className="ms-1 rounded-pill bg-secondary-container px-1.5 py-0.5 text-label-small text-on-secondary-container tabular-nums">{runRows}</span>
+                  <span aria-hidden="true" className="ms-1 rounded-pill bg-secondary-container px-1.5 py-0.5 text-label-small text-on-secondary-container tabular-nums">{runRows}</span>
+                  <span className="sr-only">{`${runRows} ${d.rows}`}</span>
                 </>
               )}
             </Tab>
@@ -554,10 +559,12 @@ export function Playground({
           id="pg-output"
           aria-label={d.results}
           data-pg-output
+          ref={outputRef}
+          tabIndex={-1}
           className={cn("flex min-h-64 flex-col max-lg:grow lg:min-h-0 lg:flex-1", mobileTab !== "results" && "max-lg:hidden")}
         >
           <Tabs value={outputTab} onValueChange={(v) => setOutputTab(v as "results" | "messages")} className="flex min-h-0 flex-1 flex-col">
-            <TabsList aria-label={d.results} variant="secondary" scrollable>
+            <TabsList aria-label={d.output} variant="secondary" scrollable>
               <Tab value="results">{d.results}</Tab>
               <Tab value="messages">{d.messages}</Tab>
             </TabsList>
