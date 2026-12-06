@@ -116,3 +116,17 @@ Mobile, median of 3 runs, 2026-12-06.
 | /bn/docs/tutorial/crud/ | 39.7 | 760.3 | 243.5 | 17.6 | 100 | 0.91 | 62 | 0.000 | 530.2 |
 
 **Lazy mobile nav (Task 9) — decision: kept.** `mobile-nav.tsx` keeps only the menu `IconButton` (same classes and `aria-haspopup`/`aria-expanded`; Base UI's generated `id` and `data-base-ui-click-trigger` are gone, which changes nothing visible: header screenshots at 1280/375 px, light/dark, are pixel-identical to HEAD). The Base UI Dialog drawer and its `Sidebar` copy moved to `mobile-nav-drawer.tsx`, loaded with `next/dynamic(..., { ssr: false })` on first open and preloaded on `pointerenter`/`focus`. With search also lazy, nothing on docs pages imports Base UI Dialog up front any more, so this step is the bigger one: docs JS gz 252.3 → 243.5 KB (−8.8; −12.4 vs HEAD), home 251.9 → 241.5. LCP unchanged (0.90–0.91 s), CLS unchanged. The bn row's TBT median of 62 ms is noise: five more Lighthouse runs of `/bn/docs/tutorial/crud/` on the same build gave 38, 15, 14, 12, 64 ms (median 15), LCP 0.91 s. Both lazy dialogs mount at the moment they open, and Base UI skips the enter transition for a popup that mounts open, so `use-enter-transition.ts` holds `open` back one frame (verified: `data-starting-style` now appears on first open of both).
+
+## server sidebar retry
+
+Mobile, median of 3 runs, 2026-12-06.
+
+| Page | HTML gz (KB) | JS raw (KB) | JS gz (KB) | CSS gz (KB) | Score | LCP (s) | TBT (ms) | CLS | Transfer (KB) |
+|---|---|---|---|---|---|---|---|---|---|
+| /en/ | 17.6 | 756.9 | 241.5 | 17.6 | 100 | 0.91 | 48 | 0.000 | 557.2 |
+| /en/docs/axum/routing/ | 24.1 | 755.9 | 242.0 | 17.6 | 100 | 0.91 | 14 | 0.008 | 397.5 |
+| /bn/docs/tutorial/crud/ | 40.9 | 755.9 | 242.0 | 17.6 | 100 | 0.91 | 34 | 0.000 | 532.1 |
+
+**Server sidebar retry (Task 9) — decision: reverted.** With the drawer lazy, `Sidebar` was made hook-free (server component in the docs layout; still a client component inside the lazy drawer chunk) with a small client `SidebarLink` doing the `usePathname` active check. This time JS does drop, because `lib/nav` + the sidebar list now leave the initial bundle (they stay only in the drawer chunk): docs JS gz 243.5 → 242.0 KB (−1.5). But the same content moves into the HTML as server markup + RSC payload: HTML gz 22.5 → 24.1 (en, +1.6) and 39.7 → 40.9 (bn, +1.2), and Lighthouse transfer goes up (+1.8 KB en, +1.9 KB bn). LCP 0.90/0.91 → 0.91/0.91 s, TBT unchanged within noise. Net bytes per docs page are flat to slightly worse, and the added bytes are in the render-blocking HTML instead of async JS, so the change does not buy anything. Reverted; `Sidebar` stays a client component.
+
+**Language menu (Task 9) — no change.** `LangSwitch` is not a menu: with two locales it is a single `next/link` to the same page in the other language, using `usePathname` (both already in the shared runtime) and the `TranslateIcon` from `/ssr`. There is no heavy part to split out (the component itself is a few hundred bytes), and the link must be in the initial HTML for crawlers and no-JS users, so lazy loading it would add a request and save nothing. Left as is.
