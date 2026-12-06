@@ -22,6 +22,7 @@ check: install ## Lint, typecheck and verify playground + schema designer code
 	npm run typecheck
 	npm run verify:playground
 	npm run verify:schema-designer
+	npm test
 
 env: ## Create .env from .env.example with a random JWT_SECRET (if missing)
 	@if [ ! -f .env ]; then \

@@ -28,6 +28,7 @@ fi
 
 if [[ "${SKIP_BUILD:-}" != 1 ]]; then
   npm ci --no-audit --no-fund
+  # .env may set NEXT_PUBLIC_SITE_URL (https://your-domain) to make the build indexable.
   npm run build
 fi
 [[ -f out/index.html ]] || { echo "out/ is missing: run npm run build" >&2; exit 1; }

@@ -12,7 +12,8 @@
     "lint": "eslint",
     "typecheck": "next typegen && tsc --noEmit",
     "verify:playground": "node --no-warnings scripts/verify-playground.mts",
-    "verify:schema-designer": "node --no-warnings scripts/verify-schema-designer.mts"
+    "verify:schema-designer": "node --no-warnings scripts/verify-schema-designer.mts",
+    "test": "node --no-warnings --test \"tests/**/*.test.mts\""
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

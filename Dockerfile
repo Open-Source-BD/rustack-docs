@@ -14,6 +14,8 @@ RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 
 # Build: generates app/scheme.css, copies PGlite, exports to out/ and indexes Pagefind.
 COPY . .
+ARG NEXT_PUBLIC_SITE_URL
+ENV NEXT_PUBLIC_SITE_URL=$NEXT_PUBLIC_SITE_URL
 RUN npm run build
 
 # ---- Runtime stage -------------------------------------------------------

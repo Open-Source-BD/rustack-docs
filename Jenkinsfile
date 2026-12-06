@@ -7,6 +7,7 @@ pipeline {
     NEXT_TELEMETRY_DISABLED = '1'
     DEPLOY_HOST = 'deploy@docs-1'            // change me
     DEPLOY_PATH = '/var/www/rustack-docs'
+    NEXT_PUBLIC_SITE_URL = ''  // set to https://your-domain to make the build indexable
   }
   stages {
     stage('Install')  { steps { sh 'npm ci --no-audit --no-fund' } }

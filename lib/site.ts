@@ -2,7 +2,10 @@
 export const site = {
   name: "Rustack Docs",
   shortName: "Rustack",
-  url: "https://docs.rustack.dev",
+  /** Resolved once in next.config.ts (see lib/site-url.ts) and inlined via `env`. */
+  url: process.env.SITE_URL ?? "http://localhost:3000",
+  /** False on previews and when no public URL is configured: pages get noindex. */
+  indexable: process.env.SITE_INDEXABLE === "1",
   repo: "https://github.com/your-org/rustack-docs",
   /** Used for "Edit this page" links. */
   editBase: "https://github.com/your-org/rustack-docs/edit/main/content",
