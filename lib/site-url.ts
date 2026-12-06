@@ -23,6 +23,6 @@ export function resolveSiteUrl(env: SiteEnv): { url: string; source: SiteUrlSour
 export function isIndexable(env: SiteEnv): boolean {
   const { source } = resolveSiteUrl(env);
   if (source === "fallback") return false;
-  if (source === "vercel" && env.VERCEL_ENV !== undefined && env.VERCEL_ENV !== "production") return false;
+  if (env.VERCEL_ENV !== undefined && env.VERCEL_ENV !== "production") return false;
   return true;
 }

@@ -31,3 +31,9 @@ test("explicit URL wins and is normalized", () => {
 test("blank explicit URL is treated as unset", () => {
   assert.equal(resolveSiteUrl({ NEXT_PUBLIC_SITE_URL: "  " }).source, "fallback");
 });
+
+test("explicit URL is still not indexable on a Vercel preview", () => {
+  const url = "https://docs.x.dev";
+  assert.equal(isIndexable({ NEXT_PUBLIC_SITE_URL: url, VERCEL_ENV: "preview" }), false);
+  assert.equal(isIndexable({ NEXT_PUBLIC_SITE_URL: url, VERCEL_ENV: "production" }), true);
+});
