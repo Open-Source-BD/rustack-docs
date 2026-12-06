@@ -3,6 +3,7 @@ import type { Metadata } from "next";
 import { Header } from "@/components/docs/header";
 import { DesignerLoader } from "@/components/schema-designer/designer-loader";
 import { t } from "@/lib/i18n";
+import { sdPanelPrefsScript } from "@/lib/schema-designer/workbench";
 import { pageMetadata } from "@/lib/seo";
 import { isLocale, type Locale } from "@/lib/site";
 
@@ -25,6 +26,8 @@ export default async function SchemaDesignerPage({ params }: PageProps<"/[lang]/
   return (
     <>
       <Header locale={locale} showMenu={false} />
+      {/* Stored rail and code drawer choices, applied before first paint (the workbench's CSS reads them). */}
+      <script dangerouslySetInnerHTML={{ __html: sdPanelPrefsScript }} />
       <main id="main" tabIndex={-1} className="outline-none">
         <DesignerLoader locale={locale} dict={t(locale)} />
       </main>

@@ -11,7 +11,8 @@ import type { Locale } from "@/lib/site";
  */
 const SchemaDesigner = dynamic(() => import("./designer").then((m) => m.SchemaDesigner), {
   ssr: false,
-  loading: () => <div className="grid h-[calc(100dvh-4rem)] place-items-center text-body-medium text-on-surface-variant">…</div>,
+  // Same height as the workbench, so nothing shifts when it arrives.
+  loading: () => <div className="grid h-[calc(100dvh-4rem-1px)] place-items-center text-body-medium text-on-surface-variant">…</div>,
 });
 
 export function DesignerLoader(props: { locale: Locale; dict: Dict }) {

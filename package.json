@@ -15,6 +15,7 @@
     "verify:schema-designer": "node --no-warnings scripts/verify-schema-designer.mts",
     "verify:seo": "node --no-warnings scripts/verify-seo.mts",
     "check:playground-ui": "node scripts/check-playground-ui.mjs",
+    "check:schema-designer-ui": "node scripts/check-schema-designer-ui.mjs",
     "test": "node --no-warnings --test \"tests/**/*.test.mts\""
   },
   "dependencies": {

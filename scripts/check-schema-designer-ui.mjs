@@ -1,0 +1,450 @@
+#!/usr/bin/env node
+// Usage: npm run build && node scripts/check-schema-designer-ui.mjs
+// Serves out/ on :4000 and runs layout/behaviour checks of /en/schema-designer/ in headless Chrome.
+// Prints PASS <name> / FAIL <name>: reason; exits 1 on any FAIL.
+// Chrome: CHROME_PATH, else the default macOS or Linux location.
+// SD_UI_SCREENSHOTS=<dir> also saves screenshots (sd-1440x900.png, sd-1280x720.png, sd-375x812-*.png, ...).
+// Add a check by appending { name, viewport, run(page, ctx) } to CHECKS; throw to fail.
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync } from "node:fs";
+import net from "node:net";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import puppeteer from "puppeteer-core";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const PORT = 4000;
+const ORIGIN = `http://localhost:${PORT}`;
+const URL_ = `${ORIGIN}/en/schema-designer/`;
+const PANELS_KEY = "rustack.schemaDesigner.panels";
+const SCHEMA_KEY = "rustack-schema-designer:v1";
+const SHOTS = process.env.SD_UI_SCREENSHOTS;
+
+const CHROME =
+  process.env.CHROME_PATH ??
+  ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome"].find((p) => existsSync(p));
+
+/* ---------------------------------------------------------------- helpers */
+
+function assert(cond, message) {
+  if (!cond) throw new Error(message);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Opens the designer and waits until React Flow has measured its table cards. */
+async function open(page) {
+  await page.goto(URL_, { waitUntil: "load" });
+  await page.waitForSelector("#sd-canvas .react-flow__node-table", { visible: true, timeout: 30_000 });
+}
+
+async function shot(page, name) {
+  if (!SHOTS) return;
+  mkdirSync(SHOTS, { recursive: true });
+  await sleep(400);
+  await page.screenshot({ path: join(SHOTS, `${name}.png`) });
+}
+
+/** Stores panel prefs before any page script runs. */
+const storePanels = (page, prefs) => page.evaluateOnNewDocument((key, value) => localStorage.setItem(key, value), PANELS_KEY, JSON.stringify(prefs));
+
+const TABLES_RAIL = 'nav[aria-labelledby="sd-tables-title"]';
+const INSPECTOR_RAIL = 'aside[aria-labelledby="sd-inspector"]';
+const TOGGLE = { [TABLES_RAIL]: 'button[aria-controls="sd-tables-list"]', [INSPECTOR_RAIL]: 'button[aria-controls="sd-inspector-body"]' };
+const HANDLE = '[role="separator"][aria-orientation="horizontal"]';
+const DRAWER = "section[data-sd-drawer]";
+
+const width = (page, sel) => page.evaluate((s) => document.querySelector(s).getBoundingClientRect().width, sel);
+const height = (page, sel) => page.evaluate((s) => document.querySelector(s).getBoundingClientRect().height, sel);
+const toggle = (page, rail) => page.click(`${rail} ${TOGGLE[rail]}`);
+const nodeCount = (page) => page.evaluate(() => document.querySelectorAll("#sd-canvas .react-flow__node-table").length);
+/** Height of the box holding the canvas and the drawer (what the drawer's limits are a share of). */
+const workbench = (page) => page.evaluate((s) => document.querySelector(s).parentElement.getBoundingClientRect().height, DRAWER);
+
+const noPageScroll = async (page) => {
+  const r = await page.evaluate(() => ({
+    sh: document.scrollingElement.scrollHeight,
+    ih: innerHeight,
+    sw: document.documentElement.scrollWidth,
+    iw: innerWidth,
+  }));
+  assert(r.sh <= r.ih, `scrollHeight ${r.sh} > innerHeight ${r.ih}`);
+  assert(r.sw <= r.iw, `scrollWidth ${r.sw} > innerWidth ${r.iw}`);
+};
+
+/** A tab of the small-screen Diagram | Tables | Code control. */
+const mobileTab = (label) => `::-p-xpath(//*[@role='tablist'][@aria-label='Schema Designer']/*[@role='tab'][normalize-space()='${label}'])`;
+const visible = (page, sel) => page.evaluate((s) => !!document.querySelector(s)?.checkVisibility(), sel);
+
+/* ----------------------------------------------------------------- checks */
+
+function railChecks(rail, name, open_) {
+  return [
+    {
+      name: `1440x900: the ${name} rail slides (width between 56 and ${open_} mid-way), then settles; and back`,
+      viewport: { width: 1440, height: 900 },
+      async run(page) {
+        await open(page);
+        assert(Math.round(await width(page, rail)) === open_, `open width ${await width(page, rail)}`);
+        await toggle(page, rail);
+        await sleep(100);
+        const mid = await width(page, rail);
+        assert(mid > 56 && mid < open_, `width 100ms after closing is ${mid}`);
+        await sleep(400);
+        assert(Math.round(await width(page, rail)) === 56, `closed width ${await width(page, rail)}`);
+        await toggle(page, rail);
+        await sleep(100);
+        const back = await width(page, rail);
+        assert(back > 56 && back < open_, `width 100ms after opening is ${back}`);
+        await sleep(400);
+        assert(Math.round(await width(page, rail)) === open_, `reopened width ${await width(page, rail)}`);
+      },
+    },
+    {
+      name: `1440x900: with reduced motion the ${name} rail width is final at once`,
+      viewport: { width: 1440, height: 900 },
+      async run(page) {
+        await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+        await open(page);
+        await toggle(page, rail);
+        const w = await page.evaluate((s) => new Promise((r) => requestAnimationFrame(() => r(document.querySelector(s).getBoundingClientRect().width))), rail);
+        assert(Math.round(w) === 56, `width right after closing is ${w}`);
+      },
+    },
+  ];
+}
+
+const CHECKS = [
+  ...[
+    { width: 1440, height: 900 },
+    { width: 1280, height: 720 },
+  ].map((viewport) => ({
+    name: `${viewport.width}x${viewport.height}: no page scroll (either way), header bar on one row`,
+    viewport,
+    async run(page) {
+      await open(page);
+      await shot(page, `sd-${viewport.width}x${viewport.height}`);
+      await noPageScroll(page);
+      const bar = await page.evaluate(() => document.querySelector("h1").closest("div.border-b").getBoundingClientRect().height);
+      assert(bar <= 60, `header bar is ${bar}px tall (wrapped?)`);
+    },
+  })),
+  {
+    name: "1440x900: canvas is at least half the viewport tall with the default drawer",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      const h = await height(page, "#sd-canvas");
+      assert(h >= 450, `canvas is ${h}px tall`);
+    },
+  },
+  ...railChecks(TABLES_RAIL, "Tables", 264),
+  ...railChecks(INSPECTOR_RAIL, "Inspector", 320),
+  {
+    name: "both rails closed: nothing inside them but their toggles is tabbable",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await storePanels(page, { tables: "closed", inspector: "closed" });
+      await open(page);
+      await page.waitForSelector("#sd-tables-list[inert]");
+      await page.waitForSelector("#sd-inspector-body[inert]");
+      await page.evaluate(() => document.activeElement?.blur());
+      const seen = new Set();
+      for (let i = 0; i < 60; i++) {
+        await page.keyboard.press("Tab");
+        const where = await page.evaluate((rails) => {
+          const a = document.activeElement;
+          for (const [sel, toggleSel] of rails) {
+            const rail = a?.closest(sel);
+            if (rail) return a.matches(toggleSel) ? `toggle ${sel}` : `inside ${sel}: ${a.outerHTML.slice(0, 80)}`;
+          }
+          return "outside";
+        }, Object.entries(TOGGLE));
+        assert(!where.startsWith("inside"), `Tab ${i + 1} focused ${where}`);
+        seen.add(where);
+      }
+      assert(seen.has(`toggle ${TABLES_RAIL}`) && seen.has(`toggle ${INSPECTOR_RAIL}`), `toggles focused: ${[...seen].join(", ")}`);
+    },
+  },
+  {
+    name: "both rails closed: 56px with their toggles inside and centred",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await storePanels(page, { tables: "closed", inspector: "closed" });
+      await open(page);
+      for (const rail of [TABLES_RAIL, INSPECTOR_RAIL]) {
+        const c = await page.evaluate(
+          (s, t) => {
+            const r = document.querySelector(s).getBoundingClientRect();
+            const b = document.querySelector(`${s} ${t}`).getBoundingClientRect();
+            return { w: r.width, inside: b.left >= r.left && b.right <= r.right, offset: b.left + b.width / 2 - (r.left + r.width / 2) };
+          },
+          rail,
+          TOGGLE[rail],
+        );
+        assert(Math.round(c.w) === 56 && c.inside && Math.abs(c.offset) <= 2, `${rail}: ${JSON.stringify(c)}`);
+      }
+      await shot(page, "sd-1440x900-rails-closed");
+    },
+  },
+  {
+    name: "stored rails closed: 56px at DOMContentLoaded, no width transition on load",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await storePanels(page, { tables: "closed", inspector: "closed" });
+      await page.evaluateOnNewDocument((sel) => {
+        // The designer renders on the client, so watch for the rail, then sample it at once and 50ms later.
+        new MutationObserver((_, obs) => {
+          const rail = document.querySelector(sel);
+          if (!rail) return;
+          obs.disconnect();
+          window.__first = rail.getBoundingClientRect().width;
+          window.__transitions = document.getAnimations().filter((a) => a.transitionProperty === "grid-template-columns").length;
+          setTimeout(() => (window.__at50 = rail.getBoundingClientRect().width), 50);
+        }).observe(document, { childList: true, subtree: true });
+      }, TABLES_RAIL);
+      await page.goto(URL_, { waitUntil: "load" });
+      await page.waitForFunction(() => typeof window.__at50 === "number", { timeout: 30_000 });
+      const r = await page.evaluate(() => ({
+        first: window.__first,
+        at50: window.__at50,
+        transitions: window.__transitions + document.getAnimations().filter((a) => a.transitionProperty === "grid-template-columns").length,
+      }));
+      assert(Math.round(r.first) === 56 && Math.round(r.at50) === 56, `widths ${r.first}, ${r.at50}`);
+      assert(r.transitions === 0, `${r.transitions} grid transitions ran on load`);
+    },
+  },
+  {
+    name: "drawer handle: ArrowUp grows by 24, Home/End clamp to 160 / 60%, height persists across reload",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+      await open(page);
+      const wb = await workbench(page);
+      const start = await height(page, DRAWER);
+      assert(Math.abs(start - wb * 0.4) <= 1, `default drawer ${start}, 40% of ${wb} is ${wb * 0.4}`);
+      await page.focus(HANDLE);
+      await page.keyboard.press("ArrowUp");
+      const up = await height(page, DRAWER);
+      assert(Math.abs(up - (Math.round(start) + 24)) <= 1, `after ArrowUp ${up}, expected ${Math.round(start) + 24}`);
+      const now = await page.$eval(HANDLE, (h) => Number(h.getAttribute("aria-valuenow")));
+      assert(Math.abs(now - up) <= 1, `aria-valuenow ${now} vs height ${up}`);
+      await page.keyboard.press("Home");
+      assert(Math.round(await height(page, DRAWER)) === 160, `after Home ${await height(page, DRAWER)}`);
+      await page.keyboard.press("End");
+      const max = Math.round(wb * 0.6);
+      assert(Math.abs((await height(page, DRAWER)) - max) <= 1, `after End ${await height(page, DRAWER)}, expected ${max}`);
+      await page.keyboard.press("ArrowDown");
+      const chosen = await height(page, DRAWER);
+      await open(page);
+      const after = await height(page, DRAWER);
+      assert(Math.abs(after - chosen) <= 1, `after reload ${after}, before ${chosen}`);
+    },
+  },
+  {
+    name: "drawer: dragging the handle resizes it",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      const before = await height(page, DRAWER);
+      const box = await (await page.$(HANDLE)).boundingBox();
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x, y - 60, { steps: 6 });
+      await page.mouse.up();
+      const after = await height(page, DRAWER);
+      assert(Math.abs(after - (before + 60)) <= 3, `before ${before}, after ${after}`);
+    },
+  },
+  {
+    name: "drawer: collapse to 48px (body not tabbable), state persists, expand again",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      await page.click(`${DRAWER} button[aria-controls="sd-output-body"]`);
+      await sleep(350);
+      assert(Math.round(await height(page, DRAWER)) === 48, `collapsed height ${await height(page, DRAWER)}`);
+      assert(await page.$eval("#sd-output-body", (b) => b.inert), "collapsed body is not inert");
+      await open(page);
+      assert(Math.round(await height(page, DRAWER)) === 48, `collapsed after reload ${await height(page, DRAWER)}`);
+      await page.click(`${DRAWER} button[aria-controls="sd-output-body"]`);
+      await sleep(350);
+      assert((await height(page, DRAWER)) > 160, `expanded height ${await height(page, DRAWER)}`);
+    },
+  },
+  {
+    name: "a schema saved under the existing key before load still renders its tables",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      const schema = {
+        version: 1,
+        tables: [
+          { id: "t_a", name: "authors", x: 0, y: 0, columns: [{ id: "c_a_id", name: "id", type: "integer", pk: true, identity: true, nullable: false, unique: false, default: "" }] },
+          { id: "t_b", name: "books", x: 400, y: 0, columns: [{ id: "c_b_id", name: "id", type: "integer", pk: true, identity: true, nullable: false, unique: false, default: "" }] },
+        ],
+        relations: [],
+      };
+      await page.evaluateOnNewDocument((key, value) => localStorage.setItem(key, value), SCHEMA_KEY, JSON.stringify(schema));
+      await open(page);
+      const names = await page.evaluate(() => [...document.querySelectorAll('#sd-tables-list button[aria-current], #sd-tables-list li button')].map((b) => b.textContent));
+      assert((await nodeCount(page)) === 2, `${await nodeCount(page)} table cards`);
+      assert(names.some((n) => n.startsWith("authors")) && names.some((n) => n.startsWith("books")), `rail lists ${names.join(", ")}`);
+    },
+  },
+  {
+    name: "clicking a table in the rail selects it and centres it on the canvas",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+      await open(page);
+      const button = await page.$("::-p-xpath(//*[@id='sd-tables-list']//li/button[starts-with(normalize-space(), 'tags')])");
+      await button.click();
+      await sleep(200);
+      const r = await page.evaluate(() => {
+        const node = document.querySelector('#sd-canvas .react-flow__node-table.selected');
+        const c = document.getElementById("sd-canvas").getBoundingClientRect();
+        const n = node?.getBoundingClientRect();
+        return {
+          name: node?.textContent,
+          current: document.querySelector("#sd-tables-list button[aria-current=true]")?.textContent,
+          dx: n ? n.left + n.width / 2 - (c.left + c.width / 2) : NaN,
+          dy: n ? n.top + n.height / 2 - (c.top + c.height / 2) : NaN,
+        };
+      });
+      assert(r.name?.includes("tags") && r.current?.startsWith("tags"), `selected ${r.name}, current ${r.current}`);
+      assert(Math.abs(r.dx) < 8 && Math.abs(r.dy) < 8, `node centre is off by ${r.dx}, ${r.dy}`);
+    },
+  },
+  {
+    name: "Templates menu loads a template (table count changes)",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      const before = await nodeCount(page);
+      page.on("dialog", (d) => void d.accept());
+      await page.click("::-p-xpath(//*[@role='toolbar']//button[normalize-space()='Templates'])");
+      const item = await page.waitForSelector("::-p-xpath(//*[@role='menuitem'][contains(., 'E-commerce')])", { visible: true });
+      await shot(page, "sd-1440x900-templates-menu");
+      await item.click();
+      await page.waitForFunction((n) => document.querySelectorAll("#sd-canvas .react-flow__node-table").length !== n, { timeout: 5_000 }, before);
+    },
+  },
+  {
+    name: "More menu holds Import JSON (opens a file picker) and Export JSON",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      await page.click('[role="toolbar"] button[aria-label="More actions"]');
+      await page.waitForSelector("::-p-xpath(//*[@role='menuitem'][normalize-space()='Export JSON'])", { visible: true });
+      const importItem = await page.waitForSelector("::-p-xpath(//*[@role='menuitem'][normalize-space()='Import JSON'])", { visible: true });
+      const [chooser] = await Promise.all([page.waitForFileChooser({ timeout: 5_000 }), importItem.click()]);
+      assert(chooser, "no file chooser");
+      await chooser.cancel();
+    },
+  },
+  {
+    name: "1440x900 light mode renders (screenshot)",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "light" }]);
+      await open(page);
+      const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+      assert(bg !== "rgb(0, 0, 0)", `body background ${bg}`);
+      await shot(page, "sd-1440x900-light");
+    },
+  },
+  {
+    name: "375x812: Diagram / Tables / Code tabs switch panels, no sideways scroll",
+    viewport: { width: 375, height: 812, isMobile: true, hasTouch: true },
+    async run(page) {
+      await open(page);
+      await noPageScroll(page);
+      const bar = await height(page, '[role="toolbar"]');
+      assert(bar <= 44, `toolbar is ${bar}px tall (wrapped?)`);
+      assert(await visible(page, "#sd-canvas"), "canvas hidden on Diagram");
+      assert(!(await visible(page, "#sd-code")), "code shown on Diagram");
+      const canvas = await height(page, "#sd-canvas");
+      assert(canvas >= 812 * 0.5, `canvas is only ${canvas}px tall`);
+      await shot(page, "sd-375x812-diagram");
+      await page.click(mobileTab("Tables"));
+      await page.waitForSelector("#sd-tables-panel", { visible: true });
+      assert(!(await visible(page, "#sd-canvas")), "canvas shown on Tables");
+      await noPageScroll(page);
+      await shot(page, "sd-375x812-tables");
+      await page.click(mobileTab("Code"));
+      await page.waitForSelector("#sd-code .cm-content", { visible: true });
+      assert(!(await visible(page, "#sd-tables-panel")), "tables shown on Code");
+      await noPageScroll(page);
+      await shot(page, "sd-375x812-code");
+      await page.click(mobileTab("Diagram"));
+      await page.waitForSelector("#sd-canvas .react-flow__node-table", { visible: true });
+      await noPageScroll(page);
+    },
+  },
+];
+
+/* ------------------------------------------------------------------- main */
+
+assert(CHROME, "Chrome not found; set CHROME_PATH");
+assert(existsSync(join(ROOT, "out/en/schema-designer/index.html")), "out/ has no schema designer; run npm run build first");
+
+const portBusy = await new Promise((res) => {
+  const c = net.connect(PORT, "127.0.0.1");
+  c.on("connect", () => {
+    c.destroy();
+    res(true);
+  });
+  c.on("error", () => res(false));
+});
+if (portBusy) {
+  console.error(`Port ${PORT} is already in use; stop the other server and retry.`);
+  process.exit(1);
+}
+const server = spawn("npx", ["serve", "out", "-l", String(PORT)], { cwd: ROOT, stdio: "ignore", detached: true });
+const killServer = () => {
+  try {
+    process.kill(-server.pid, "SIGKILL");
+  } catch {}
+};
+process.on("exit", killServer);
+for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => process.exit(1));
+
+async function waitForServer() {
+  for (let i = 0; i < 60; i++) {
+    try {
+      if ((await fetch(`${ORIGIN}/en/`)).ok) return;
+    } catch {}
+    await sleep(500);
+  }
+  throw new Error("serve did not start");
+}
+
+let failed = 0;
+let passed = 0;
+const only = process.argv[2];
+const browser = await puppeteer.launch({ executablePath: CHROME, headless: true });
+try {
+  await waitForServer();
+  for (const check of CHECKS) {
+    if (only && !check.name.includes(only)) continue;
+    const ctx = await browser.createBrowserContext();
+    const page = await ctx.newPage();
+    await page.setViewport(check.viewport);
+    try {
+      await check.run(page, ctx);
+      passed++;
+      console.log(`PASS ${check.name}`);
+    } catch (e) {
+      failed++;
+      console.log(`FAIL ${check.name}: ${e.message}`);
+    } finally {
+      await ctx.close();
+    }
+  }
+} finally {
+  await browser.close();
+}
+console.log(`${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

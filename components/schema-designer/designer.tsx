@@ -1,7 +1,6 @@
 "use client";
 
 import * as React from "react";
-import Link from "next/link";
 import dagre from "@dagrejs/dagre";
 import {
   Background,
@@ -17,48 +16,29 @@ import {
   type Connection,
   type Edge,
   type EdgeChangeset,
+  type FitViewOptions,
   type NodeChangeset,
   useReactFlow,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import {
-  ArrowClockwiseIcon,
-  ArrowCounterClockwiseIcon,
-  CheckIcon,
-  CopyIcon,
-  DownloadSimpleIcon,
-  GraphIcon,
-  PlayIcon,
-  PlusIcon,
-  UploadSimpleIcon,
-} from "@phosphor-icons/react";
 
-import { Button } from "@/components/expressive/button";
-import { IconButton } from "@/components/expressive/icon-button";
 import { Tab, Tabs, TabsList } from "@/components/expressive/tabs";
-import { Tooltip, TooltipProvider } from "@/components/expressive/tooltip";
+import { TooltipProvider } from "@/components/expressive/tooltip";
+import { useNarrowScreen } from "@/components/playground/use-panels";
 import type { Dict } from "@/lib/i18n";
-import {
-  toEntities,
-  toMigration,
-  toSql,
-  validate,
-} from "@/lib/schema-designer/generate";
-import {
-  type Schema,
-  columnById,
-  isSchema,
-  newTable,
-  normalize,
-  tableById,
-  uid,
-} from "@/lib/schema-designer/model";
+import { toEntities, toMigration, toSql, validate } from "@/lib/schema-designer/generate";
+import { type Schema, columnById, isSchema, newTable, normalize, tableById, uid } from "@/lib/schema-designer/model";
 import { templates } from "@/lib/schema-designer/templates";
 import type { Locale } from "@/lib/site";
 import { cn } from "@/lib/expressive/utils";
-import { CodeView, type CodeLanguage } from "./code-view";
+import { CodeDrawer, downloadFile } from "./code-drawer";
 import { Inspector, type Selection } from "./inspector";
+import { InspectorRail } from "./inspector-rail";
 import { TableNode, type TableNodeType } from "./table-node";
+import { TablesList, TablesRail } from "./tables-rail";
+import { HeaderBar } from "./toolbar";
+import { useSdPanels } from "./use-sd-panels";
+
 
 const STORAGE_KEY = "rustack-schema-designer:v1";
 const nodeTypes = { table: TableNode };
@@ -83,25 +63,6 @@ function save(schema: Schema) {
   }
 }
 
-function downloadFile(name: string, text: string, type = "text/plain") {
-  const url = URL.createObjectURL(new Blob([text], { type }));
-  const a = Object.assign(document.createElement("a"), {
-    href: url,
-    download: name,
-  });
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function base64url(text: string) {
-  const bytes = new TextEncoder().encode(text);
-  let binary = "";
-  bytes.forEach((b) => (binary += String.fromCharCode(b)));
-  return btoa(binary)
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
-}
 
 /* ---------------------------------------------------------------- history */
 
@@ -235,9 +196,13 @@ function autoLayout(
   };
 }
 
+
 /* -------------------------------------------------------------- component */
 
-type OutputTab = "sql" | "migration" | "entities" | "json";
+/** An animation length, or 0 under prefers-reduced-motion. */
+const motionMs = (ms: number) => (matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : ms);
+
+type MobileTab = "diagram" | "tables" | "code";
 
 export function SchemaDesigner(props: { locale: Locale; dict: Dict }) {
   return (
@@ -254,27 +219,23 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
   const history = useSchemaHistory(() => loadSaved() ?? templates[0]!.schema());
   const { schema, update, replace, checkpoint } = history;
   const [selection, setSelection] = React.useState<Selection>(null);
-  const [tab, setTab] = React.useState<OutputTab>("sql");
-  const [entityFile, setEntityFile] = React.useState(0);
-  const [copied, setCopied] = React.useState(false);
   const [message, setMessage] = React.useState("");
   // Measured node sizes (React Flow reports them as "dimensions" changes); used for rendering and auto layout.
-  const [sizes, setSizes] = React.useState<
-    Record<string, { width: number; height: number }>
-  >({});
+  const [sizes, setSizes] = React.useState<Record<string, { width: number; height: number }>>({});
   const dragStart = React.useRef<Schema | null>(null);
-  const fileInput = React.useRef<HTMLInputElement>(null);
   const flow = useReactFlow();
+  const panels = useSdPanels();
+  // Below lg: one panel at a time (Diagram | Tables | Code); the rails and the drawer exist only from lg.
+  const narrow = useNarrowScreen();
+  const [mobileTab, setMobileTab] = React.useState<MobileTab>("diagram");
+  // On a phone, fit no smaller than 50% (the diagram then pans sideways) so the tables stay readable.
+  const fitOptions: FitViewOptions = narrow ? { padding: 0.15, minZoom: 0.5 } : { padding: 0.15 };
 
   // Autosave (an effect that only writes to an external system).
   React.useEffect(() => save(schema), [schema]);
 
   const issues = React.useMemo(() => validate(schema), [schema]);
-  const errorTables = React.useMemo(
-    () =>
-      new Set(issues.filter((i) => i.level === "error").map((i) => i.tableId)),
-    [issues],
-  );
+  const errorTables = React.useMemo(() => new Set(issues.filter((i) => i.level === "error").map((i) => i.tableId)), [issues]);
 
   /* ------------------------------------------------- nodes and edges */
 
@@ -294,8 +255,7 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
   const edges = React.useMemo<Edge[]>(
     () =>
       schema.relations.map((r) => {
-        const selected =
-          selection?.kind === "relation" && selection.id === r.id;
+        const selected = selection?.kind === "relation" && selection.id === r.id;
         const fc = columnById(tableById(schema, r.from.table), r.from.column);
         return {
           id: r.id,
@@ -319,40 +279,23 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
       for (const ch of changes) {
         if (ch.type === "dimensions" && ch.dimensions) {
           const dim = ch.dimensions;
-          setSizes((cur) =>
-            cur[ch.id]?.width === dim.width && cur[ch.id]?.height === dim.height
-              ? cur
-              : { ...cur, [ch.id]: dim },
-          );
+          setSizes((cur) => (cur[ch.id]?.width === dim.width && cur[ch.id]?.height === dim.height ? cur : { ...cur, [ch.id]: dim }));
         } else if (ch.type === "position" && ch.position) {
           const { x, y } = ch.position;
           if (ch.dragging && !dragStart.current) dragStart.current = schema;
-          replace((s) => ({
-            ...s,
-            tables: s.tables.map((t) => (t.id === ch.id ? { ...t, x, y } : t)),
-          }));
+          replace((s) => ({ ...s, tables: s.tables.map((t) => (t.id === ch.id ? { ...t, x, y } : t)) }));
           if (ch.dragging === false && dragStart.current) {
             checkpoint(dragStart.current);
             dragStart.current = null;
           }
-        } else if (
-          ch.type === "position" &&
-          ch.dragging === false &&
-          dragStart.current
-        ) {
+        } else if (ch.type === "position" && ch.dragging === false && dragStart.current) {
           checkpoint(dragStart.current);
           dragStart.current = null;
         } else if (ch.type === "select") {
           if (ch.selected) setSelection({ kind: "table", id: ch.id });
-          else
-            setSelection((cur) =>
-              cur?.kind === "table" && cur.id === ch.id ? null : cur,
-            );
+          else setSelection((cur) => (cur?.kind === "table" && cur.id === ch.id ? null : cur));
         } else if (ch.type === "remove") {
-          update((s) => ({
-            ...s,
-            tables: s.tables.filter((t) => t.id !== ch.id),
-          }));
+          update((s) => ({ ...s, tables: s.tables.filter((t) => t.id !== ch.id) }));
           setSelection(null);
         }
       }
@@ -365,15 +308,9 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
       for (const ch of changes) {
         if (ch.type === "select") {
           if (ch.selected) setSelection({ kind: "relation", id: ch.id });
-          else
-            setSelection((cur) =>
-              cur?.kind === "relation" && cur.id === ch.id ? null : cur,
-            );
+          else setSelection((cur) => (cur?.kind === "relation" && cur.id === ch.id ? null : cur));
         } else if (ch.type === "remove") {
-          update((s) => ({
-            ...s,
-            relations: s.relations.filter((r) => r.id !== ch.id),
-          }));
+          update((s) => ({ ...s, relations: s.relations.filter((r) => r.id !== ch.id) }));
           setSelection(null);
         }
       }
@@ -393,14 +330,7 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
         if (!fc || !tc) return s;
         const relations = s.relations.filter((r) => r.from.column !== fromCol); // one FK per column
         const tables = s.tables.map((t) =>
-          t.id === c.source
-            ? {
-                ...t,
-                columns: t.columns.map((col) =>
-                  col.id === fromCol ? { ...col, type: tc.type } : col,
-                ),
-              }
-            : t,
+          t.id === c.source ? { ...t, columns: t.columns.map((col) => (col.id === fromCol ? { ...col, type: tc.type } : col)) } : t,
         );
         return {
           ...s,
@@ -420,24 +350,19 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
     [update],
   );
 
-  /* ---------------------------------------------------------- toolbar */
+  /* ---------------------------------------------------------- actions */
+
+  const fitAll = (animated = true) =>
+    requestAnimationFrame(() => void flow.fitView({ ...fitOptions, duration: animated ? motionMs(300) : 0 }));
 
   const addTable = () => {
     const rect = document.getElementById("sd-canvas")?.getBoundingClientRect();
-    const center = rect
-      ? flow.screenToFlowPosition({
-          x: rect.left + rect.width / 2,
-          y: rect.top + rect.height / 2,
-        })
-      : { x: 0, y: 0 };
+    const center =
+      rect && rect.width > 0 ? flow.screenToFlowPosition({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }) : { x: 0, y: 0 };
     const names = new Set(schema.tables.map((t) => t.name));
     let n = schema.tables.length + 1;
     while (names.has(`table_${n}`)) n++;
-    const t = newTable(
-      `table_${n}`,
-      Math.round(center.x - 130),
-      Math.round(center.y - 60),
-    );
+    const t = newTable(`table_${n}`, Math.round(center.x - 130), Math.round(center.y - 60));
     update((s) => ({ ...s, tables: [...s.tables, t] }));
     setSelection({ kind: "table", id: t.id });
   };
@@ -448,12 +373,18 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
     if (schema.tables.length && !window.confirm(d.clearConfirm)) return;
     update(() => tpl.schema());
     setSelection(null);
-    requestAnimationFrame(() => flow.fitView({ padding: 0.15, duration: 300 }));
+    fitAll();
+  };
+
+  /** Selects a table and, on the desktop canvas, centres it (animated). */
+  const focusTable = (id: string) => {
+    setSelection({ kind: "table", id });
+    if (!narrow) void flow.fitView({ nodes: [{ id }], duration: motionMs(300), maxZoom: 1 });
   };
 
   const layout = () => {
     update((s) => autoLayout(s, sizes));
-    requestAnimationFrame(() => flow.fitView({ padding: 0.15, duration: 300 }));
+    fitAll();
   };
 
   const importJson = async (file: File) => {
@@ -462,21 +393,24 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
       if (!isSchema(parsed)) throw new Error("invalid");
       update(() => parsed);
       setSelection(null);
-      requestAnimationFrame(() => flow.fitView({ padding: 0.15 }));
+      setMessage("");
+      fitAll(false);
     } catch {
       setMessage(d.importFailed);
     }
+  };
+
+  const chooseMobileTab = (tab: MobileTab) => {
+    setMobileTab(tab);
+    // The canvas was display:none; fit it again once it has a size.
+    if (tab === "diagram") fitAll(false);
   };
 
   // Undo / redo shortcuts (ignored while typing in a field).
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "z") return;
-      if (
-        e.target instanceof HTMLElement &&
-        e.target.closest("input, textarea, select, [contenteditable]")
-      )
-        return;
+      if (e.target instanceof HTMLElement && e.target.closest("input, textarea, select, [contenteditable]")) return;
       e.preventDefault();
       if (e.shiftKey) history.redo();
       else history.undo();
@@ -490,290 +424,170 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
   const sql = React.useMemo(() => toSql(schema), [schema]);
   const migration = React.useMemo(() => toMigration(schema), [schema]);
   const entities = React.useMemo(() => toEntities(schema), [schema]);
-  const exported = React.useMemo(
-    () => JSON.stringify(schema, null, 2),
-    [schema],
-  );
-  const file = entities[Math.min(entityFile, entities.length - 1)];
-
-  const output: { code: string; language: CodeLanguage; filename: string } =
-    tab === "sql"
-      ? { code: sql, language: "sql", filename: "schema.sql" }
-      : tab === "migration"
-        ? {
-            code: migration,
-            language: "rust",
-            filename: "m20260101_000001_create_schema.rs",
-          }
-        : tab === "entities"
-          ? {
-              code: file?.content ?? "",
-              language: "rust",
-              filename: file?.path.split("/").pop() ?? "mod.rs",
-            }
-          : { code: exported, language: "json", filename: "schema.json" };
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(output.code);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      /* clipboard blocked */
-    }
-  };
-
+  const exported = React.useMemo(() => JSON.stringify(schema, null, 2), [schema]);
   const hasErrors = issues.some((i) => i.level === "error");
-  const toolbarButton =
-    "state-layer focus-ring inline-flex h-10 items-center gap-2 rounded-pill px-3 text-label-large text-on-surface [--ex-control-height:2.5rem] disabled:opacity-(--ex-disabled-content)";
+
+  /* ----------------------------------------------------------- layout */
+
+  const tablesList = (
+    <TablesList
+      schema={schema}
+      selectedTable={selection?.kind === "table" ? selection.id : undefined}
+      onSelectTable={focusTable}
+      onAddTable={addTable}
+      onLoadTemplate={loadTemplate}
+      locale={locale}
+      dict={dict}
+    />
+  );
+  const inspector = (
+    <Inspector schema={schema} selection={selection} issues={issues} locale={locale} dict={dict} update={update} select={setSelection} />
+  );
 
   return (
-    <div className="mx-auto grid max-w-[120rem] lg:h-[calc(100dvh-4rem)] lg:grid-cols-[minmax(0,1fr)_24rem]">
-      <div className="flex min-w-0 flex-col lg:min-h-0">
-        {/* Header + toolbar */}
-        <div className="flex flex-col gap-3 border-b border-outline-variant/60 px-4 py-4 sm:px-6">
-          <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-            <h1 className="text-headline-small font-semibold text-on-surface">
-              {d.title}
-            </h1>
-            <p className="text-label-medium text-on-surface-variant">
-              {d.saved}
-            </p>
-          </div>
-          <p className="max-w-4xl text-body-medium text-on-surface-variant">
-            {d.lead}
-          </p>
-          <div
-            role="toolbar"
-            aria-label={d.title}
-            className="flex flex-wrap items-center gap-1"
-          >
-            <Button icon={<PlusIcon />} onClick={addTable}>
-              {d.addTable}
-            </Button>
-            <label className="ms-2 flex items-center gap-2 text-label-large text-on-surface-variant">
-              {d.template}
-              <select
-                className="focus-ring h-10 rounded-pill border border-outline-variant bg-surface-container-lowest px-3 text-body-medium text-on-surface"
-                value=""
-                onChange={(e) => loadTemplate(e.target.value)}
-              >
-                <option value="" disabled>
-                  —
-                </option>
-                {templates.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.title[locale]}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button type="button" className={toolbarButton} onClick={layout}>
-              <GraphIcon aria-hidden="true" className="size-5" />
-              {d.autoLayout}
-            </button>
-            <Tooltip content={`${d.undo} (Ctrl+Z)`}>
-              <IconButton
-                aria-label={d.undo}
-                disabled={!history.canUndo}
-                onClick={history.undo}
-              >
-                <ArrowCounterClockwiseIcon />
-              </IconButton>
-            </Tooltip>
-            <Tooltip content={`${d.redo} (Ctrl+Shift+Z)`}>
-              <IconButton
-                aria-label={d.redo}
-                disabled={!history.canRedo}
-                onClick={history.redo}
-              >
-                <ArrowClockwiseIcon />
-              </IconButton>
-            </Tooltip>
-            <button
-              type="button"
-              className={toolbarButton}
-              onClick={() => fileInput.current?.click()}
+    <div
+      className={cn(
+        // Fills the viewport under the 64px header and its 1px bottom border; nothing scrolls the page.
+        "mx-auto flex h-[calc(100dvh-4rem-1px)] max-w-[120rem] flex-col overflow-hidden",
+        "lg:grid lg:grid-cols-[var(--sd-tables)_minmax(0,1fr)_var(--sd-inspector)] lg:grid-rows-1",
+        // Rail widths: CSS defaults (open), overridden by <html data-sd-*> (set before first paint).
+        "lg:[--sd-tables:16.5rem] lg:[[data-sd-tables=closed]_&]:[--sd-tables:3.5rem]",
+        "lg:[--sd-inspector:20rem] lg:[[data-sd-inspector=closed]_&]:[--sd-inspector:3.5rem]",
+        // The rails slide only after a toggle (<html data-sd-animate>), never on load.
+        "motion-safe:lg:[[data-sd-animate]_&]:[transition:grid-template-columns_260ms_cubic-bezier(.2,0,0,1)]",
+      )}
+    >
+      {!narrow && (
+        <TablesRail state={panels.tables} onToggle={() => panels.toggle("tables")} dict={dict}>
+          {tablesList}
+        </TablesRail>
+      )}
+
+      {/* Canvas column: a container, so the header bar's labels follow its width, not the window's. */}
+      <div className="@container flex min-h-0 min-w-0 flex-1 flex-col">
+        <HeaderBar
+          locale={locale}
+          dict={dict}
+          canUndo={history.canUndo}
+          canRedo={history.canRedo}
+          onUndo={history.undo}
+          onRedo={history.redo}
+          onAddTable={addTable}
+          onLoadTemplate={loadTemplate}
+          onAutoLayout={layout}
+          onImport={(f) => void importJson(f)}
+          onExport={() => downloadFile("schema.json", exported, "application/json")}
+        />
+
+        {narrow && (
+          <Tabs value={mobileTab} onValueChange={(v) => chooseMobileTab(v as MobileTab)} className="shrink-0 px-4 py-2">
+            <TabsList
+              aria-label={d.title}
+              // A pill track instead of the underline (as in the playground): the selected tab carries the colour.
+              className="grid grid-cols-3 gap-1 rounded-pill border-0 bg-surface-container-low p-1 [&>span[aria-hidden=true]]:hidden"
             >
-              <UploadSimpleIcon aria-hidden="true" className="size-5" />
-              {d.importJson}
-            </button>
-            <input
-              ref={fileInput}
-              type="file"
-              accept="application/json,.json"
-              className="sr-only"
-              tabIndex={-1}
-              aria-hidden="true"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) void importJson(f);
-                e.target.value = "";
-              }}
-            />
-            <button
-              type="button"
-              className={toolbarButton}
-              onClick={() =>
-                downloadFile("schema.json", exported, "application/json")
-              }
-            >
-              <DownloadSimpleIcon aria-hidden="true" className="size-5" />
-              {d.exportJson}
-            </button>
-          </div>
+              <Tab value="diagram" aria-controls="sd-canvas" className={SEGMENT}>
+                {d.diagram}
+              </Tab>
+              <Tab value="tables" aria-controls="sd-tables-panel" className={SEGMENT}>
+                {d.tables}
+              </Tab>
+              <Tab value="code" aria-controls="sd-code" className={SEGMENT}>
+                {d.code}
+              </Tab>
+            </TabsList>
+          </Tabs>
+        )}
+
+        {/* The workbench: canvas over the code drawer (the drawer's height is a share of this box). */}
+        <div className="relative flex min-h-0 flex-1 flex-col">
           <p
             role="status"
             aria-live="polite"
-            className={cn("text-body-small text-error", !message && "sr-only")}
+            className={cn(
+              "absolute start-1/2 top-3 z-20 max-w-[90%] -translate-x-1/2 rounded-pill bg-error-container px-4 py-1.5 text-body-small text-on-error-container shadow-elevation-1 rtl:translate-x-1/2",
+              !message && "sr-only",
+            )}
           >
             {message}
           </p>
-        </div>
 
-        {/* Canvas */}
-        <div
-          id="sd-canvas"
-          className="relative h-[60vh] min-h-96 lg:h-auto lg:min-h-0 lg:flex-1"
-          aria-label={d.canvas}
-          role="region"
-        >
-          <ReactFlow<TableNodeType, Edge>
-            nodes={nodes}
-            edges={edges}
-            nodeTypes={nodeTypes}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
-            onConnect={onConnect}
-            onPaneClick={() => setSelection(null)}
-            connectionMode={ConnectionMode.Strict}
-            connectionLineType={ConnectionLineType.SmoothStep}
-            deleteKeyCode={["Backspace", "Delete"]}
-            fitView
-            fitViewOptions={{ padding: 0.15 }}
-            minZoom={0.2}
-            proOptions={{ hideAttribution: false }}
-            className="sd-flow"
+          <div
+            id="sd-canvas"
+            className={cn("relative min-h-0 flex-1", narrow && mobileTab !== "diagram" && "hidden")}
+            aria-label={d.canvas}
+            role="region"
           >
-            <Background variant={BackgroundVariant.Dots} gap={20} size={1.5} />
-            <Controls showInteractive={false} />
-            <MiniMap pannable zoomable style={{ width: 160, height: 100 }} className="!hidden sm:!block" />
-            {schema.tables.length === 0 && (
-              <Panel
-                position="top-center"
-                className="max-w-sm rounded-shape-large bg-surface-container p-4 text-center text-body-medium text-on-surface-variant"
-              >
-                {d.noTables}
-              </Panel>
-            )}
-          </ReactFlow>
-        </div>
+            <ReactFlow<TableNodeType, Edge>
+              nodes={nodes}
+              edges={edges}
+              nodeTypes={nodeTypes}
+              onNodesChange={onNodesChange}
+              onEdgesChange={onEdgesChange}
+              onConnect={onConnect}
+              onPaneClick={() => setSelection(null)}
+              connectionMode={ConnectionMode.Strict}
+              connectionLineType={ConnectionLineType.SmoothStep}
+              deleteKeyCode={["Backspace", "Delete"]}
+              fitView
+              fitViewOptions={fitOptions}
+              minZoom={0.2}
+              proOptions={{ hideAttribution: false }}
+              className="sd-flow"
+            >
+              <Background variant={BackgroundVariant.Dots} gap={20} size={1.5} />
+              <Controls showInteractive={false} />
+              <MiniMap pannable zoomable style={{ width: 160, height: 100 }} className="!hidden sm:!block" />
+              {schema.tables.length === 0 && (
+                // The empty canvas carries the page's lead (the header bar only has room for an ⓘ).
+                <Panel position="top-center" className="max-w-md rounded-shape-large bg-surface-container p-4 text-center text-on-surface-variant">
+                  <p className="text-body-large text-on-surface">{d.noTables}</p>
+                  <p className="mt-2 text-body-medium">{d.lead}</p>
+                </Panel>
+              )}
+            </ReactFlow>
+          </div>
 
-        {/* Generated code */}
-        <section
-          aria-labelledby="sd-output"
-          className="flex h-[26rem] flex-col border-t border-outline-variant/60 lg:h-[38vh]"
-        >
-          <div className="flex flex-wrap items-center gap-2 px-4 pt-2 sm:px-6">
-            <h2 id="sd-output" className="sr-only">
-              {d.output}
-            </h2>
-            <div className="min-w-0 max-w-full">
-              <Tabs value={tab} onValueChange={(v) => setTab(v as OutputTab)}>
-                <TabsList aria-label={d.output} variant="secondary" scrollable>
-                  <Tab value="sql">{d.sql}</Tab>
-                  <Tab value="migration">{d.migration}</Tab>
-                  <Tab value="entities">{d.entities}</Tab>
-                  <Tab value="json">{d.json}</Tab>
-                </TabsList>
-              </Tabs>
+          {narrow && mobileTab === "tables" && (
+            <div id="sd-tables-panel" className="min-h-0 flex-1 overflow-y-auto px-4 pt-2 pb-8">
+              <h2 id="sd-tables-title" className="mb-1 px-3 text-title-small text-on-surface">
+                {d.tables}
+              </h2>
+              {tablesList}
+              <section aria-labelledby="sd-inspector" className="mt-5 border-t border-outline-variant/60 pt-4">
+                <h2 id="sd-inspector" className="mb-4 text-title-medium text-on-surface">
+                  {d.inspector}
+                </h2>
+                {inspector}
+              </section>
             </div>
-            <div className="ms-auto flex flex-wrap items-center gap-1">
-              {tab === "entities" && entities.length > 0 && (
-                <label className="flex items-center gap-2 text-label-medium text-on-surface-variant">
-                  {d.file}
-                  <select
-                    className="focus-ring h-9 rounded-shape-small border border-outline-variant bg-surface-container-lowest px-2 font-mono text-body-small text-on-surface"
-                    value={Math.min(entityFile, entities.length - 1)}
-                    onChange={(e) => setEntityFile(Number(e.target.value))}
-                  >
-                    {entities.map((f, i) => (
-                      <option key={f.path} value={i}>
-                        {f.path}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              <button type="button" className={toolbarButton} onClick={copy}>
-                {copied ? (
-                  <CheckIcon aria-hidden="true" className="size-5" />
-                ) : (
-                  <CopyIcon aria-hidden="true" className="size-5" />
-                )}
-                {copied ? d.copied : d.copy}
-              </button>
-              <button
-                type="button"
-                className={toolbarButton}
-                onClick={() => downloadFile(output.filename, output.code)}
-              >
-                <DownloadSimpleIcon aria-hidden="true" className="size-5" />
-                {d.download}
-              </button>
-              {tab === "sql" && (
-                <Link
-                  href={`/${locale}/playground/#empty=1&sql=${base64url(sql)}`}
-                  aria-disabled={hasErrors}
-                  className={cn(
-                    "state-layer focus-ring inline-flex h-10 items-center gap-2 rounded-pill bg-secondary-container px-4 text-label-large text-on-secondary-container [--ex-control-height:2.5rem]",
-                    hasErrors &&
-                      "pointer-events-none opacity-(--ex-disabled-content)",
-                  )}
-                >
-                  <PlayIcon
-                    aria-hidden="true"
-                    weight="fill"
-                    className="size-4"
-                  />
-                  {d.openInPlayground}
-                </Link>
-              )}
-            </div>
-          </div>
-          <div className="min-h-0 flex-1 p-3 sm:px-6">
-            <div className="h-full overflow-hidden rounded-shape-large ring-1 ring-outline-variant">
-              <CodeView
-                code={output.code}
-                language={output.language}
-                label={`${d.output}: ${output.filename}`}
-              />
-            </div>
-          </div>
-        </section>
+          )}
+
+          <CodeDrawer
+            id="sd-code"
+            locale={locale}
+            dict={dict}
+            sql={sql}
+            migration={migration}
+            entities={entities}
+            json={exported}
+            hasErrors={hasErrors}
+            collapsed={panels.drawerCollapsed}
+            onCollapsedChange={panels.setDrawerCollapsed}
+            mobile={narrow}
+            className={cn(narrow && mobileTab !== "code" && "hidden", narrow && "px-4 pb-4")}
+          />
+        </div>
       </div>
 
-      {/* Inspector */}
-      <aside
-        aria-labelledby="sd-inspector"
-        className="border-t border-outline-variant/60 px-4 py-5 lg:overflow-y-auto lg:border-s lg:border-t-0"
-      >
-        <h2
-          id="sd-inspector"
-          className="mb-4 text-title-medium text-on-surface"
-        >
-          {d.inspector}
-        </h2>
-        <Inspector
-          schema={schema}
-          selection={selection}
-          issues={issues}
-          locale={locale}
-          dict={dict}
-          update={update}
-          select={setSelection}
-        />
-      </aside>
+      {!narrow && (
+        <InspectorRail state={panels.inspector} onToggle={() => panels.toggle("inspector")} dict={dict}>
+          {inspector}
+        </InspectorRail>
+      )}
     </div>
   );
 }
+
+/** One segment of the small-screen Diagram | Tables | Code control: 36px, the selected one tonal. */
+const SEGMENT = "h-9 rounded-pill px-2 data-active:bg-secondary-container data-active:text-on-secondary-container";
