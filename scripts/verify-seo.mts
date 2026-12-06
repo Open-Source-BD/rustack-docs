@@ -88,6 +88,7 @@ for (const path of pages) {
         const url = metaContent(h, k);
         assert.ok(url, `missing ${k}`);
         assert.ok(url.startsWith(`${expectedUrl}/`), `${k} not under site URL: ${url}`);
+        assert.match(new URL(url).pathname, /\.png$/, `${k} must end in .png (hosts type by extension): ${url}`);
         const file = readFileSync(join(OUT, url.slice(expectedUrl.length + 1).split("?")[0]!));
         assert.deepEqual([...file.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47], `${k} is not a PNG`);
         assert.equal(file.readUInt32BE(16), 1200, `${k} width`);
@@ -201,6 +202,13 @@ for (const l of ["bn", "en"]) {
     },
   });
 }
+
+checks.push({
+  name: "no extensionless opengraph-image files",
+  run() {
+    for (const l of ["en", "bn"]) assert.ok(!existsSync(join(OUT, l, "opengraph-image")), `out/${l}/opengraph-image must not exist`);
+  },
+});
 
 let failed = 0;
 for (const { name, run } of checks) {

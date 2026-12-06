@@ -28,11 +28,11 @@ export function pageMetadata(opts: {
   description: string;
   pathFor: (l: Locale) => string;
   type: "website" | "article";
-  /** Site-relative path of a card image. Defaults to the locale's site card (`app/[lang]/opengraph-image`); set explicitly because a page-level `openGraph` replaces inherited file-based images. */
+  /** Site-relative path of a card image. Defaults to the locale's site card (`app/[lang]/og/[name]`, site.png); set explicitly because a page-level `openGraph` replaces inherited file-based images. */
   image?: string;
 }): Metadata {
   const { locale, title, absoluteTitle, description, pathFor, type } = opts;
-  const image = opts.image ?? `/${locale}/opengraph-image`;
+  const image = opts.image ?? `/${locale}/og/site.png`;
   const ogTitle = title === undefined ? site.name : absoluteTitle ? title : `${title} · ${site.name}`;
   return {
     ...(title === undefined ? {} : { title: absoluteTitle ? { absolute: title } : title }),
