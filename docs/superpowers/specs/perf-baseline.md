@@ -36,3 +36,15 @@ Phosphor markers appear in `05a5m7a3g6mcc.js` (the base-ui chunk above). The glo
 **Dev server (`npm run dev`, `/en/docs/axum/routing/`):** `.next` was warm, not cleared (it held the prior production build and an earlier `.next/dev` cache). Try 1 0.76 s, try 2 0.07 s, so this is a warm-cache figure, not a true cold start.
 
 **Where the slowness most likely is:** the docs and home pages are already fast on load (LCP ~0.9 s, TBT <40 ms), so the real costs are the 0.204 CLS from `#doc-body` on docs pages (drops score to 90) and the playground (3.6 s TBT, ~10 MB transfer); the shared ~256 KB gz JS baseline (react-dom + base-ui/search) is the next target.
+
+## CLS fix (metric-matched Inter fallback)
+
+Mobile, median of 3 runs, 2026-12-06.
+
+| Page | HTML gz (KB) | JS raw (KB) | JS gz (KB) | CSS gz (KB) | Score | LCP (s) | TBT (ms) | CLS | Transfer (KB) |
+|---|---|---|---|---|---|---|---|---|---|
+| /en/ | 17.5 | 801.6 | 256.2 | 17.6 | 100 | 0.91 | 37 | 0.000 | 557.3 |
+| /en/docs/axum/routing/ | 22.7 | 801.2 | 256.3 | 17.6 | 100 | 0.90 | 19 | 0.008 | 395.6 |
+| /bn/docs/tutorial/crud/ | 38.9 | 801.2 | 256.3 | 17.6 | 100 | 0.91 | 31 | 0.000 | 530.1 |
+
+**CLS fix (Task 8, step 0):** Lighthouse `layout-shifts` attributed the single 0.204 shift on `#doc-body` to "Web font loaded" (Inter + JetBrains Mono). While Inter loaded (`font-display: swap`), text rendered in the next family (`ui-sans-serif`), which is narrower, so the description and other text above the body wrapped onto fewer lines; when Inter arrived they re-wrapped and pushed `#doc-body` down. Fix: an `"Inter Fallback"` `@font-face` (`local("Arial")` with `size-adjust`/`ascent-override`/`descent-override` from Next's fallback calculator, limited to Inter's latin `unicode-range`) placed right after Inter in `--font-sans`. Once Inter loads it covers every character in that range, so the rendered page is unchanged. Docs CLS 0.204 → 0.008 (en) / 0.000 (bn); LCP, TBT and JS bytes unchanged. Kept. (HTML gz is ~0.5–0.8 KB higher than the baseline row because the baseline predates the SEO metadata/JSON-LD commits, not because of this change.)
