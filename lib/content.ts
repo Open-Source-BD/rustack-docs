@@ -5,6 +5,8 @@ import path from "node:path";
 import matter from "gray-matter";
 import { cache } from "react";
 
+import { resolveDocFile } from "./doc-file";
+import { gitLastModified } from "./git-dates";
 import { flatNav } from "./nav";
 import type { Level, Locale } from "./site";
 
@@ -26,7 +28,8 @@ export interface Doc {
   frontmatter: DocFrontmatter;
   body: string;
   readingMinutes: number;
-  updatedAt: string;
+  /** ISO date of the last git commit to the source file; undefined without git history. */
+  modifiedAt?: string;
 }
 
 function filePath(locale: Locale, slug: string) {
@@ -35,13 +38,9 @@ function filePath(locale: Locale, slug: string) {
 
 /** Read one page. Missing translations fall back to English. */
 export const getDoc = cache((locale: Locale, slug: string): Doc | null => {
-  let sourceLocale: Locale = locale;
-  let file = filePath(locale, slug);
-  if (!fs.existsSync(file)) {
-    sourceLocale = "en";
-    file = filePath("en", slug);
-    if (!fs.existsSync(file)) return null;
-  }
+  const resolved = resolveDocFile(CONTENT_DIR, locale, slug, fs.existsSync);
+  if (!resolved) return null;
+  const { file, sourceLocale } = resolved;
 
   const raw = fs.readFileSync(file, "utf8");
   const { data, content } = matter(raw);
@@ -56,7 +55,7 @@ export const getDoc = cache((locale: Locale, slug: string): Doc | null => {
     frontmatter: data as DocFrontmatter,
     body: content,
     readingMinutes: Math.max(1, Math.round(words / 200)),
-    updatedAt: fs.statSync(file).mtime.toISOString().slice(0, 10),
+    modifiedAt: gitLastModified(file),
   };
 });
 
