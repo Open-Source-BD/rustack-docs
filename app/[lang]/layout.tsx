@@ -15,6 +15,7 @@ export function generateMetadata(): Metadata {
   return {
     metadataBase: new URL(site.url),
     title: { default: site.name, template: `%s · ${site.name}` },
+    verification: { google: site.googleSiteVerification },
     icons: { icon: "/favicon.svg" },
   };
 }

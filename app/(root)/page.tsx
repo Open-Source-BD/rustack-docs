@@ -1,6 +1,12 @@
 import type { Metadata } from "next";
 
-export const metadata: Metadata = { title: "Rustack Docs", robots: { index: false } };
+import { site } from "@/lib/site";
+
+export const metadata: Metadata = {
+  title: "Rustack Docs",
+  robots: { index: false },
+  verification: { google: site.googleSiteVerification },
+};
 
 /**
  * Static export has no server-side redirects, so `/` picks a language in the

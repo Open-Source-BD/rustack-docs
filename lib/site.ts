@@ -6,6 +6,8 @@ export const site = {
   url: process.env.SITE_URL ?? "http://localhost:3000",
   /** False on previews and when no public URL is configured: pages get noindex. */
   indexable: process.env.SITE_INDEXABLE === "1",
+  /** Google Search Console "HTML tag" verification token (rendered as <meta name="google-site-verification">). */
+  googleSiteVerification: "QrvcpFEZBHSJo9VYuAhFIc6lXJ7mJQWvJfw07jAoVRA",
   repo: "https://github.com/your-org/rustack-docs",
   /** Used for "Edit this page" links. */
   editBase: "https://github.com/your-org/rustack-docs/edit/main/content",
