@@ -12,6 +12,10 @@ test("splitStatements", () => {
   assert.deepEqual(splitStatements("SELECT 1; -- done"), ["SELECT 1"]);
   assert.deepEqual(splitStatements("SELECT E'it\\'s; ok', 'a''b;c'; SELECT $tag$ ; $tag$"), ["SELECT E'it\\'s; ok', 'a''b;c'", "SELECT $tag$ ; $tag$"]);
   assert.deepEqual(splitStatements(""), []);
+  // Standard strings: a backslash is a plain character; only E-strings escape with it.
+  assert.deepEqual(splitStatements("SELECT 'a\\', 'b;c'; SELECT 'd'"), ["SELECT 'a\\', 'b;c'", "SELECT 'd'"]);
+  // Block comments nest in PostgreSQL.
+  assert.deepEqual(splitStatements("/* a /* b */ ; */ SELECT 1"), ["SELECT 1"]);
 });
 
 test("outcomes: per-statement affected rows from PGlite's running total", () => {

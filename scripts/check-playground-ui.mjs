@@ -1091,6 +1091,34 @@ const CHECKS = [
       assert(focused?.startsWith("Result 2"), `focused "${focused}"`);
     },
   },
+  {
+    name: "Reset database while Result 2 is selected leaves a tab and its panel showing",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: "#example=pagination" });
+      await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
+      await page.click("::-p-xpath(//*[@data-pg-output]//*[@role='tab'][starts-with(normalize-space(), 'Result 2')])");
+      await page.click("::-p-xpath(//main//button[normalize-space()='Reset database'])");
+      await sleep(300);
+      const r = await page.evaluate(() => ({
+        selected: document.querySelector('[data-pg-output] [role="tab"][aria-selected="true"]')?.textContent.trim(),
+        panel: [...document.querySelectorAll('[data-pg-output] [role="tabpanel"]')].some((p) => p.checkVisibility()),
+      }));
+      assert(r.selected && r.panel, `selected tab "${r.selected}", a panel visible: ${r.panel}`);
+    },
+  },
+  {
+    name: "small screens: the Results tab counts what the pill counts",
+    viewport: { width: 375, height: 812 },
+    async run(page) {
+      await open(page, { hash: "#example=pagination" });
+      await page.waitForFunction(() => document.querySelector('main [role="status"]')?.textContent.includes("results"), { timeout: 10_000 });
+      const label = await page.evaluate(
+        () => document.querySelector('main [role="tablist"][aria-label="Query Playground"] [aria-controls="pg-output"]')?.textContent ?? "",
+      );
+      assert(label.includes("· 2") && label.includes("2 results"), `Results tab reads "${label}"`);
+    },
+  },
 ];
 
 /* ------------------------------------------------------------------- main */

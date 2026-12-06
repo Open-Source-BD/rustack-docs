@@ -2,8 +2,20 @@
 
 import type { PgResult } from "../../components/playground/db";
 
-// Strings ('..', E'..', ".." identifiers), dollar quotes, comments, a statement end, whitespace, or any other run.
-const TOKEN_RE = /[eE]?'(?:[^'\\]|\\.|'')*'|"(?:[^"]|"")*"|\$(\w*)\$[\s\S]*?\$\1\$|--[^\n]*|\/\*[\s\S]*?\*\/|;|\s+|[^'"$;\s\-/]+|[\s\S]/g;
+// Strings ('..' where only '' escapes; E'..' where a backslash escapes too; ".." identifiers), dollar quotes,
+// line comments, a statement end, whitespace, or any other run. Block comments (which nest) are scanned by hand.
+const TOKEN_RE = /[eE]'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'|"(?:[^"]|"")*"|\$(\w*)\$[\s\S]*?\$\1\$|--[^\n]*|;|\s+|[^'"$;\s\-/]+|[\s\S]/y;
+
+/** The end of the block comment starting at `start` (PostgreSQL block comments nest), or the end of the text. */
+function blockCommentEnd(sql: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < sql.length - 1; i++) {
+    if (sql[i] === "/" && sql[i + 1] === "*") depth++, i++;
+    else if (sql[i] === "*" && sql[i + 1] === "/" && --depth === 0) return i + 2;
+    else if (sql[i] === "*" && sql[i + 1] === "/") i++;
+  }
+  return sql.length;
+}
 
 /**
  * The statements of a script, as one line each: comments removed, whitespace outside strings collapsed to one
@@ -17,11 +29,22 @@ export function splitStatements(sql: string): string[] {
     if (s) out.push(s);
     cur = "";
   };
-  for (const [tok] of sql.matchAll(TOKEN_RE)) {
+  const space = () => {
+    if (cur && !cur.endsWith(" ")) cur += " ";
+  };
+  let pos = 0;
+  while (pos < sql.length) {
+    if (sql.startsWith("/*", pos)) {
+      pos = blockCommentEnd(sql, pos);
+      space();
+      continue;
+    }
+    TOKEN_RE.lastIndex = pos;
+    const tok = TOKEN_RE.exec(sql)![0];
+    pos += tok.length;
     if (tok === ";") push();
-    else if (tok.startsWith("--") || tok.startsWith("/*") || /^\s+$/.test(tok)) {
-      if (cur && !cur.endsWith(" ")) cur += " ";
-    } else cur += tok;
+    else if (tok.startsWith("--") || /^\s+$/.test(tok)) space();
+    else cur += tok;
   }
   push();
   return out;

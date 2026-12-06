@@ -233,7 +233,11 @@ export function Playground({
   const shown = runOutcomes.filter((o) => o.kind !== "none");
   const statements = run.kind === "ok" ? splitStatements(run.sql) : [];
   const queryOf = (index: number) => (statements.length === runOutcomes.length ? `${statements[index - 1]};` : undefined);
-  const selected = /^r\d+$/.test(outputTab) ? shown[Number(outputTab.slice(1)) - 1] : undefined;
+  // The selected tab, if it still exists (Reset database or a new #sql link clears the run but not the choice);
+  // otherwise the first one, so a panel always shows.
+  const tabValues = [...(shown.length ? shown.map((_, i) => `r${i + 1}`) : ["results"]), "messages"];
+  const activeTab = tabValues.includes(outputTab) ? outputTab : tabValues[0]!;
+  const selected = /^r\d+$/.test(activeTab) ? shown[Number(activeTab.slice(1)) - 1] : undefined;
 
   // Each new result picks its tab: Messages for an error (its role="alert" announces it once) or a run with no
   // result sets, else the first result.
@@ -355,14 +359,12 @@ export function Playground({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Status pill: database stage, then the last run's rows and time (the last statement that returned rows, else rows affected).
+  // Status pill (and the small-screen Results tab): database stage, then the run's results or rows, and time.
   let runStatus: { kind: "ok" | "error"; text: string } | undefined;
-  let runRows: number | undefined;
+  let runCount: ReturnType<typeof pillCount> | undefined;
   if (run.kind === "error") runStatus = { kind: "error", text: d.failed };
   else if (run.kind === "ok") {
-    const last = [...runOutcomes].reverse();
-    runRows = last.find((o) => o.kind !== "none")?.rows ?? last.find((o) => o.affected !== undefined)?.affected ?? 0;
-    const count = pillCount(runOutcomes);
+    const count = (runCount = pillCount(runOutcomes));
     const ms = run.ms.toFixed(1);
     runStatus = {
       kind: "ok",
@@ -493,10 +495,12 @@ export function Playground({
             </Tab>
             <Tab value="results" aria-controls="pg-output" className={SEGMENT}>
               {d.results}
-              {runRows !== undefined && (
+              {runCount && (
                 <>
-                  <span aria-hidden="true" className="tabular-nums">{` · ${runRows}`}</span>
-                  <span className="sr-only">{` ${runRows} ${d.rows}`}</span>
+                  <span aria-hidden="true" className="tabular-nums">{` · ${runCount.n}`}</span>
+                  <span className="sr-only">
+                    {` ${runCount.kind === "results" ? d.resultsCount.replace("{n}", String(runCount.n)) : rowCount(runCount.n, dict)}`}
+                  </span>
                 </>
               )}
             </Tab>
@@ -511,7 +515,7 @@ export function Playground({
           id="pg-code"
           value={codeTab}
           onValueChange={(v) => setCodeTab(v as "sql" | "seaorm")}
-          className={cn("flex flex-col max-lg:grow lg:min-h-0 lg:basis-[40%]", mobileTab !== "code" && "max-lg:hidden")}
+          className={cn("flex flex-col max-lg:grow lg:min-h-40 lg:shrink lg:grow-2 lg:basis-0", mobileTab !== "code" && "max-lg:hidden")}
         >
           <TabsList aria-label={d.code} variant="secondary" className="max-lg:self-start max-lg:[&>[data-slot=tab]]:h-10 xl:hidden">
             <Tab value="sql" aria-controls="pg-sql-pane">
@@ -608,11 +612,11 @@ export function Playground({
           ref={outputRef}
           tabIndex={-1}
           className={cn(
-            "focus-ring flex min-h-64 flex-col overflow-hidden rounded-shape-large border border-outline-variant/60 outline-none max-lg:grow lg:min-h-0 lg:flex-1",
+            "focus-ring flex min-h-64 flex-col overflow-hidden rounded-shape-large border border-outline-variant/60 outline-none max-lg:grow lg:min-h-0 lg:shrink lg:grow-3 lg:basis-0",
             mobileTab !== "results" && "max-lg:hidden",
           )}
         >
-          <Tabs value={outputTab} onValueChange={(v) => setOutputTab(String(v))} className="flex min-h-0 flex-1 flex-col">
+          <Tabs value={activeTab} onValueChange={(v) => setOutputTab(String(v))} className="flex min-h-0 flex-1 flex-col">
             <div className="flex shrink-0 items-center border-b border-outline-variant/60 pe-1.5">
               <TabsList aria-label={d.output} variant="secondary" scrollable className="min-w-0 flex-1 border-b-0 px-2.5 [&>[data-slot=tab]]:h-11">
                 {shown.length ? (
@@ -620,7 +624,7 @@ export function Playground({
                     <Tab key={o.index} value={`r${i + 1}`}>
                       {shown.length > 1 ? d.resultN.replace("{n}", String(i + 1)) : d.result}
                       {o.kind !== "plan" && (
-                        <span className="rounded-pill bg-surface-container-high px-2 py-0.5 text-label-small text-on-surface-variant tabular-nums">
+                        <span className="ms-2 rounded-pill bg-surface-container-high px-2.5 py-0.5 text-label-small text-on-surface-variant tabular-nums">
                           {rowCount(o.rows, dict)}
                         </span>
                       )}
