@@ -12,7 +12,7 @@ import type { Locale } from "@/lib/site";
 // the menu button, or on open, so it stays out of the page's initial JS.
 const loadDrawer = () => import("./mobile-nav-drawer");
 const MobileNavDrawer = dynamic(() => loadDrawer().then((m) => m.MobileNavDrawer), { ssr: false });
-const preload = () => void loadDrawer();
+const preload = () => void loadDrawer().catch(() => {}); // a failed preload retries on open
 
 /** Below `lg` the sidebar becomes a modal drawer (focus-trapped, Esc to close). */
 export function MobileNav({ locale, labels }: { locale: Locale; labels: MobileNavLabels }) {

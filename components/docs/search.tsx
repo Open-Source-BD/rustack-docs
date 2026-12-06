@@ -11,7 +11,7 @@ import type { SearchLabels } from "./search-dialog";
 // hover/focus of the trigger, or on open, so it stays out of the page's initial JS.
 const loadDialog = () => import("./search-dialog");
 const SearchDialog = dynamic(() => loadDialog().then((m) => m.SearchDialog), { ssr: false });
-const preload = () => void loadDialog();
+const preload = () => void loadDialog().catch(() => {}); // a failed preload retries on open
 
 const noopSubscribe = () => () => {};
 
