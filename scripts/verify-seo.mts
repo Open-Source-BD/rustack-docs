@@ -210,6 +210,24 @@ checks.push({
   },
 });
 
+checks.push({
+  name: "llms.txt",
+  run() {
+    const txt = readOut("llms.txt");
+    const lines = txt.split("\n");
+    assert.equal(lines[0], "# Rustack Docs");
+    assert.ok(lines.includes("## English"), "missing ## English");
+    assert.ok(lines.includes("## বাংলা"), "missing ## বাংলা");
+    const links = lines.filter((l) => l.startsWith("- ["));
+    const docSlugs = flatNav.filter((i) => existsSync(join(import.meta.dirname, "..", "content", "en", `${i.slug}.mdx`)));
+    assert.equal(links.length, 2 * docSlugs.length);
+    for (const l of links) {
+      const url = /\]\(([^)]+)\)/.exec(l)?.[1];
+      assert.ok(url?.startsWith(`${expectedUrl}/`), `bad url in: ${l}`);
+    }
+  },
+});
+
 let failed = 0;
 for (const { name, run } of checks) {
   try {
