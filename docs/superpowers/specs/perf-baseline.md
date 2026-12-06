@@ -104,3 +104,15 @@ Mobile, median of 3 runs, 2026-12-06.
 | /bn/docs/tutorial/crud/ | 39.7 | 786.3 | 252.3 | 17.6 | 100 | 0.91 | 32 | 0.000 | 537.2 |
 
 **Lazy search (Task 9) — decision: kept.** `search.tsx` keeps only the trigger button (same markup), the `Ctrl/⌘+K` and `/` shortcut and the `isMac` label; the dialog, `TextField`, results and the Pagefind loader moved to `search-dialog.tsx`, loaded with `next/dynamic(..., { ssr: false })` on first open and preloaded on `pointerenter`/`focus` of the trigger. The new chunk (~7.6 KB gz) is not referenced by any page's HTML and is fetched only on hover/focus/open. Docs JS gz 255.9 → 252.3 KB (−3.6), home 256.2 → 251.9; LCP/TBT/CLS unchanged within noise (docs en 0.91 s / 16 ms, bn 0.91 s / 32 ms vs 0.91 s / 69 ms). The gain is small because Base UI Dialog itself is still pulled in by `mobile-nav`. Transfer is +7 KB on every page: that is Next's prefetch of other routes' chunks (e.g. the home route's chunks via the logo link), regrouped by the split; the search chunk is not among them. Also fixed a pre-existing bug found while verifying: closing search left focus on `<body>` (no `Dialog.Trigger` to return to); focus now returns to whatever had it before opening, else the trigger.
+
+## lazy mobile nav
+
+Mobile, median of 3 runs, 2026-12-06.
+
+| Page | HTML gz (KB) | JS raw (KB) | JS gz (KB) | CSS gz (KB) | Score | LCP (s) | TBT (ms) | CLS | Transfer (KB) |
+|---|---|---|---|---|---|---|---|---|---|
+| /en/ | 17.6 | 756.9 | 241.5 | 17.6 | 100 | 0.91 | 14 | 0.000 | 557.5 |
+| /en/docs/axum/routing/ | 22.5 | 760.3 | 243.5 | 17.6 | 100 | 0.90 | 14 | 0.008 | 395.7 |
+| /bn/docs/tutorial/crud/ | 39.7 | 760.3 | 243.5 | 17.6 | 100 | 0.91 | 62 | 0.000 | 530.2 |
+
+**Lazy mobile nav (Task 9) — decision: kept.** `mobile-nav.tsx` keeps only the menu `IconButton` (same classes and `aria-haspopup`/`aria-expanded`; Base UI's generated `id` and `data-base-ui-click-trigger` are gone, which changes nothing visible: header screenshots at 1280/375 px, light/dark, are pixel-identical to HEAD). The Base UI Dialog drawer and its `Sidebar` copy moved to `mobile-nav-drawer.tsx`, loaded with `next/dynamic(..., { ssr: false })` on first open and preloaded on `pointerenter`/`focus`. With search also lazy, nothing on docs pages imports Base UI Dialog up front any more, so this step is the bigger one: docs JS gz 252.3 → 243.5 KB (−8.8; −12.4 vs HEAD), home 251.9 → 241.5. LCP unchanged (0.90–0.91 s), CLS unchanged. The bn row's TBT median of 62 ms is noise: five more Lighthouse runs of `/bn/docs/tutorial/crud/` on the same build gave 38, 15, 14, 12, 64 ms (median 15), LCP 0.91 s. Both lazy dialogs mount at the moment they open, and Base UI skips the enter transition for a popup that mounts open, so `use-enter-transition.ts` holds `open` back one frame (verified: `data-starting-style` now appears on first open of both).

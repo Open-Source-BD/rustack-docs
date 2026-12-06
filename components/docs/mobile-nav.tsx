@@ -1,33 +1,45 @@
 "use client";
 
 import * as React from "react";
-import { Dialog as BaseDialog } from "@base-ui/react/dialog";
-import { ListIcon, XIcon } from "@phosphor-icons/react/ssr";
+import dynamic from "next/dynamic";
+import { ListIcon } from "@phosphor-icons/react/ssr";
 
 import { IconButton } from "@/components/expressive/icon-button";
-import { Sidebar } from "./sidebar";
+import type { MobileNavLabels } from "./mobile-nav-drawer";
 import type { Locale } from "@/lib/site";
 
+// The drawer (Base UI Dialog + the sidebar list) is fetched on first hover/focus of
+// the menu button, or on open, so it stays out of the page's initial JS.
+const loadDrawer = () => import("./mobile-nav-drawer");
+const MobileNavDrawer = dynamic(() => loadDrawer().then((m) => m.MobileNavDrawer), { ssr: false });
+const preload = () => void loadDrawer();
+
 /** Below `lg` the sidebar becomes a modal drawer (focus-trapped, Esc to close). */
-export function MobileNav({ locale, labels }: { locale: Locale; labels: { open: string; close: string; title: string } }) {
+export function MobileNav({ locale, labels }: { locale: Locale; labels: MobileNavLabels }) {
   const [open, setOpen] = React.useState(false);
+  // Mount the drawer on first open and keep it mounted so the exit transition plays.
+  const [mounted, setMounted] = React.useState(false);
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
   return (
-    <BaseDialog.Root open={open} onOpenChange={setOpen}>
-      <BaseDialog.Trigger render={<IconButton aria-label={labels.open} className="lg:hidden" />}>
+    <>
+      <IconButton
+        ref={triggerRef}
+        aria-label={labels.open}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        className="lg:hidden"
+        onClick={() => {
+          setMounted(true);
+          setOpen(true);
+        }}
+        onPointerEnter={preload}
+        onFocus={preload}
+      >
         <ListIcon />
-      </BaseDialog.Trigger>
-      <BaseDialog.Portal>
-        <BaseDialog.Backdrop className="fixed inset-0 z-50 bg-scrim/32 transition-opacity spring-effects-default data-starting-style:opacity-0 data-ending-style:opacity-0" />
-        <BaseDialog.Popup className="fixed inset-y-0 start-0 z-50 flex w-80 max-w-[85vw] flex-col overflow-y-auto rounded-e-shape-large bg-surface-container-low p-3 transition-transform spring-spatial-default data-starting-style:-translate-x-full data-ending-style:-translate-x-full">
-          <div className="flex items-center justify-between ps-3 pb-4">
-            <BaseDialog.Title className="text-title-large text-on-surface">{labels.title}</BaseDialog.Title>
-            <BaseDialog.Close render={<IconButton aria-label={labels.close} />}>
-              <XIcon />
-            </BaseDialog.Close>
-          </div>
-          <Sidebar locale={locale} onNavigate={() => setOpen(false)} />
-        </BaseDialog.Popup>
-      </BaseDialog.Portal>
-    </BaseDialog.Root>
+      </IconButton>
+      {mounted && (
+        <MobileNavDrawer locale={locale} labels={labels} open={open} onOpenChange={setOpen} finalFocus={triggerRef} />
+      )}
+    </>
   );
 }
