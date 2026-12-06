@@ -1,0 +1,50 @@
+/* --------------------------------------------------------------- database */
+
+export interface PgResult {
+  rows: unknown[][];
+  fields: { name: string; dataTypeID: number }[];
+  command?: string;
+  affectedRows?: number;
+}
+
+export interface PgDb {
+  exec(sql: string, options?: { rowMode?: "array" | "object" }): Promise<PgResult[]>;
+  close(): Promise<void>;
+}
+
+export type DbState = { status: "loading" } | { status: "ready"; db: PgDb } | { status: "failed"; message: string };
+
+export type RunState =
+  | { kind: "idle" }
+  | { kind: "ok"; results: PgResult[]; ms: number }
+  | { kind: "error"; message: string; detail?: string; hint?: string; ms: number };
+
+/**
+ * PGlite is self-hosted from /pglite (see scripts/copy-pglite.mjs) and loaded
+ * on demand, so documentation pages never download the 3 MB (gzipped) engine.
+ */
+export async function createDatabase(seed: string): Promise<PgDb> {
+  const mod = (await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ "/pglite/index.js" as string)) as {
+    PGlite: { create(): Promise<PgDb> };
+  };
+  const db = await mod.PGlite.create();
+  await db.exec(seed);
+  return db;
+}
+
+export const SCHEMA_SQL = `SELECT table_name, column_name, data_type
+FROM information_schema.columns
+WHERE table_schema = 'public'
+ORDER BY table_name, ordinal_position`;
+
+export async function readSchema(db: PgDb): Promise<Record<string, { name: string; type: string }[]>> {
+  const [res] = await db.exec(SCHEMA_SQL, { rowMode: "array" });
+  const tables: Record<string, { name: string; type: string }[]> = {};
+  // Parents before children, then anything the user created.
+  for (const name of ["users", "posts", "tags", "post_tags"]) tables[name] = [];
+  for (const [table, column, type] of (res?.rows ?? []) as string[][]) {
+    (tables[table!] ??= []).push({ name: column!, type: type! });
+  }
+  for (const name of Object.keys(tables)) if (!tables[name]!.length) delete tables[name];
+  return tables;
+}

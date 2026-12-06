@@ -1,0 +1,171 @@
+"use client";
+
+import { CheckIcon, WarningCircleIcon } from "@phosphor-icons/react";
+
+import type { Dict } from "@/lib/i18n";
+import { cn } from "@/lib/expressive/utils";
+import type { DbState, PgResult, RunState } from "./db";
+
+const MAX_ROWS = 500;
+/** int2, int4, int8, float4, float8, numeric: right-aligned like psql. */
+const NUMERIC_TYPES = new Set([20, 21, 23, 700, 701, 1700]);
+
+function formatCell(value: unknown): { text: string; muted?: boolean } {
+  if (value === null || value === undefined) return { text: "NULL", muted: true };
+  if (value instanceof Date) return { text: value.toISOString().replace("T", " ").replace(".000Z", "Z") };
+  if (typeof value === "bigint") return { text: value.toString() };
+  if (typeof value === "object") return { text: JSON.stringify(value) };
+  return { text: String(value) };
+}
+
+export function DbStatus({ state, dict }: { state: DbState; dict: Dict }) {
+  const d = dict.pg;
+  const base = "inline-flex items-center gap-1.5 rounded-pill px-2.5 py-1 text-label-medium [--ex-control-height:1.75rem]";
+  if (state.status === "loading")
+    return (
+      <span className={cn(base, "bg-surface-container-high text-on-surface-variant")}>
+        <span aria-hidden="true" className="size-2 animate-pulse rounded-shape-full bg-current" />
+        {d.loading}
+      </span>
+    );
+  if (state.status === "failed")
+    return (
+      <span className={cn(base, "bg-error-container text-on-error-container")}>
+        <WarningCircleIcon aria-hidden="true" className="size-4" />
+        {d.loadFailed}
+      </span>
+    );
+  return (
+    <span className={cn(base, "bg-tertiary-container text-on-tertiary-container")} title={d.engine}>
+      <CheckIcon aria-hidden="true" className="size-4" />
+      {d.ready} · PostgreSQL 19
+    </span>
+  );
+}
+
+export function Results({ run, dict, db }: { run: RunState; dict: Dict; db: DbState }) {
+  const d = dict.pg;
+  if (db.status === "failed") {
+    return <p className="p-2 text-body-medium text-on-error-container">{db.message}</p>;
+  }
+  if (run.kind === "idle") {
+    return <p className="p-2 text-body-medium text-on-surface-variant">{d.runHint}</p>;
+  }
+  if (run.kind === "error") {
+    return (
+      <div role="alert" className="flex gap-3 rounded-shape-medium bg-error-container p-4 text-on-error-container">
+        <WarningCircleIcon aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
+        <div className="flex min-w-0 flex-col gap-1">
+          <p className="text-title-small">{d.error}</p>
+          <p className="font-mono text-body-medium break-words">{run.message}</p>
+          {run.detail && <p className="font-mono text-body-small break-words">{run.detail}</p>}
+          {run.hint && <p className="text-body-small">{run.hint}</p>}
+        </div>
+      </div>
+    );
+  }
+
+  const results = run.results;
+  return (
+    <div className="flex flex-col gap-4">
+      {results.map((res, i) => (
+        <ResultBlock key={i} index={i + 1} total={results.length} res={res} dict={dict} />
+      ))}
+    </div>
+  );
+}
+
+function ResultBlock({ index, total, res, dict }: { index: number; total: number; res: PgResult; dict: Dict }) {
+  const d = dict.pg;
+  const label = total > 1 ? `${d.statement} ${index}` : (res.command ?? "");
+  const count = res.rows.length;
+
+  // Statements without a result set (CREATE, BEGIN, INSERT without RETURNING…)
+  if (!res.fields.length) {
+    return (
+      <p className="flex flex-wrap items-center gap-2 font-mono text-body-small text-on-surface-variant">
+        <span className="rounded-shape-extra-small bg-surface-container-high px-1.5 py-0.5 text-on-surface">{res.command ?? "OK"}</span>
+        {total > 1 && <span>{label}</span>}
+        {typeof res.affectedRows === "number" && res.affectedRows > 0 && (
+          <span>
+            · {res.affectedRows} {d.affected}
+          </span>
+        )}
+      </p>
+    );
+  }
+
+  // EXPLAIN output reads best as preformatted text.
+  if (res.fields.length === 1 && res.fields[0]!.name === "QUERY PLAN") {
+    return (
+      <figure className="flex flex-col gap-1">
+        <figcaption className="text-label-medium text-on-surface-variant">{total > 1 ? `${label} · EXPLAIN` : "EXPLAIN"}</figcaption>
+        <pre className="overflow-x-auto rounded-shape-medium bg-surface-container-lowest p-3 font-mono text-body-small text-on-surface">
+          {res.rows.map((r) => String(r[0])).join("\n")}
+        </pre>
+      </figure>
+    );
+  }
+
+  const caption = `${label}${label ? " · " : ""}${count} ${count === 1 ? d.row : d.rows}`;
+  return (
+    <div className="flex flex-col gap-1">
+      {count === 0 ? (
+        <p className="text-body-medium text-on-surface-variant">
+          {label && <span className="me-2 text-label-medium">{label}</span>}
+          {d.noRows}
+        </p>
+      ) : (
+        <div role="region" aria-label={caption} tabIndex={0} className="focus-ring max-h-[60vh] overflow-auto rounded-shape-medium border border-outline-variant bg-surface-container-lowest">
+          <table className="w-full border-separate border-spacing-0 text-start text-body-small">
+            <caption className="caption-top px-3 py-2 text-start text-label-medium text-on-surface-variant">{caption}</caption>
+            <thead className="sticky top-0 z-1 bg-surface-container">
+              <tr>
+                {res.fields.map((f, i) => (
+                  <th
+                    key={i}
+                    scope="col"
+                    className={cn(
+                      "border-b border-outline-variant px-3 py-2 font-mono text-label-medium whitespace-nowrap text-on-surface",
+                      NUMERIC_TYPES.has(f.dataTypeID) ? "text-end" : "text-start",
+                    )}
+                  >
+                    {f.name}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {res.rows.slice(0, MAX_ROWS).map((row, r) => (
+                <tr key={r} className="odd:bg-surface-container-lowest even:bg-surface-container-low">
+                  {row.map((cell, c) => {
+                    const { text, muted } = formatCell(cell);
+                    const numeric = typeof cell === "number" || typeof cell === "bigint";
+                    return (
+                      <td
+                        key={c}
+                        className={cn(
+                          "max-w-[28rem] truncate px-3 py-1.5 font-mono whitespace-nowrap",
+                          numeric && "text-end tabular-nums",
+                          muted ? "text-on-surface-variant italic" : "text-on-surface",
+                        )}
+                        title={text.length > 40 ? text : undefined}
+                      >
+                        {text}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {count > MAX_ROWS && (
+            <p className="px-3 py-2 text-body-small text-on-surface-variant">
+              {MAX_ROWS} / {count} {d.rows}
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
