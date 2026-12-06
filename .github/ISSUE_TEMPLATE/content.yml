@@ -1,0 +1,26 @@
+name: Docs content
+description: A mistake, an unclear explanation, code that does not compile, or a missing topic
+labels: [docs]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - Mistake or outdated information
+        - Code sample does not compile or run
+        - Unclear explanation
+        - Missing topic or page
+    validations:
+      required: true
+  - type: input
+    id: url
+    attributes:
+      label: Page URL (if any)
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: What is wrong or missing? Include error output for code problems.
+    validations:
+      required: true

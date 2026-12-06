@@ -1,0 +1,32 @@
+name: Bug report
+description: Something on the site does not work (search, playground, schema designer, layout)
+labels: [bug]
+body:
+  - type: input
+    id: url
+    attributes:
+      label: Page URL
+      placeholder: https://rustack-docs.vercel.app/en/playground/
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. Open …\n2. Click …"
+  - type: input
+    id: browser
+    attributes:
+      label: Browser, OS and screen size
+      placeholder: Chrome 142, macOS, 1280×800
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Screenshot
+      description: Drag an image here if it helps.

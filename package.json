@@ -2,6 +2,7 @@
   "name": "rustack-docs",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT OR Apache-2.0",
   "description": "Bilingual (English / Bangla) docs for Rust backends with Axum, SeaORM and PostgreSQL",
   "homepage": "https://rustack-docs.vercel.app",
   "repository": {

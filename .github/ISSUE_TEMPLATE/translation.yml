@@ -1,0 +1,25 @@
+name: Bangla translation
+description: Report a translation problem or offer to translate a page
+labels: [translation]
+body:
+  - type: input
+    id: url
+    attributes:
+      label: Page URL
+      placeholder: https://rustack-docs.vercel.app/bn/docs/...
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - Translation mistake or awkward wording
+        - Page not translated yet, I want to translate it
+        - UI text not translated
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details

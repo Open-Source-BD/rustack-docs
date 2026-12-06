@@ -1,15 +1,74 @@
+<div align="center">
+
 # Rustack Docs
+
+**Learn to build production backends in Rust, in English and বাংলা.**
+
+Axum 0.8 · SeaORM 2.0 · PostgreSQL · Tokio
 
 [![CI](https://github.com/Open-Source-BD/rustack-docs/actions/workflows/ci.yml/badge.svg)](https://github.com/Open-Source-BD/rustack-docs/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Open-Source-BD/rustack-docs)](https://github.com/Open-Source-BD/rustack-docs/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![Website](https://img.shields.io/website?url=https%3A%2F%2Frustack-docs.vercel.app&label=site)](https://rustack-docs.vercel.app)
 
-**Live site:** https://rustack-docs.vercel.app · **Repository:** https://github.com/Open-Source-BD/rustack-docs
+[**Read the docs**](https://rustack-docs.vercel.app) ·
+[বাংলায় পড়ুন](https://rustack-docs.vercel.app/bn/) ·
+[Playground](https://rustack-docs.vercel.app/en/playground/) ·
+[Schema designer](https://rustack-docs.vercel.app/en/schema-designer/) ·
+[Report a problem](https://github.com/Open-Source-BD/rustack-docs/issues/new/choose)
 
-Bilingual (English / বাংলা) documentation site for building backends with **Rust, Axum 0.8, SeaORM 2.0 and PostgreSQL**.
-27 pages in each language, a tutorial that builds a real blog API, an in-browser PostgreSQL playground and a
-visual schema designer. Built with Next.js 16 (static export), the [Expressive](https://github.com/Grenish/expressive) Material 3 design system,
-MDX content, Shiki highlighting and Pagefind search. Front-end patterns follow Chrome's Modern Web Guidance
-(no-JS dark mode via `color-scheme`, accessible TOC, responsive tables).
+<img src="docs/images/docs.webp" alt="A Rustack Docs page: sidebar of topics, the Introduction page and its table of contents" width="860">
+
+</div>
+
+## About
+
+Rustack Docs is a free, bilingual guide to building backend APIs with Rust. It takes you from your first
+`cargo new` to a tested, deployed API, with one small, proven stack and no hand-waving: every code sample comes
+from a real project in this repository that compiles and passes its tests.
+
+**Who it is for**
+
+- Backend developers coming from Node.js, Python, Go or PHP who want to try Rust.
+- Rust learners who know the language and want to build a real web service.
+- Bangladeshi developers who prefer to learn in Bangla: every page exists in both languages.
+
+## What's inside
+
+| | |
+| --- | --- |
+| **27 pages, English and Bangla** | Getting started, Rust essentials, Axum, SeaORM, PostgreSQL, production and reference, each tagged beginner, intermediate or advanced. |
+| **A step-by-step tutorial** | Build a blog API (users, posts, tags, JWT auth, tests). The finished code is in [`examples/blog-api`](examples/blog-api). |
+| **Query playground** | Real PostgreSQL running in your browser. 25 examples, each with the SQL and the matching SeaORM code. Nothing to install. |
+| **Schema designer** | Draw tables and relations; get PostgreSQL DDL, a SeaORM migration and SeaORM entities as you go. |
+| **Fast and accessible** | Static site, full-text search, dark mode, keyboard friendly, works on phones. |
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/playground.webp" alt="Query playground: examples list, SQL and SeaORM code side by side, query results and schema"></td>
+<td width="50%"><img src="docs/images/schema-designer.webp" alt="Schema designer: tables list, ER diagram, inspector and generated PostgreSQL"></td>
+</tr>
+<tr>
+<td align="center"><b>Query playground</b></td>
+<td align="center"><b>Schema designer</b></td>
+</tr>
+</table>
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Tech stack](#tech-stack)
+- [Project layout](#project-layout)
+- [Writing a page](#writing-a-page)
+- [Schema designer](#schema-designer)
+- [Query playground](#query-playground)
+- [Theme](#theme)
+- [Deploy](#deploy)
+- [Verify the code samples](#verify-the-code-samples)
+- [Contributing](#contributing)
+- [Getting help](#getting-help)
+- [Releases](#releases)
+- [License](#license)
 
 ## Quick start
 
@@ -31,7 +90,21 @@ make help                 # list every task
 Without `make` (Windows): `npm ci`, then `npm run dev` / `npm run build` / `npm start`.
 Search (Pagefind) only works on a build (`make build && make preview`), not in `npm run dev`.
 
-## Layout
+## Tech stack
+
+| Part | Built with |
+| --- | --- |
+| Site | [Next.js 16](https://nextjs.org) static export, React 19, TypeScript |
+| Design | [Expressive](https://github.com/Grenish/expressive) (Material 3), Tailwind CSS v4 |
+| Content | MDX, [Shiki](https://shiki.style) highlighting, [Pagefind](https://pagefind.app) search |
+| Playground | [PGlite](https://pglite.dev) (PostgreSQL in WebAssembly), CodeMirror 6 |
+| Schema designer | [React Flow](https://reactflow.dev), [dagre](https://github.com/dagrejs/dagre) |
+| Examples | Rust 2024, Axum 0.8, SeaORM 2.0, Tokio, PostgreSQL 18 |
+
+Front-end patterns follow Chrome's Modern Web Guidance (no-JS dark mode via `color-scheme`, accessible TOC,
+responsive tables).
+
+## Project layout
 
 | Path | What |
 | --- | --- |
@@ -256,15 +329,39 @@ cd ../snippets/axum && cargo build
 
 ## Contributing
 
-Issues and pull requests are welcome at https://github.com/Open-Source-BD/rustack-docs.
+Contributions are welcome: fixes, new pages, Bangla translations and bug reports.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, the translation guide and the checks to run, and follow the
+[Code of Conduct](CODE_OF_CONDUCT.md).
 
-1. Fork, create a branch, make your change.
-2. Run `make check` and `npm test`. For UI changes also run `npm run build`, then `npm run check:playground-ui`
-   and `npm run check:schema-designer-ui`.
-3. Keep both languages in step: a new page or UI string needs English and Bangla (`content/bn`, `lib/i18n.ts`).
-4. Code in the docs must compile in `examples/` (see above).
+Good first contributions: fix a typo or an unclear sentence, translate a page that still falls back to English,
+or add a playground example.
+
+## Getting help
+
+- **A mistake in the docs, or a bug on the site:** [open an issue](https://github.com/Open-Source-BD/rustack-docs/issues/new/choose).
+- **A security problem:** report it privately, see [SECURITY.md](SECURITY.md).
+- **Rust, Axum or SeaORM questions not about these docs:** the [Rust users forum](https://users.rust-lang.org),
+  [Tokio Discord](https://discord.gg/tokio) (Axum) and [SeaQL Discord](https://discord.com/invite/uCPdDXzbdv) (SeaORM).
 
 ## Releases
 
 Versions follow [Semantic Versioning](https://semver.org). Changes are listed in [CHANGELOG.md](CHANGELOG.md),
 and each version is published on the [Releases](https://github.com/Open-Source-BD/rustack-docs/releases) page.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. This covers the site code, the written content and the example projects.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project, as
+defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+
+## Acknowledgments
+
+Built on the work of the [Axum](https://github.com/tokio-rs/axum), [SeaORM](https://github.com/SeaQL/sea-orm),
+[PGlite](https://github.com/electric-sql/pglite), [React Flow](https://github.com/xyflow/xyflow) and
+[Expressive](https://github.com/Grenish/expressive) projects.

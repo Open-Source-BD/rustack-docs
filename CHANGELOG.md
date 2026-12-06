@@ -2,6 +2,15 @@
 
 All notable changes to this project are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Project
+
+- Licensed under MIT OR Apache-2.0.
+- README rewritten: screenshots, audience, features, tech stack, contents, help and license.
+- Added CONTRIBUTING.md (with a Bangla translation guide), CODE_OF_CONDUCT.md (Contributor Covenant 2.1),
+  SECURITY.md, and issue and pull request templates.
+
 ## [0.1.0] - 2026-12-06
 
 First public release.
@@ -40,4 +49,5 @@ First public release.
 - Static export served by Nginx (Ubuntu script with atomic releases and rollback), Docker, Vercel or any static host.
 - CI on GitHub Actions and Jenkins.
 
+[Unreleased]: https://github.com/Open-Source-BD/rustack-docs/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/Open-Source-BD/rustack-docs/releases/tag/v0.1.0
