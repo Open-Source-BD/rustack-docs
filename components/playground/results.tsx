@@ -4,18 +4,16 @@ import { WarningCircleIcon } from "@phosphor-icons/react";
 
 import type { Dict } from "@/lib/i18n";
 import { cn } from "@/lib/expressive/utils";
-import type { DbState, PgResult, RunState } from "./db";
+import { formatValue, outcomes, pgTypeName, type Outcome } from "@/lib/playground/output";
+import type { DbState, RunState } from "./db";
 
 const MAX_ROWS = 500;
 /** int2, int4, int8, float4, float8, numeric: right-aligned like psql. */
 const NUMERIC_TYPES = new Set([20, 21, 23, 700, 701, 1700]);
 
-function formatCell(value: unknown): { text: string; muted?: boolean } {
-  if (value === null || value === undefined) return { text: "NULL", muted: true };
-  if (value instanceof Date) return { text: value.toISOString().replace("T", " ").replace(".000Z", "Z") };
-  if (typeof value === "bigint") return { text: value.toString() };
-  if (typeof value === "object") return { text: JSON.stringify(value) };
-  return { text: String(value) };
+/** "5 rows" / "1 row" for a count badge. */
+export function rowCount(n: number, dict: Dict) {
+  return `${n} ${n === 1 ? dict.pg.row : dict.pg.rows}`;
 }
 
 export function stageText(state: Extract<DbState, { status: "loading" }>, dict: Dict) {
@@ -72,6 +70,10 @@ export function StatusPill({
   );
 }
 
+/**
+ * The Results tab when there is no result to show: the database stage, the idle hint, an error pointing to
+ * Messages, or (a run of statements without result sets) a pointer to Messages.
+ */
 export function Results({
   run,
   dict,
@@ -101,6 +103,11 @@ export function Results({
   if (run.kind === "idle") {
     return <p className="p-2 text-body-medium text-on-surface-variant">{idleHint}</p>;
   }
+  const toMessages = (
+    <button type="button" onClick={onShowMessages} className="focus-ring rounded-shape-extra-small text-label-large text-primary underline underline-offset-4">
+      {d.messages}
+    </button>
+  );
   if (run.kind === "error") {
     // The error itself is shown in Messages; point there.
     return (
@@ -108,26 +115,35 @@ export function Results({
         <WarningCircleIcon aria-hidden="true" className="size-5 shrink-0 text-error" />
         {d.error}
         <span aria-hidden="true">·</span>
-        <button type="button" onClick={onShowMessages} className="focus-ring rounded-shape-extra-small text-label-large text-primary underline underline-offset-4">
-          {d.messages}
-        </button>
+        {toMessages}
       </p>
     );
   }
-
-  const results = run.results;
   return (
-    <div className="flex flex-col gap-4">
-      {results.map((res, i) => (
-        <ResultBlock key={i} index={i + 1} total={results.length} res={res} dict={dict} />
-      ))}
-    </div>
+    <p className="flex items-center gap-2 p-2 text-body-medium text-on-surface-variant">
+      {d.noRows}
+      <span aria-hidden="true">·</span>
+      {toMessages}
+    </p>
   );
 }
 
-/** Per statement: its command and rows affected; on failure, the error with detail and hint. */
+/** Per statement, in plain words: what it returned or wrote (this statement's own count); on failure, the error. */
 export function Messages({ run, dict, note, runHint }: { run: RunState; dict: Dict; note: string; runHint: string }) {
   const d = dict.pg;
+  const count = (o: Outcome) => {
+    const n = o.kind !== "none" ? o.rows : o.affected;
+    if (n === undefined) return undefined;
+    const [many, one] =
+      o.kind !== "none"
+        ? [d.returned, d.returnedOne]
+        : o.command === "INSERT"
+          ? [d.inserted, d.insertedOne]
+          : o.command === "DELETE"
+            ? [d.deleted, d.deletedOne]
+            : [d.updated, d.updatedOne];
+    return n === 1 ? one : many.replace("{n}", String(n));
+  };
   return (
     <div className="flex flex-col gap-3">
       {run.kind === "error" && (
@@ -146,20 +162,18 @@ export function Messages({ run, dict, note, runHint }: { run: RunState; dict: Di
         </div>
       )}
       {run.kind === "ok" && (
-        <ol className="flex flex-col gap-1 font-mono text-body-small text-on-surface-variant">
-          {run.results.map((res, i) => (
-            <li key={i} className="flex flex-wrap items-center gap-2">
-              <span className="text-label-medium tabular-nums">
-                {d.statement} {i + 1}
-              </span>
-              <span className="rounded-shape-extra-small bg-surface-container-high px-1.5 py-0.5 text-on-surface">{res.command ?? "OK"}</span>
-              {typeof res.affectedRows === "number" && (
-                <span>
-                  {res.affectedRows} {d.affected}
+        <ol className="flex flex-col gap-1.5 text-body-medium text-on-surface">
+          {outcomes(run.results).map((o) => {
+            const text = count(o);
+            return (
+              <li key={o.index} data-pg-statement className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <span className="min-w-20 font-mono text-label-medium text-on-surface-variant tabular-nums">
+                  {o.index} {o.command}
                 </span>
-              )}
-            </li>
-          ))}
+                {text && <span>{text}</span>}
+              </li>
+            );
+          })}
         </ol>
       )}
       {run.kind === "idle" && <p className="text-body-medium text-on-surface-variant">{runHint}</p>}
@@ -168,97 +182,105 @@ export function Messages({ run, dict, note, runHint }: { run: RunState; dict: Di
   );
 }
 
-function ResultBlock({ index, total, res, dict }: { index: number; total: number; res: PgResult; dict: Dict }) {
+/**
+ * One result, filling its tab: the statement that produced it (when known), then the rows as an edge-to-edge
+ * grid with typed column headers, a single value as a stat, or an EXPLAIN plan as text.
+ */
+export function ResultView({ outcome, query, dict }: { outcome: Outcome; query?: string; dict: Dict }) {
   const d = dict.pg;
-  const label = total > 1 ? `${d.statement} ${index}` : (res.command ?? "");
-  const count = res.rows.length;
-
-  // Statements without a result set (CREATE, BEGIN, INSERT without RETURNING…)
-  if (!res.fields.length) {
-    return (
-      <p className="flex flex-wrap items-center gap-2 font-mono text-body-small text-on-surface-variant">
-        <span className="rounded-shape-extra-small bg-surface-container-high px-1.5 py-0.5 text-on-surface">{res.command ?? "OK"}</span>
-        {total > 1 && <span>{label}</span>}
-        {typeof res.affectedRows === "number" && res.affectedRows > 0 && (
-          <span>
-            · {res.affectedRows} {d.affected}
-          </span>
-        )}
-      </p>
-    );
-  }
-
-  // EXPLAIN output reads best as preformatted text.
-  if (res.fields.length === 1 && res.fields[0]!.name === "QUERY PLAN") {
-    return (
-      <figure className="flex flex-col gap-1">
-        <figcaption className="text-label-medium text-on-surface-variant">{total > 1 ? `${label} · EXPLAIN` : "EXPLAIN"}</figcaption>
-        <pre className="overflow-x-auto rounded-shape-medium bg-surface-container-low p-3 font-mono text-body-small text-on-surface">
-          {res.rows.map((r) => String(r[0])).join("\n")}
-        </pre>
-      </figure>
-    );
-  }
-
-  const caption = `${label}${label ? " · " : ""}${count} ${count === 1 ? d.row : d.rows}`;
+  const { fields, rows } = outcome.result;
   return (
-    <div className="flex flex-col gap-1">
-      {count === 0 ? (
-        <p className="text-body-medium text-on-surface-variant">
-          {label && <span className="me-2 text-label-medium">{label}</span>}
-          {d.noRows}
+    <div className="flex min-h-full flex-col">
+      {query && (
+        <p
+          data-pg-query
+          title={query}
+          className="shrink-0 truncate border-b border-outline-variant/40 bg-surface-container-low px-4 py-2 font-mono text-body-small text-on-surface-variant"
+        >
+          {query}
         </p>
+      )}
+      {outcome.kind === "plan" ? (
+        <pre className="m-3 overflow-x-auto rounded-shape-medium bg-surface-container-low p-3 font-mono text-body-small text-on-surface">
+          {rows.map((r) => String(r[0])).join("\n")}
+        </pre>
+      ) : outcome.kind === "value" ? (
+        <ValueStat name={fields[0]!.name} type={pgTypeName(fields[0]!.dataTypeID)} value={rows[0]![0]} />
+      ) : rows.length === 0 ? (
+        <p className="p-4 text-body-medium text-on-surface-variant">{d.noRows}</p>
       ) : (
-        <div role="region" aria-label={caption} tabIndex={0} className="focus-ring max-h-[60vh] overflow-auto rounded-shape-medium border border-outline-variant/60">
-          <table className="w-full border-separate border-spacing-0 text-start text-body-small">
-            <caption className="caption-top px-3 py-2 text-start text-label-medium text-on-surface-variant">{caption}</caption>
-            <thead className="sticky top-0 z-1 bg-surface-container">
+        <div className="overflow-x-auto">
+          <table className="w-full border-separate border-spacing-0 text-start font-mono text-body-small">
+            <caption className="sr-only">{rowCount(rows.length, dict)}</caption>
+            <thead>
               <tr>
-                {res.fields.map((f, i) => (
-                  <th
-                    key={i}
-                    scope="col"
-                    className={cn(
-                      "border-b border-outline-variant/60 px-3 py-2 font-mono text-label-medium whitespace-nowrap text-on-surface-variant",
-                      NUMERIC_TYPES.has(f.dataTypeID) ? "text-end" : "text-start",
-                    )}
-                  >
-                    {f.name}
-                  </th>
-                ))}
+                {fields.map((f, i) => {
+                  const type = pgTypeName(f.dataTypeID);
+                  return (
+                    <th
+                      key={i}
+                      scope="col"
+                      className={cn(
+                        "sticky top-0 z-1 h-10 border-b border-outline-variant/60 bg-surface-container px-4 text-label-medium font-medium whitespace-nowrap text-on-surface",
+                        NUMERIC_TYPES.has(f.dataTypeID) ? "text-end" : "text-start",
+                      )}
+                    >
+                      {f.name}
+                      {type && <span className="ms-1.5 text-label-small font-normal text-on-surface-variant">{type}</span>}
+                    </th>
+                  );
+                })}
+                {/* Carries the header background to the right edge; the columns keep their natural width. */}
+                <th aria-hidden="true" className="sticky top-0 z-1 w-full border-b border-outline-variant/60 bg-surface-container" />
               </tr>
             </thead>
             <tbody>
-              {res.rows.slice(0, MAX_ROWS).map((row, r) => (
-                <tr key={r} className="even:bg-surface-container-low">
+              {rows.slice(0, MAX_ROWS).map((row, r) => (
+                <tr key={r} className="motion-safe:transition-colors hover:bg-surface-container-low">
                   {row.map((cell, c) => {
-                    const { text, muted } = formatCell(cell);
+                    const text = formatValue(cell);
                     const numeric = typeof cell === "number" || typeof cell === "bigint";
                     return (
                       <td
                         key={c}
                         className={cn(
-                          "max-w-[28rem] truncate px-3 py-1.5 font-mono whitespace-nowrap",
+                          "h-[38px] max-w-[28rem] truncate border-b border-outline-variant/40 px-4 whitespace-nowrap",
                           numeric && "text-end tabular-nums",
-                          muted ? "text-on-surface-variant italic" : "text-on-surface",
+                          text === null ? "text-on-surface-variant italic" : "text-on-surface",
                         )}
-                        title={text.length > 40 ? text : undefined}
+                        title={text && text.length > 40 ? text : undefined}
                       >
-                        {text}
+                        {text ?? "NULL"}
                       </td>
                     );
                   })}
+                  <td aria-hidden="true" className="border-b border-outline-variant/40" />
                 </tr>
               ))}
             </tbody>
           </table>
-          {count > MAX_ROWS && (
-            <p className="px-3 py-2 text-body-small text-on-surface-variant">
-              {MAX_ROWS} / {count} {d.rows}
+          {rows.length > MAX_ROWS && (
+            <p className="px-4 py-2 text-body-small text-on-surface-variant">
+              {MAX_ROWS} / {rows.length} {d.rows}
             </p>
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function ValueStat({ name, type, value }: { name: string; type?: string; value: unknown }) {
+  const text = formatValue(value);
+  return (
+    <div className="flex flex-col gap-1 px-6 pt-6 pb-8">
+      <span className="font-mono text-label-medium text-on-surface-variant">
+        {name}
+        {type && <span className="ms-1.5 text-label-small">{type}</span>}
+      </span>
+      <span className={cn("font-mono text-display-small break-all", text === null ? "text-on-surface-variant italic" : "text-on-surface")}>
+        {text ?? "NULL"}
+      </span>
     </div>
   );
 }

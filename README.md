@@ -185,7 +185,9 @@ npm run check:schema-designer-ui   # after a build: drives the page in headless 
 The page is a full-screen learning workbench: pick an example from the list (or step with `[` and `]`, previous and next),
 read what it teaches, and edit the SQL. Examples run on their own once the database is ready, except those that change
 data (they carry `mutates: true` and wait for Run, with a note). Reset database restores the sample data; Copy link shares
-the current example or SQL in the URL hash. `npm run check:playground-ui` drives the built site in headless Chrome to check the layout and behaviour.
+the current example or SQL in the URL hash. Each query that returns rows gets its own result tab (with its row count),
+showing the statement, typed column headers and the rows; a single value shows as one large number, and Copy as CSV
+copies every row. Messages lists each statement with what it returned or changed. `npm run check:playground-ui` drives the built site in headless Chrome to check the layout and behaviour.
 
 | Path | What |
 | --- | --- |

@@ -11,13 +11,14 @@ import { Tab, Tabs, TabsList, TabsPanel } from "@/components/expressive/tabs";
 import { cn } from "@/lib/expressive/utils";
 import type { Dict } from "@/lib/i18n";
 import type { Category, Example } from "@/lib/playground/examples";
+import { outcomes, pillCount, splitStatements, toCsv } from "@/lib/playground/output";
 import { errorLocation, neighbors, shouldAutoRun, sqlMutates, type PanelState } from "@/lib/playground/workbench";
 import type { Locale } from "@/lib/site";
-import { CodeCard } from "./code-card";
+import { CodeCard, CopyButton } from "./code-card";
 import { createDatabase, readSchema, type DbState, type PgDb, type RunState } from "./db";
 import { ExampleList } from "./example-list";
 import { LessonBar } from "./lesson-bar";
-import { Messages, Results, StatusPill } from "./results";
+import { Messages, ResultView, Results, rowCount, StatusPill } from "./results";
 import { SchemaPanel } from "./schema-panel";
 import { SqlEditor, type SqlEditorHandle } from "./sql-editor";
 import { Toolbar } from "./toolbar";
@@ -96,7 +97,8 @@ export function Playground({
   );
   const [dbChanged, setDbChanged] = React.useState(false);
   const [codeTab, setCodeTab] = React.useState<"sql" | "seaorm">("sql");
-  const [outputTab, setOutputTab] = React.useState<"results" | "messages">("results");
+  /** "results" (nothing to show yet), "r1", "r2", … (one per result set), or "messages". */
+  const [outputTab, setOutputTab] = React.useState("results");
   // Below `lg` one panel shows at a time.
   const outputRef = React.useRef<HTMLElement>(null);
   const [mobileTab, setMobileTab] = React.useState<"code" | "results" | "schema">("code");
@@ -181,7 +183,7 @@ export function Playground({
     let result: RunState;
     try {
       const results = await instance.exec(text, { rowMode: "array" });
-      result = { kind: "ok", token, results, ms: performance.now() - started };
+      result = { kind: "ok", token, results, ms: performance.now() - started, sql: text };
       // The data may now differ from the sample, whichever example is showing.
       if (sqlMutates(text)) setDbChanged(true);
     } catch (e) {
@@ -226,11 +228,19 @@ export function Playground({
     if (pendingRun && db.status === "ready" && db.db === dbRef.current && !running) runPending();
   }, [pendingRun, db, running]);
 
-  // Each new result picks its tab: Messages for an error (its role="alert" announces it once), else Results.
+  // The run's results: one tab per result set; the query line only when statements and results line up.
+  const runOutcomes = run.kind === "ok" ? outcomes(run.results) : [];
+  const shown = runOutcomes.filter((o) => o.kind !== "none");
+  const statements = run.kind === "ok" ? splitStatements(run.sql) : [];
+  const queryOf = (index: number) => (statements.length === runOutcomes.length ? `${statements[index - 1]};` : undefined);
+  const selected = /^r\d+$/.test(outputTab) ? shown[Number(outputTab.slice(1)) - 1] : undefined;
+
+  // Each new result picks its tab: Messages for an error (its role="alert" announces it once) or a run with no
+  // result sets, else the first result.
   const [seenRun, setSeenRun] = React.useState(0);
   if (run.kind !== "idle" && run.token !== seenRun) {
     setSeenRun(run.token);
-    setOutputTab(run.kind === "error" ? "messages" : "results");
+    setOutputTab(run.kind === "ok" && shown.length ? "r1" : "messages");
   }
 
   // Visited: marked when selected, after hydration so the hash has been applied.
@@ -350,9 +360,17 @@ export function Playground({
   let runRows: number | undefined;
   if (run.kind === "error") runStatus = { kind: "error", text: d.failed };
   else if (run.kind === "ok") {
-    const last = [...run.results].reverse();
-    runRows = last.find((r) => r.fields.length)?.rows.length ?? last.find((r) => typeof r.affectedRows === "number")?.affectedRows ?? 0;
-    runStatus = { kind: "ok", text: (runRows === 1 ? d.rowsTimeOne : d.rowsTime).replace("{rows}", String(runRows)).replace("{ms}", run.ms.toFixed(1)) };
+    const last = [...runOutcomes].reverse();
+    runRows = last.find((o) => o.kind !== "none")?.rows ?? last.find((o) => o.affected !== undefined)?.affected ?? 0;
+    const count = pillCount(runOutcomes);
+    const ms = run.ms.toFixed(1);
+    runStatus = {
+      kind: "ok",
+      text:
+        count.kind === "results"
+          ? d.resultsTime.replace("{n}", String(count.n)).replace("{ms}", ms)
+          : (count.n === 1 ? d.rowsTimeOne : d.rowsTime).replace("{rows}", String(count.n)).replace("{ms}", ms),
+    };
   }
   const status = (
     <>
@@ -594,20 +612,46 @@ export function Playground({
             mobileTab !== "results" && "max-lg:hidden",
           )}
         >
-          <Tabs value={outputTab} onValueChange={(v) => setOutputTab(v as "results" | "messages")} className="flex min-h-0 flex-1 flex-col">
-            <TabsList aria-label={d.output} variant="secondary" scrollable className="border-outline-variant/60 px-2.5 [&>[data-slot=tab]]:h-11">
-              <Tab value="results">{d.results}</Tab>
-              <Tab value="messages">{d.messages}</Tab>
-            </TabsList>
-            <TabsPanel value="results" className="min-h-0 flex-1 overflow-y-auto p-3">
-              <Results
-                run={run}
-                dict={dict}
-                db={db}
-                idleHint={example?.mutates && !edited ? d.mutatesNote : runHint}
-                onShowMessages={() => setOutputTab("messages")}
-              />
-            </TabsPanel>
+          <Tabs value={outputTab} onValueChange={(v) => setOutputTab(String(v))} className="flex min-h-0 flex-1 flex-col">
+            <div className="flex shrink-0 items-center border-b border-outline-variant/60 pe-1.5">
+              <TabsList aria-label={d.output} variant="secondary" scrollable className="min-w-0 flex-1 border-b-0 px-2.5 [&>[data-slot=tab]]:h-11">
+                {shown.length ? (
+                  shown.map((o, i) => (
+                    <Tab key={o.index} value={`r${i + 1}`}>
+                      {shown.length > 1 ? d.resultN.replace("{n}", String(i + 1)) : d.result}
+                      {o.kind !== "plan" && (
+                        <span className="rounded-pill bg-surface-container-high px-2 py-0.5 text-label-small text-on-surface-variant tabular-nums">
+                          {rowCount(o.rows, dict)}
+                        </span>
+                      )}
+                    </Tab>
+                  ))
+                ) : (
+                  <Tab value="results">{d.results}</Tab>
+                )}
+                <Tab value="messages">{d.messages}</Tab>
+              </TabsList>
+              {selected && selected.kind !== "plan" && (
+                <CopyButton text={toCsv(selected.result.fields, selected.result.rows)} label={d.copyCsv} copiedLabel={dict.copied} />
+              )}
+            </div>
+            {shown.length ? (
+              shown.map((o, i) => (
+                <TabsPanel key={o.index} value={`r${i + 1}`} className="min-h-0 flex-1 overflow-y-auto">
+                  <ResultView outcome={o} query={queryOf(o.index)} dict={dict} />
+                </TabsPanel>
+              ))
+            ) : (
+              <TabsPanel value="results" className="min-h-0 flex-1 overflow-y-auto p-3">
+                <Results
+                  run={run}
+                  dict={dict}
+                  db={db}
+                  idleHint={example?.mutates && !edited ? d.mutatesNote : runHint}
+                  onShowMessages={() => setOutputTab("messages")}
+                />
+              </TabsPanel>
+            )}
             <TabsPanel keepMounted value="messages" className="min-h-0 flex-1 overflow-y-auto p-3">
               <Messages run={run} dict={dict} runHint={runHint} note={emptyDb ? d.localNoteEmpty : d.localNote} />
             </TabsPanel>

@@ -19,7 +19,7 @@ export type DbState = { status: "loading"; stage: DbStage } | { status: "ready";
 /** `token` identifies the run that produced a result; only the latest run's result is shown. */
 export type RunState =
   | { kind: "idle" }
-  | { kind: "ok"; token: number; results: PgResult[]; ms: number }
+  | { kind: "ok"; token: number; results: PgResult[]; ms: number; /** The SQL that ran. */ sql: string }
   | { kind: "error"; token: number; message: string; detail?: string; hint?: string; position?: string; location?: { line: number; column: number }; ms: number };
 
 /**

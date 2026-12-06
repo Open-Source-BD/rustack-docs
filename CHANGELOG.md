@@ -11,6 +11,11 @@ All notable changes to this project are listed here. Versions follow [Semantic V
 - Added CONTRIBUTING.md (with a Bangla translation guide), CODE_OF_CONDUCT.md (Contributor Covenant 2.1),
   SECURITY.md, and issue and pull request templates.
 
+### Query playground
+
+- Results: one tab per query result with its row count, the statement above it, typed column headers,
+  single values shown large, and Copy as CSV. Messages counts each statement's own rows.
+
 ## [0.1.0] - 2026-12-06
 
 First public release.

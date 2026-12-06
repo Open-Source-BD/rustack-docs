@@ -734,7 +734,7 @@ const CHECKS = [
       await page.keyboard.press("]");
       await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
       const tab = await page.evaluate(() => document.querySelector('[data-pg-output] [role="tab"][aria-selected="true"]')?.textContent);
-      assert(tab === "Results", `selected tab is ${tab}`);
+      assert(tab?.startsWith("Result"), `selected tab is ${tab}`);
     },
   },
   {
@@ -743,7 +743,8 @@ const CHECKS = [
     async run(page) {
       await open(page, { hash: `#sql=${b64url("SELECT 1 AS one;")}` });
       await page.click(RUN);
-      await page.waitForSelector("[data-pg-output] table", { timeout: 10_000 });
+      // One value shows as a stat, not a table; wait for its result tab.
+      await page.waitForFunction(() => document.querySelector('[data-pg-output] [role="tab"][aria-selected="true"]')?.textContent.startsWith("Result"), { timeout: 10_000 });
       // The run summary is one span inside the status pill.
       const parts = await page.evaluate(() => [...document.querySelectorAll('main [role="status"] span')].map((e) => e.textContent));
       assert(parts.some((t) => /^1 row · [\d.]+ ms$/.test(t)), `status parts are ${JSON.stringify(parts)}`);
@@ -793,11 +794,11 @@ const CHECKS = [
       assert(progress === `4/${total}`, `lesson bar shows ${progress}, expected 4/${total}`);
       // Example 4 ("search") selects id, title; the earlier examples' results have other columns.
       await page.waitForFunction(
-        () => [...document.querySelectorAll("[data-pg-output] table thead th")].map((th) => th.textContent.trim()).join(",") === "id,title",
+        () => [...document.querySelectorAll("[data-pg-output] table thead th:not([aria-hidden])")].map((th) => th.firstChild?.textContent.trim()).join(",") === "id,title",
         { timeout: 15_000 },
       );
       await sleep(1_500);
-      const heads = await page.evaluate(() => [...document.querySelectorAll("[data-pg-output] table thead th")].map((th) => th.textContent.trim()).join(","));
+      const heads = await page.evaluate(() => [...document.querySelectorAll("[data-pg-output] table thead th:not([aria-hidden])")].map((th) => th.firstChild?.textContent.trim()).join(","));
       assert(heads === "id,title", `results columns settled on "${heads}", not example 4's`);
     },
   },
@@ -984,6 +985,112 @@ const CHECKS = [
       assert(r.lastBottom <= r.cardBottom + 0.5, `last line ends at ${r.lastBottom} after scrolling, below the card at ${r.cardBottom}`);
     },
   })),
+  {
+    name: "pagination: two result tabs, typed columns, the total as a value, pill counts results",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: "#example=pagination" });
+      await page.waitForFunction(() => document.querySelector('[data-pg-output] [role="tab"]')?.textContent.startsWith("Result 1"), { timeout: 10_000 });
+      const r = await page.evaluate(() => ({
+        tabs: [...document.querySelectorAll('[data-pg-output] [role="tab"]')].map((t) => t.textContent.trim()),
+        selected: document.querySelector('[data-pg-output] [role="tab"][aria-selected="true"]')?.textContent.trim(),
+        heads: [...document.querySelectorAll("[data-pg-output] th")].map((th) => th.textContent),
+        pill: document.querySelector('main [role="status"]')?.textContent.trim() ?? "",
+      }));
+      assert(/^Result 1\s*5 rows$/.test(r.tabs[0] ?? ""), `tab 1 is "${r.tabs[0]}"`);
+      assert(/^Result 2\s*1 row$/.test(r.tabs[1] ?? ""), `tab 2 is "${r.tabs[1]}"`);
+      assert(r.tabs[2] === "Messages", `tab 3 is "${r.tabs[2]}"`);
+      assert(r.selected?.startsWith("Result 1"), `selected is "${r.selected}"`);
+      assert(r.heads.some((h) => h.includes("int4")) && r.heads.some((h) => h.includes("timestamptz")), `headers ${r.heads.join(" | ")}`);
+      assert(r.pill.startsWith("2 results"), `pill is "${r.pill}"`);
+      await shot(page, "playground-results-tabs");
+      await page.click("::-p-xpath(//*[@data-pg-output]//*[@role='tab'][starts-with(normalize-space(), 'Result 2')])");
+      await page.waitForFunction(() => !document.querySelector("[data-pg-output] table"), { timeout: 5_000 });
+      const text = await outputText(page);
+      assert(text.includes("21") && text.includes("total"), `Result 2 shows "${text.slice(0, 200)}"`);
+      await shot(page, "playground-results-value");
+    },
+  },
+  {
+    name: "pagination: the query line names the statement",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: "#example=pagination" });
+      await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
+      const line = await page.evaluate(() => document.querySelector("[data-pg-query]")?.textContent ?? "");
+      assert(line === "SELECT id, title, created_at FROM posts WHERE published ORDER BY created_at DESC LIMIT 5 OFFSET 5;", `query line is "${line}"`);
+    },
+  },
+  {
+    name: "transaction: no tabs for writes; Messages counts each statement on its own",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: "#example=transaction" });
+      await page.click(RUN);
+      await page.waitForFunction(() => document.querySelector('[data-pg-output] [role="tab"]')?.textContent.startsWith("Result"), { timeout: 10_000 });
+      const tabs = await page.evaluate(() => [...document.querySelectorAll('[data-pg-output] [role="tab"]')].map((t) => t.textContent.trim()));
+      assert(tabs.length === 2 && tabs[0].startsWith("Result") && tabs[1] === "Messages", `tabs: ${tabs.join(" | ")}`);
+      await page.click("::-p-xpath(//*[@data-pg-output]//*[@role='tab'][normalize-space()='Messages'])");
+      const lines = await page.evaluate(() => [...document.querySelectorAll("[data-pg-output] [data-pg-statement]")].map((li) => li.textContent.replace(/\s+/g, " ").trim()));
+      assert(lines.some((l) => l.includes("UPDATE") && l.includes("Updated 1 row")), `lines: ${lines.join(" | ")}`);
+      assert(lines.some((l) => l.includes("DELETE") && l.includes("Deleted 1 row")), `lines: ${lines.join(" | ")}`);
+      const commit = lines.find((l) => l.includes("COMMIT")) ?? "";
+      assert(commit && !/row/.test(commit), `COMMIT line is "${commit}"`);
+    },
+  },
+  {
+    name: "the result table fills the panel with no inner border",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: "#example=pagination" });
+      await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
+      const r = await page.evaluate(() => {
+        const table = document.querySelector("[data-pg-output] table");
+        const panel = table.closest('[role="tabpanel"]');
+        return { border: getComputedStyle(table.parentElement).borderTopWidth, table: table.getBoundingClientRect().width, panel: panel.clientWidth };
+      });
+      assert(r.border === "0px", `table wrapper border ${r.border}`);
+      assert(r.table >= r.panel - 2, `table ${r.table}px in a ${r.panel}px panel`);
+    },
+  },
+  {
+    name: "Copy rows as CSV copies the selected result",
+    viewport: { width: 1440, height: 900 },
+    async run(page, ctx) {
+      await ctx.overridePermissions(ORIGIN, ["clipboard-read", "clipboard-write", "clipboard-sanitized-write"]);
+      await open(page, { hash: "#example=pagination" });
+      await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
+      await page.click('[data-pg-output] button[aria-label="Copy rows as CSV"]');
+      await sleep(300);
+      const csv = await page.evaluate(() => navigator.clipboard.readText());
+      assert(csv.startsWith("id,title,created_at\r\n18,"), `clipboard starts "${csv.slice(0, 40)}"`);
+    },
+  },
+  {
+    name: "re-running resets the selection to the first result",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: "#example=pagination" });
+      await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
+      await page.click("::-p-xpath(//*[@data-pg-output]//*[@role='tab'][starts-with(normalize-space(), 'Result 2')])");
+      await page.click(RUN);
+      await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
+      const sel = await page.evaluate(() => document.querySelector('[data-pg-output] [role="tab"][aria-selected="true"]')?.textContent.trim());
+      assert(sel?.startsWith("Result 1"), `selected is "${sel}"`);
+    },
+  },
+  {
+    name: "arrow keys move between result tabs",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: "#example=pagination" });
+      await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
+      await page.focus('[data-pg-output] [role="tab"][aria-selected="true"]');
+      await page.keyboard.press("ArrowRight");
+      const focused = await page.evaluate(() => document.activeElement?.textContent.trim());
+      assert(focused?.startsWith("Result 2"), `focused "${focused}"`);
+    },
+  },
 ];
 
 /* ------------------------------------------------------------------- main */
