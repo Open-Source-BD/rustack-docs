@@ -1,29 +1,15 @@
 "use client";
 
 import * as React from "react";
-import { ArrowDownIcon, ArrowUpIcon, PlusIcon, TrashIcon, WarningIcon, XCircleIcon } from "@phosphor-icons/react";
+import { CursorClickIcon, PlusIcon, TrashIcon, WarningIcon, XCircleIcon } from "@phosphor-icons/react";
 
 import { Button } from "@/components/expressive/button";
-import { IconButton } from "@/components/expressive/icon-button";
 import type { Dict } from "@/lib/i18n";
 import type { Issue } from "@/lib/schema-designer/generate";
-import {
-  type Column,
-  FK_ACTIONS,
-  type FkAction,
-  PG_TYPES,
-  type PgType,
-  type Relation,
-  type Schema,
-  type Table,
-  columnById,
-  isIntegerType,
-  newColumn,
-  tableById,
-  uid,
-} from "@/lib/schema-designer/model";
+import { type Column, FK_ACTIONS, type FkAction, type Relation, type Schema, type Table, columnById, newColumn, tableById, uid } from "@/lib/schema-designer/model";
 import type { Locale } from "@/lib/site";
 import { cn } from "@/lib/expressive/utils";
+import { ColumnRow, FIELD, LABEL } from "./column-editor";
 
 export type Selection = { kind: "table"; id: string } | { kind: "relation"; id: string } | null;
 
@@ -38,53 +24,70 @@ interface Props {
   select: (sel: Selection) => void;
 }
 
-const field =
-  "focus-ring h-9 w-full rounded-shape-small border border-outline-variant bg-surface-container-lowest px-2 text-body-medium text-on-surface";
-const label = "text-label-medium text-on-surface-variant";
-
 export function Inspector({ schema, selection, issues, locale, dict, update, select }: Props) {
-  const d = dict.sd;
+  let content: React.ReactNode = null;
   if (selection?.kind === "table") {
     const table = tableById(schema, selection.id);
-    if (table) return <TableEditor table={table} schema={schema} dict={dict} update={update} select={select} />;
-  }
-  if (selection?.kind === "relation") {
+    if (table)
+      content = (
+        <TableEditor
+          table={table}
+          schema={schema}
+          issues={issues.filter((i) => i.tableId === table.id)}
+          locale={locale}
+          dict={dict}
+          update={update}
+          select={select}
+        />
+      );
+  } else if (selection?.kind === "relation") {
     const rel = schema.relations.find((r) => r.id === selection.id);
-    if (rel) return <RelationEditor rel={rel} schema={schema} dict={dict} update={update} select={select} />;
+    if (rel) content = <RelationEditor rel={rel} schema={schema} dict={dict} update={update} select={select} />;
   }
-
+  // Keyed by what is shown: a new selection remounts (collapsing any open column) and cross-fades in (150ms).
+  // `nokey`: React Flow ignores key presses from inside, so Backspace / Delete here (in a field, or on a row or a
+  // checkbox) never delete the selected table.
+  const key = content && selection ? `${selection.kind}:${selection.id}` : "empty";
   return (
-    <div className="flex flex-col gap-6">
-      <p className="text-body-medium text-on-surface-variant">{d.selectTable}</p>
-      <section aria-labelledby="sd-tables" className="flex flex-col gap-2">
-        <h3 id="sd-tables" className="text-title-small text-on-surface">
-          {d.tables}
-        </h3>
-        {schema.tables.length === 0 ? (
-          <p className="text-body-small text-on-surface-variant">{d.noTables}</p>
-        ) : (
-          <ul className="flex flex-col gap-1">
-            {schema.tables.map((t) => (
-              <li key={t.id}>
-                <button
-                  type="button"
-                  onClick={() => select({ kind: "table", id: t.id })}
-                  className="state-layer focus-ring flex w-full items-center justify-between rounded-shape-small px-3 py-2 text-start"
-                >
-                  <span className="font-mono text-body-medium text-on-surface">{t.name}</span>
-                  <span className="text-label-small text-on-surface-variant">{t.columns.length}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-      <IssueList issues={issues} locale={locale} dict={dict} schema={schema} select={select} />
-      <p className="text-body-small text-on-surface-variant">{d.hint}</p>
+    <div key={key} data-sd-inspector-content={key} className="nokey motion-safe:animate-[sd-fade-in_150ms_ease-out]">
+      {content ?? <EmptyInspector schema={schema} issues={issues} locale={locale} dict={dict} select={select} />}
     </div>
   );
 }
 
+/** Nothing selected: how to select, how to connect tables, and the schema's checks. */
+function EmptyInspector({ schema, issues, locale, dict, select }: { schema: Schema; issues: Issue[]; locale: Locale; dict: Dict; select: Props["select"] }) {
+  const d = dict.sd;
+  return (
+    <div className="flex flex-col gap-5">
+      <div className="flex flex-col gap-2 rounded-shape-large bg-surface-container-low p-4">
+        <span aria-hidden="true" className="grid size-10 place-items-center rounded-pill bg-secondary-container text-on-secondary-container">
+          <CursorClickIcon className="size-5" />
+        </span>
+        <p className="text-title-small text-on-surface">{d.nothingSelected}</p>
+        <p className="text-body-medium text-on-surface-variant">{d.selectTable}</p>
+      </div>
+      <p className="px-1 text-body-small text-on-surface-variant">{d.hint}</p>
+      <IssueList issues={issues} locale={locale} dict={dict} schema={schema} select={select} />
+    </div>
+  );
+}
+
+const chip = (level: Issue["level"]) =>
+  cn(
+    "flex w-full items-start gap-2 rounded-shape-medium px-3 py-2 text-start text-body-small",
+    level === "error" ? "bg-error-container text-on-error-container" : "bg-tertiary-container text-on-tertiary-container",
+  );
+
+function IssueIcon({ level }: { level: Issue["level"] }) {
+  return level === "error" ? (
+    <XCircleIcon aria-label="error" weight="fill" className="mt-px size-4 shrink-0" />
+  ) : (
+    <WarningIcon aria-label="warning" weight="fill" className="mt-px size-4 shrink-0" />
+  );
+}
+
+/** The schema's checks as tonal chips (error / warning); a chip selects its table. */
 export function IssueList({
   issues,
   locale,
@@ -102,31 +105,35 @@ export function IssueList({
     <section aria-labelledby="sd-issues" className="flex flex-col gap-2">
       <h3 id="sd-issues" className="text-title-small text-on-surface">
         {dict.sd.issues}
+        {issues.length > 0 && <span className="ms-2 text-label-medium text-on-surface-variant tabular-nums">{issues.length}</span>}
       </h3>
       {issues.length === 0 ? (
         <p className="text-body-small text-on-surface-variant">{dict.sd.noIssues}</p>
       ) : (
-        <ul className="flex flex-col gap-1">
-          {issues.map((issue, i) => (
-            <li key={i}>
-              <button
-                type="button"
-                disabled={!issue.tableId || !tableById(schema, issue.tableId)}
-                onClick={() => issue.tableId && select({ kind: "table", id: issue.tableId })}
-                className={cn(
-                  "state-layer focus-ring flex w-full gap-2 rounded-shape-small px-3 py-2 text-start text-body-small",
-                  issue.level === "error" ? "bg-error-container text-on-error-container" : "bg-tertiary-container text-on-tertiary-container",
-                )}
-              >
-                {issue.level === "error" ? (
-                  <XCircleIcon aria-label="error" className="mt-0.5 size-4 shrink-0" />
+        <ul className="flex flex-col gap-1.5">
+          {issues.map((issue, i) => {
+            const target = issue.tableId && tableById(schema, issue.tableId) ? issue.tableId : undefined;
+            return (
+              <li key={i}>
+                {target ? (
+                  <button
+                    type="button"
+                    data-sd-issue
+                    onClick={() => select({ kind: "table", id: target })}
+                    className={cn("state-layer focus-ring", chip(issue.level))}
+                  >
+                    <IssueIcon level={issue.level} />
+                    <span>{issue.message[locale]}</span>
+                  </button>
                 ) : (
-                  <WarningIcon aria-label="warning" className="mt-0.5 size-4 shrink-0" />
+                  <p className={chip(issue.level)}>
+                    <IssueIcon level={issue.level} />
+                    <span>{issue.message[locale]}</span>
+                  </p>
                 )}
-                <span>{issue.message[locale]}</span>
-              </button>
-            </li>
-          ))}
+              </li>
+            );
+          })}
         </ul>
       )}
     </section>
@@ -138,17 +145,37 @@ export function IssueList({
 function TableEditor({
   table,
   schema,
+  issues,
+  locale,
   dict,
   update,
   select,
 }: {
   table: Table;
   schema: Schema;
+  issues: Issue[];
+  locale: Locale;
   dict: Dict;
   update: Props["update"];
   select: Props["select"];
 }) {
   const d = dict.sd;
+  // One column open at a time; none when a table is first selected (the editor remounts per table).
+  const [expanded, setExpanded] = React.useState<string | null>(null);
+  // A column just added: open it and focus its name once it is in the DOM.
+  const focusName = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    const id = focusName.current;
+    if (!id) return;
+    const input = document.getElementById(`sd-col-name-${id}`);
+    if (!input) return;
+    focusName.current = null;
+    // preventScroll: the editor's overflow-hidden box is still opening; scroll the row into view instead.
+    input.focus({ preventScroll: true });
+    (input as HTMLInputElement).select();
+    input.closest("li")?.scrollIntoView({ block: "nearest" });
+  });
+
   const setTable = (fn: (t: Table) => Table, key?: string) =>
     update((s) => ({ ...s, tables: s.tables.map((t) => (t.id === table.id ? fn(t) : t)) }), key);
   const setColumn = (colId: string, patch: Partial<Column>, key?: string) =>
@@ -160,6 +187,12 @@ function TableEditor({
       cols.splice(index + delta, 0, c!);
       return { ...t, columns: cols };
     });
+  const addColumn = () => {
+    const col = newColumn({ name: `column_${table.columns.length + 1}` });
+    setTable((t) => ({ ...t, columns: [...t.columns, col] }));
+    setExpanded(col.id);
+    focusName.current = col.id;
+  };
 
   // Columns other tables can reference: single primary keys and unique columns.
   const targets = schema.tables.flatMap((t) =>
@@ -189,135 +222,65 @@ function TableEditor({
         : s.tables;
       return { ...s, tables, relations: [...others, rel] };
     });
+  const setOnDelete = (relId: string, action: FkAction) =>
+    update((s) => ({ ...s, relations: s.relations.map((r) => (r.id === relId ? { ...r, onDelete: action } : r)) }));
+
+  const singlePk = table.columns.filter((x) => x.pk).length === 1;
 
   return (
     <div className="flex flex-col gap-5">
       <label className="flex flex-col gap-1">
-        <span className={label}>{d.tableName}</span>
+        <span className={LABEL}>{d.tableName}</span>
         <input
-          className={cn(field, "font-mono")}
+          className={cn(FIELD, "font-mono")}
           value={table.name}
           spellCheck={false}
           onChange={(e) => setTable((t) => ({ ...t, name: e.target.value }), `name:${table.id}`)}
         />
       </label>
 
-      <section aria-labelledby="sd-columns" className="flex flex-col gap-3">
-        <h3 id="sd-columns" className="text-title-small text-on-surface">
+      {issues.length > 0 && (
+        <ul aria-label={d.issues} className="flex flex-col gap-1.5">
+          {issues.map((issue, i) => (
+            <li key={i} className={chip(issue.level)}>
+              <IssueIcon level={issue.level} />
+              <span>{issue.message[locale]}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <section aria-labelledby="sd-columns" className="flex flex-col gap-2">
+        <h3 id="sd-columns" className="flex items-baseline gap-2 text-title-small text-on-surface">
           {d.columns}
+          <span className="text-label-medium text-on-surface-variant tabular-nums">{table.columns.length}</span>
         </h3>
-        <ol className="flex flex-col gap-3">
-          {table.columns.map((c, i) => {
-            const rel = schema.relations.find((r) => r.from.table === table.id && r.from.column === c.id);
-            const singlePk = table.columns.filter((x) => x.pk).length === 1;
-            return (
-              <li key={c.id}>
-                <fieldset className="flex flex-col gap-2 rounded-shape-medium border border-outline-variant p-3">
-                  <legend className="sr-only">{c.name}</legend>
-                  <div className="grid grid-cols-[minmax(0,1fr)_8.5rem] gap-2">
-                    <label className="flex flex-col gap-1">
-                      <span className={label}>{d.columnName}</span>
-                      <input
-                        className={cn(field, "font-mono")}
-                        value={c.name}
-                        spellCheck={false}
-                        onChange={(e) => setColumn(c.id, { name: e.target.value }, `col:${c.id}:name`)}
-                      />
-                    </label>
-                    <label className="flex flex-col gap-1">
-                      <span className={label}>{d.type}</span>
-                      <select className={field} value={c.type} onChange={(e) => setColumn(c.id, { type: e.target.value as PgType })}>
-                        {PG_TYPES.map((t) => (
-                          <option key={t} value={t}>
-                            {t}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-                  <div className="flex flex-wrap gap-x-4 gap-y-1">
-                    <Check checked={c.pk} label={d.pk} onChange={(v) => setColumn(c.id, { pk: v, nullable: v ? false : c.nullable })} />
-                    {c.pk && singlePk && isIntegerType(c.type) && (
-                      <Check checked={c.identity} label={d.identity} onChange={(v) => setColumn(c.id, { identity: v })} />
-                    )}
-                    {!c.pk && <Check checked={c.nullable} label={d.nullable} onChange={(v) => setColumn(c.id, { nullable: v })} />}
-                    {!c.pk && <Check checked={c.unique} label={d.unique} onChange={(v) => setColumn(c.id, { unique: v })} />}
-                  </div>
-                  <label className="flex flex-col gap-1">
-                    <span className={label}>{d.default}</span>
-                    <input
-                      className={cn(field, "font-mono")}
-                      value={c.default}
-                      placeholder="now(), false, 0, gen_random_uuid()"
-                      spellCheck={false}
-                      onChange={(e) => setColumn(c.id, { default: e.target.value }, `col:${c.id}:default`)}
-                    />
-                  </label>
-                  <div className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2">
-                    <label className="flex flex-col gap-1">
-                      <span className={label}>{d.references}</span>
-                      <select
-                        className={cn(field, "font-mono")}
-                        value={rel ? `${rel.to.table}|${rel.to.column}` : ""}
-                        onChange={(e) => setReference(c, e.target.value)}
-                      >
-                        <option value="">{d.none}</option>
-                        {targets
-                          .filter((t) => t.value !== `${table.id}|${c.id}`)
-                          .map((t) => (
-                            <option key={t.value} value={t.value}>
-                              {t.label}
-                            </option>
-                          ))}
-                      </select>
-                    </label>
-                    {rel && (
-                      <label className="flex flex-col gap-1">
-                        <span className={label}>{d.onDelete}</span>
-                        <select
-                          className={field}
-                          value={rel.onDelete}
-                          onChange={(e) =>
-                            update((s) => ({
-                              ...s,
-                              relations: s.relations.map((r) => (r.id === rel.id ? { ...r, onDelete: e.target.value as FkAction } : r)),
-                            }))
-                          }
-                        >
-                          {FK_ACTIONS.map((a) => (
-                            <option key={a} value={a}>
-                              {a}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    )}
-                  </div>
-                  <div className="flex justify-end gap-1">
-                    <IconButton aria-label={`${d.moveUp}: ${c.name}`} size="xs" disabled={i === 0} onClick={() => move(i, -1)}>
-                      <ArrowUpIcon />
-                    </IconButton>
-                    <IconButton aria-label={`${d.moveDown}: ${c.name}`} size="xs" disabled={i === table.columns.length - 1} onClick={() => move(i, 1)}>
-                      <ArrowDownIcon />
-                    </IconButton>
-                    <IconButton
-                      aria-label={`${d.deleteColumn}: ${c.name}`}
-                      size="xs"
-                      onClick={() => setTable((t) => ({ ...t, columns: t.columns.filter((x) => x.id !== c.id) }))}
-                    >
-                      <TrashIcon />
-                    </IconButton>
-                  </div>
-                </fieldset>
-              </li>
-            );
-          })}
+        <ol className="-mx-1 flex flex-col gap-0.5">
+          {table.columns.map((c, i) => (
+            <ColumnRow
+              key={c.id}
+              column={c}
+              index={i}
+              count={table.columns.length}
+              tableId={table.id}
+              rel={schema.relations.find((r) => r.from.table === table.id && r.from.column === c.id)}
+              singlePk={singlePk}
+              targets={targets}
+              expanded={expanded === c.id}
+              onToggle={() => setExpanded((cur) => (cur === c.id ? null : c.id))}
+              dict={dict}
+              setColumn={(patch, key) => setColumn(c.id, patch, key)}
+              setReference={(value) => setReference(c, value)}
+              setOnDelete={(action) => {
+                const rel = schema.relations.find((r) => r.from.table === table.id && r.from.column === c.id);
+                if (rel) setOnDelete(rel.id, action);
+              }}
+              move={(delta) => move(i, delta)}
+              remove={() => setTable((t) => ({ ...t, columns: t.columns.filter((x) => x.id !== c.id) }))}
+            />
+          ))}
         </ol>
-        <Button
-          variant="tonal"
-          icon={<PlusIcon />}
-          onClick={() => setTable((t) => ({ ...t, columns: [...t.columns, newColumn({ name: `column_${t.columns.length + 1}` })] }))}
-        >
+        <Button variant="tonal" icon={<PlusIcon />} onClick={addColumn} className="self-start">
           {d.addColumn}
         </Button>
       </section>
@@ -334,15 +297,6 @@ function TableEditor({
         {d.deleteTable}
       </Button>
     </div>
-  );
-}
-
-function Check({ checked, label: text, onChange }: { checked: boolean; label: string; onChange: (v: boolean) => void }) {
-  return (
-    <label className="flex min-h-9 items-center gap-2 text-body-small text-on-surface">
-      <input type="checkbox" className="size-4 accent-[var(--ex-color-primary)]" checked={checked} onChange={(e) => onChange(e.target.checked)} />
-      {text}
-    </label>
   );
 }
 
@@ -373,9 +327,9 @@ function RelationEditor({
         {from?.name}.{fc?.name} → {to?.name}.{tc?.name}
       </p>
       <label className="flex flex-col gap-1">
-        <span className={label}>{d.onDelete}</span>
+        <span className={LABEL}>{d.onDelete}</span>
         <select
-          className={field}
+          className={cn(FIELD, "px-2")}
           value={rel.onDelete}
           onChange={(e) =>
             update((s) => ({ ...s, relations: s.relations.map((r) => (r.id === rel.id ? { ...r, onDelete: e.target.value as FkAction } : r)) }))

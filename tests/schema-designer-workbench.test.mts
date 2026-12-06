@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clampDrawer, drawerKeyHeight, parseSdPanels, SD_PANELS_KEY, sdPanelPrefsScript } from "../lib/schema-designer/workbench.ts";
+import { alignOverflowingFit, clampDrawer, drawerKeyHeight, parseSdPanels, SD_PANELS_KEY, sdPanelPrefsScript } from "../lib/schema-designer/workbench.ts";
 
 test("clampDrawer", () => {
   assert.equal(clampDrawer(100, 800), 160);
@@ -59,4 +59,18 @@ test("sdPanelPrefsScript is self-contained and survives bad storage", () => {
       },
     }),
   );
+});
+
+test("alignOverflowingFit: a clamped fit starts at the padding; an axis that fits stays centred", () => {
+  const canvas = { width: 375, height: 500 };
+  // 1200 x 300 at zoom 0.5 = 600 x 150: wider than 375 - 2*30 but not taller than 500 - 2*40.
+  const bounds = { x: 100, y: -50, width: 1200, height: 300 };
+  const vp = { x: -125, y: 200, zoom: 0.5 };
+  assert.deepEqual(alignOverflowingFit(vp, bounds, canvas, 0.08), { x: 30 - 50, y: 200, zoom: 0.5 });
+  // Everything fits: unchanged.
+  const small = { x: 0, y: 0, width: 400, height: 300 };
+  assert.deepEqual(alignOverflowingFit(vp, small, canvas, 0.08), vp);
+  // Taller than the canvas too: both axes move.
+  const tall = { x: 0, y: 20, width: 1200, height: 1200 };
+  assert.deepEqual(alignOverflowingFit(vp, tall, canvas, 0.08), { x: 30, y: 40 - 10, zoom: 0.5 });
 });

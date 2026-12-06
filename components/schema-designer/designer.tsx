@@ -19,6 +19,7 @@ import {
   type FitViewOptions,
   type NodeChangeset,
   useConnection,
+  useNodesInitialized,
   useReactFlow,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
@@ -30,6 +31,7 @@ import type { Dict } from "@/lib/i18n";
 import { toEntities, toMigration, toSql, validate } from "@/lib/schema-designer/generate";
 import { type Schema, columnById, isSchema, newTable, normalize, tableById, uid } from "@/lib/schema-designer/model";
 import { templates } from "@/lib/schema-designer/templates";
+import { alignOverflowingFit } from "@/lib/schema-designer/workbench";
 import type { Locale } from "@/lib/site";
 import { cn } from "@/lib/expressive/utils";
 import { CodeDrawer, downloadFile } from "./code-drawer";
@@ -200,13 +202,17 @@ function autoLayout(
 
 /* -------------------------------------------------------------- component */
 
-/** An animation length, or 0 under prefers-reduced-motion. */
 /**
  * Room around the diagram when it is fitted: the spec's "0.2" in React Flow 11/12 terms (the diagram took 1/1.2 of
  * the canvas, ~8% a side). React Flow 13 reads a bare number as pixels, so it is given as a share of each side.
  */
 const FIT_PADDING = "8%";
+/** FIT_PADDING as a share of each side (for aligning a clamped phone fit). */
+const FIT_PADDING_SHARE = 0.08;
+/** The smallest zoom a phone fit may use: below it the tables are unreadable, so the diagram pans instead. */
+const PHONE_MIN_ZOOM = 0.5;
 
+/** An animation length, or 0 under prefers-reduced-motion. */
 const motionMs = (ms: number) => (matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : ms);
 
 type MobileTab = "diagram" | "tables" | "code";
@@ -237,7 +243,7 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
   const narrow = useNarrowScreen();
   const [mobileTab, setMobileTab] = React.useState<MobileTab>("diagram");
   // On a phone, fit no smaller than 50% (the diagram then pans sideways) so the tables stay readable.
-  const fitOptions: FitViewOptions = narrow ? { padding: FIT_PADDING, minZoom: 0.5 } : { padding: FIT_PADDING };
+  const fitOptions: FitViewOptions = narrow ? { padding: FIT_PADDING, minZoom: PHONE_MIN_ZOOM } : { padding: FIT_PADDING };
   // While a connection is drawn every column handle shows (.sd-connecting), not just the hovered card's.
   const connecting = useConnection((c) => c.inProgress);
   const workbenchGrid = React.useRef<HTMLDivElement>(null);
@@ -372,8 +378,32 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
 
   /* ---------------------------------------------------------- actions */
 
+  /**
+   * Fits the diagram to the canvas. On a phone the fit is instant and, when clamped at the minimum zoom (the diagram
+   * is wider or taller than the canvas), starts at the diagram's left/top edge instead of its middle, so the first
+   * table is on screen.
+   */
   const fitAll = (animated = true) =>
-    requestAnimationFrame(() => void flow.fitView({ ...fitOptions, duration: animated ? motionMs(300) : 0 }));
+    requestAnimationFrame(() => {
+      if (!narrow) return void flow.fitView({ ...fitOptions, duration: animated ? motionMs(300) : 0 });
+      void flow.fitView({ ...fitOptions, duration: 0 }).then(() => {
+        const canvas = document.getElementById("sd-canvas")?.getBoundingClientRect();
+        const shown = flow.getNodes();
+        if (!canvas?.width || !shown.length) return;
+        const vp = flow.getViewport();
+        const next = alignOverflowingFit(vp, flow.getNodesBounds(shown), canvas, FIT_PADDING_SHARE);
+        if (next.x !== vp.x || next.y !== vp.y) void flow.setViewport(next);
+      });
+    });
+
+  // On a phone, the first fit (React Flow's `fitView` prop, which centres) is redone once the cards are measured.
+  const nodesReady = useNodesInitialized();
+  const phoneFitted = React.useRef(false);
+  React.useEffect(() => {
+    if (!narrow || !nodesReady || phoneFitted.current) return;
+    phoneFitted.current = true;
+    requestAnimationFrame(() => fitAll(false));
+  });
 
   const addTable = () => {
     const rect = document.getElementById("sd-canvas")?.getBoundingClientRect();
@@ -424,7 +454,9 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
   const toggleRail = (rail: "tables" | "inspector") => {
     panels.toggle(rail);
     const grid = workbenchGrid.current;
-    if (!grid || motionMs(1) === 0) return fitAll();
+    // Reduced motion: the width is final at once, but React Flow learns the new canvas size from a ResizeObserver;
+    // wait a frame for it (fitAll waits one more).
+    if (!grid || motionMs(1) === 0) return void requestAnimationFrame(() => fitAll(false));
     let done = false;
     const finish = () => {
       if (done) return;
@@ -526,13 +558,13 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
               // A pill track instead of the underline (as in the playground): the selected tab carries the colour.
               className="grid grid-cols-3 gap-1 rounded-pill border-0 bg-surface-container-low p-1 [&>span[aria-hidden=true]]:hidden"
             >
-              <Tab value="diagram" aria-controls="sd-canvas" className={SEGMENT}>
+              <Tab value="diagram" id="sd-tab-diagram" aria-controls="sd-canvas" className={SEGMENT}>
                 {d.diagram}
               </Tab>
-              <Tab value="tables" aria-controls="sd-tables-panel" className={SEGMENT}>
+              <Tab value="tables" id="sd-tab-tables" aria-controls="sd-tables-panel" className={SEGMENT}>
                 {d.tables}
               </Tab>
-              <Tab value="code" aria-controls="sd-code" className={SEGMENT}>
+              <Tab value="code" id="sd-tab-code" aria-controls="sd-code" className={SEGMENT}>
                 {d.code}
               </Tab>
             </TabsList>
@@ -555,8 +587,8 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
           <div
             id="sd-canvas"
             className={cn("relative min-h-0 flex-1", narrow && mobileTab !== "diagram" && "hidden")}
-            aria-label={d.canvas}
-            role="region"
+            // Below lg it is the Diagram tab's panel (the three panels stay mounted; the others are hidden).
+            {...(narrow ? { role: "tabpanel", "aria-labelledby": "sd-tab-diagram" } : { role: "region", "aria-label": d.canvas })}
           >
             <ReactFlow<TableNodeType, Edge>
               nodes={nodes}
@@ -588,8 +620,13 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
             </ReactFlow>
           </div>
 
-          {narrow && mobileTab === "tables" && (
-            <div id="sd-tables-panel" className="min-h-0 flex-1 overflow-y-auto px-4 pt-2 pb-8">
+          {narrow && (
+            <div
+              id="sd-tables-panel"
+              role="tabpanel"
+              aria-labelledby="sd-tab-tables"
+              className={cn("min-h-0 flex-1 overflow-y-auto px-4 pt-2 pb-8", mobileTab !== "tables" && "hidden")}
+            >
               <h2 id="sd-tables-title" className="mb-1 px-3 text-title-small text-on-surface">
                 {d.tables}
               </h2>
@@ -615,6 +652,7 @@ function Designer({ locale, dict }: { locale: Locale; dict: Dict }) {
             collapsed={panels.drawerCollapsed}
             onCollapsedChange={panels.setDrawerCollapsed}
             mobile={narrow}
+            tabPanelOf={narrow ? "sd-tab-code" : undefined}
             className={cn(narrow && mobileTab !== "code" && "hidden", narrow && "px-4 pb-4")}
           />
         </div>

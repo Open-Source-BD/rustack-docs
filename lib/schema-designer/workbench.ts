@@ -67,3 +67,33 @@ export function parseSdPanels(raw: string | null): SdPanels {
  * paint: `<html data-sd-tables data-sd-inspector data-sd-drawer=collapsed>` and the `--sd-drawer` height variable.
  */
 export const sdPanelPrefsScript = `(function(){try{var p=JSON.parse(localStorage.getItem(${JSON.stringify(SD_PANELS_KEY)})||"{}");if(!p||typeof p!=="object")return;var e=document.documentElement,d=e.dataset;if(p.tables==="open"||p.tables==="closed")d.sdTables=p.tables;if(p.inspector==="open"||p.inspector==="closed")d.sdInspector=p.inspector;if(p.drawerCollapsed===true)d.sdDrawer="collapsed";if(typeof p.drawer==="number"&&isFinite(p.drawer)&&p.drawer>0)e.style.setProperty("--sd-drawer",Math.round(p.drawer)+"px");}catch(x){}})();`;
+
+export interface FitViewport {
+  x: number;
+  y: number;
+  zoom: number;
+}
+
+/**
+ * A fit clamped at a minimum zoom (on a phone) leaves the diagram wider or taller than the canvas, centred, so its
+ * start is off-screen. Returns the viewport moved so the diagram's left / top edge sits at the fit padding on each
+ * axis where it overflows; an axis that fits is left as it is (centred).
+ * `bounds` is the diagram in flow coordinates; `padding` is a share of the canvas per side.
+ */
+export function alignOverflowingFit(
+  viewport: FitViewport,
+  bounds: { x: number; y: number; width: number; height: number },
+  canvas: { width: number; height: number },
+  padding: number,
+): FitViewport {
+  const px = canvas.width * padding;
+  const py = canvas.height * padding;
+  // 1px of slack: an unclamped fit fills the padded box exactly.
+  const overX = bounds.width * viewport.zoom > canvas.width - 2 * px + 1;
+  const overY = bounds.height * viewport.zoom > canvas.height - 2 * py + 1;
+  return {
+    zoom: viewport.zoom,
+    x: overX ? px - bounds.x * viewport.zoom : viewport.x,
+    y: overY ? py - bounds.y * viewport.zoom : viewport.y,
+  };
+}

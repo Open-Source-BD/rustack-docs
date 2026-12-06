@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { Popover } from "@base-ui/react/popover";
 import {
   ArrowClockwiseIcon,
   ArrowCounterClockwiseIcon,
@@ -72,11 +73,7 @@ export function HeaderBar({
           <CloudCheckIcon aria-hidden="true" className="size-4" />
           <span className="max-sm:sr-only lg:@max-5xl:sr-only">{d.saved}</span>
         </span>
-        <Tooltip content={d.lead} className="max-w-80">
-          <IconButton size="xs" aria-label={d.about} aria-description={d.lead} className="[&_svg]:size-4.5">
-            <InfoIcon />
-          </IconButton>
-        </Tooltip>
+        <AboutToggletip dict={dict} />
       </div>
 
       <div role="toolbar" aria-label={d.title} className="ms-auto flex flex-wrap items-center gap-0.5 @md:gap-1">
@@ -157,5 +154,38 @@ export function HeaderBar({
         />
       </div>
     </div>
+  );
+}
+
+/**
+ * The ⓘ next to the title: a click (or tap, or Enter) toggletip with the page's lead. Expressive has no popover,
+ * so it is Base UI's, styled like Expressive's rich tooltip. Escape or a click outside closes it and focus goes
+ * back to the button.
+ */
+function AboutToggletip({ dict }: { dict: Dict }) {
+  const d = dict.sd;
+  return (
+    <Popover.Root>
+      <Popover.Trigger
+        render={<IconButton size="xs" aria-label={d.about} title={d.about} className="data-popup-open:bg-secondary-container data-popup-open:text-on-secondary-container [&_svg]:size-4.5" />}
+      >
+        <InfoIcon />
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Positioner side="bottom" align="start" sideOffset={6} collisionPadding={12} className="z-50">
+          <Popover.Popup
+            data-sd-about
+            className={cn(
+              "flex max-w-[min(20rem,calc(100vw-1.5rem))] flex-col gap-1 rounded-shape-medium bg-surface-container px-4 py-3 text-body-medium text-on-surface-variant shadow-elevation-2 outline-none",
+              "origin-(--transform-origin) motion-safe:transition-[transform,opacity] motion-safe:duration-150",
+              "data-starting-style:scale-95 data-starting-style:opacity-0 data-ending-style:scale-95 data-ending-style:opacity-0",
+            )}
+          >
+            <Popover.Title className="text-title-small text-on-surface">{d.title}</Popover.Title>
+            <Popover.Description>{d.lead}</Popover.Description>
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
   );
 }

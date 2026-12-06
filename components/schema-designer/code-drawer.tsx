@@ -59,6 +59,7 @@ export function CodeDrawer({
   collapsed,
   onCollapsedChange,
   mobile,
+  tabPanelOf,
   className,
 }: {
   id?: string;
@@ -73,6 +74,8 @@ export function CodeDrawer({
   onCollapsedChange: (collapsed: boolean) => void;
   /** Below lg: the Code tab's panel (no handle, no collapse). */
   mobile: boolean;
+  /** Below lg: the id of the tab this drawer is the panel of. */
+  tabPanelOf?: string;
   className?: string;
 }) {
   const d = dict.sd;
@@ -164,7 +167,8 @@ export function CodeDrawer({
     <section
       ref={section}
       id={id}
-      aria-labelledby="sd-output"
+      role={tabPanelOf ? "tabpanel" : undefined}
+      aria-labelledby={tabPanelOf ?? "sd-output"}
       data-sd-drawer
       className={cn(
         "relative flex min-h-0 flex-col bg-surface",
@@ -197,7 +201,7 @@ export function CodeDrawer({
           onFocus={measure}
           className="group/handle focus-ring absolute inset-x-0 -top-1.5 z-10 flex h-3 cursor-row-resize touch-none items-center justify-center outline-none"
         >
-          <span aria-hidden="true" className="h-1 w-10 rounded-pill bg-outline-variant transition-colors group-hover/handle:bg-outline group-focus-visible/handle:bg-primary" />
+          <span aria-hidden="true" className="h-1 w-10 rounded-pill bg-outline-variant motion-safe:transition-colors group-hover/handle:bg-outline group-focus-visible/handle:bg-primary" />
         </div>
       )}
 

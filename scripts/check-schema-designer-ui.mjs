@@ -114,6 +114,29 @@ const installColorHelpers = (page) =>
     window.__sdColor = { rgb, lum, contrast };
   });
 
+const INSPECTOR_BODY = "#sd-inspector-body";
+const COLUMN_ROWS = `${INSPECTOR_BODY} li[data-sd-column]`;
+
+/** Selects a table by clicking its row in the Tables rail. */
+const selectInRail = async (page, name) => {
+  await page.click(`::-p-xpath(//*[@id='sd-tables-list']//li/button[starts-with(normalize-space(), '${name}')])`);
+  await page.waitForFunction((n) => document.querySelector("#sd-inspector-body input")?.value === n, { timeout: 5_000 }, name);
+};
+
+/** Heights of the Inspector's column rows and which are expanded. */
+const columnRows = (page) =>
+  page.$$eval(COLUMN_ROWS, (rows) => rows.map((li) => ({ h: li.getBoundingClientRect().height, expanded: li.hasAttribute("data-expanded") })));
+
+/** A schema with a table that has no primary key (an error) and a camelCase name (a warning). */
+const SCHEMA_WITH_ISSUES = {
+  version: 1,
+  tables: [
+    { id: "t_a", name: "authors", x: 0, y: 0, columns: [{ id: "c_a_id", name: "id", type: "integer", pk: true, identity: true, nullable: false, unique: false, default: "" }] },
+    { id: "t_b", name: "BookList", x: 400, y: 0, columns: [{ id: "c_b_title", name: "title", type: "text", pk: false, identity: false, nullable: false, unique: false, default: "" }] },
+  ],
+  relations: [],
+};
+
 const autoLayout = (page) => page.click('[role="toolbar"] button[aria-label="Auto layout"]');
 
 /* ----------------------------------------------------------------- checks */
@@ -486,11 +509,11 @@ const CHECKS = [
         card.append(probe);
         const primary = getComputedStyle(probe).color;
         probe.remove();
-        return { shadow: s.boxShadow, outline: s.outlineStyle, primary, handle: getComputedStyle(card.querySelector(".sd-handle")).opacity };
+        return { shadow: s.boxShadow, primary, handle: getComputedStyle(card.querySelector(".sd-handle")).opacity };
       });
       assert(r, "no selected card");
       const ring = r.shadow !== "none" && r.shadow.includes("0px 0px 0px 2px") && r.shadow.includes(r.primary);
-      assert(ring || r.outline !== "none", `selected box-shadow ${r.shadow} (primary ${r.primary}), before ${before}`);
+      assert(ring, `selected box-shadow ${r.shadow} (primary ${r.primary}), before ${before}`);
       assert(r.handle === "1", `selected card handle opacity ${r.handle}`);
       await shot(page, "sd2-1440x900-selected");
     },
@@ -567,6 +590,344 @@ const CHECKS = [
       await page.click(mobileTab("Diagram"));
       await page.waitForSelector("#sd-canvas .react-flow__node-table", { visible: true });
       await noPageScroll(page);
+    },
+  },
+  /* ----------------------------------------------------------- inspector */
+  {
+    name: "Inspector, nothing selected: a short empty state with the hint and the Checks, no second tables list",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      const r = await page.evaluate((body) => {
+        const el = document.querySelector(body);
+        const tableNames = [...document.querySelectorAll("#sd-canvas [data-sd-table-name]")].map((n) => n.textContent);
+        return {
+          text: el.textContent,
+          tableButtons: [...el.querySelectorAll("button")].filter((b) => tableNames.some((n) => b.textContent.trim().startsWith(n))).length,
+          checks: !!el.querySelector("#sd-issues"),
+        };
+      }, INSPECTOR_BODY);
+      assert(r.text.includes("Nothing selected") && r.text.includes("Tables list"), `empty state text: ${r.text.slice(0, 120)}`);
+      assert(r.text.includes("Drag from the dot"), "no connect hint");
+      assert(r.checks, "no Checks section");
+      assert(r.tableButtons === 0, `${r.tableButtons} table buttons repeat the Tables rail`);
+      await shot(page, "sd3-1440x900-empty");
+    },
+  },
+  {
+    name: "Inspector: selecting a table shows compact column rows (<= 44px), none expanded; content cross-fades in",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      await selectInRail(page, "posts");
+      const rows = await columnRows(page);
+      assert(rows.length >= 3, `${rows.length} column rows`);
+      const tall = rows.filter((r) => r.h > 44);
+      assert(!tall.length, `rows taller than 44px: ${JSON.stringify(tall)}`);
+      assert(!rows.some((r) => r.expanded), "a row is expanded on selection");
+      const anim = await page.$eval(`${INSPECTOR_BODY} [data-sd-inspector-content]`, (el) => getComputedStyle(el).animationName);
+      assert(anim === "sd-fade-in", `inspector content animation ${anim}`);
+      // Collapsed editors are out of the focus order.
+      const inert = await page.$$eval(COLUMN_ROWS, (rows) => rows.every((li) => li.querySelector("[id^='sd-col-']:not([id^='sd-col-name'])").inert));
+      assert(inert, "a collapsed column editor is not inert");
+    },
+  },
+  {
+    name: "Inspector: clicking a column row expands it (animated; inputs focusable) and collapses the previous one",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      await selectInRail(page, "posts");
+      const rows = await page.$$(`${COLUMN_ROWS} > button`);
+      const before = (await columnRows(page))[1].h;
+      await rows[1].click();
+      await sleep(70);
+      const mid = (await columnRows(page))[1].h;
+      await sleep(350);
+      let now = await columnRows(page);
+      assert(now[1].expanded && now[1].h > before + 100, `row 2 after click: ${JSON.stringify(now[1])}, before ${before}`);
+      assert(mid > before && mid < now[1].h, `no height animation: ${before} -> ${mid} (70ms) -> ${now[1].h}`);
+      const focused = await page.evaluate((sel) => {
+        const input = document.querySelectorAll(sel)[1].querySelector("input");
+        input.focus();
+        return document.activeElement === input && !input.closest("[inert]");
+      }, COLUMN_ROWS);
+      assert(focused, "the expanded row's name input can't take focus");
+      await rows[2].click();
+      await sleep(350);
+      now = await columnRows(page);
+      assert(now[2].expanded && !now[1].expanded, `after clicking row 3: ${JSON.stringify(now.slice(0, 4))}`);
+      assert(now[1].h <= 44, `row 2 did not collapse (${now[1].h}px)`);
+      await shot(page, "sd3-1440x900-column-expanded");
+    },
+  },
+  {
+    name: "Inspector with reduced motion: a column row is expanded on the next frame",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+      await open(page);
+      await selectInRail(page, "posts");
+      const h = await page.evaluate(
+        (sel) =>
+          new Promise((resolve) => {
+            const li = document.querySelectorAll(sel)[1];
+            li.querySelector("button").click();
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve(li.getBoundingClientRect().height)));
+          }),
+        COLUMN_ROWS,
+      );
+      assert(h > 150, `row height right after expanding ${h}`);
+    },
+  },
+  {
+    name: "Inspector: Add column opens the new column and focuses its name",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+      await open(page);
+      await selectInRail(page, "tags");
+      const count = (await columnRows(page)).length;
+      await page.click(`::-p-xpath(//*[@id='sd-inspector-body']//button[normalize-space()='Add column'])`);
+      await sleep(150);
+      const rows = await columnRows(page);
+      const active = await page.evaluate(() => ({ id: document.activeElement?.id, value: document.activeElement?.value }));
+      assert(rows.length === count + 1 && rows.at(-1).expanded, `rows ${JSON.stringify(rows)}`);
+      assert(active.id?.startsWith("sd-col-name-") && active.value === `column_${count + 1}`, `focus on ${JSON.stringify(active)}`);
+    },
+  },
+  {
+    name: "Inspector: Backspace / Delete in a column field or on a row never delete the selected table",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+      await open(page);
+      const before = await nodeCount(page);
+      await selectInRail(page, "posts");
+      const row = (await page.$$(`${COLUMN_ROWS} > button`))[1];
+      await row.click();
+      const input = await page.$(`${COLUMN_ROWS}[data-expanded] input`);
+      const original = await input.evaluate((i) => i.value);
+      await input.click();
+      await page.keyboard.press("End");
+      await page.keyboard.press("Backspace");
+      await page.keyboard.press("Backspace");
+      await page.keyboard.press("Delete");
+      await sleep(150);
+      const typed = await input.evaluate((i) => i.value);
+      assert(typed === original.slice(0, -2), `input value ${typed} (was ${original})`);
+      // Focus on the row button itself (not a text field), then the delete keys again.
+      await row.focus();
+      await page.keyboard.press("Backspace");
+      await page.keyboard.press("Delete");
+      await sleep(150);
+      assert((await nodeCount(page)) === before, `${await nodeCount(page)} table cards, was ${before}`);
+      const selected = await page.$eval("#sd-canvas .react-flow__node-table.selected [data-sd-table-name]", (n) => n.textContent).catch(() => null);
+      assert(selected === "posts", `selected card ${selected}`);
+    },
+  },
+  {
+    name: "dark mode: Inspector fields are not black; the canvas is not black and cards stand off it",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "dark" }]);
+      await open(page);
+      await selectInRail(page, "posts");
+      await (await page.$$(`${COLUMN_ROWS} > button`))[0].click();
+      await sleep(350);
+      await installColorHelpers(page);
+      const r = await page.evaluate((body) => {
+        const { lum, rgb } = window.__sdColor;
+        const bg = (el) => getComputedStyle(el).backgroundColor;
+        const canvas = bg(document.querySelector("#sd-canvas .react-flow__background"));
+        return {
+          dark: lum(bg(document.body)) < 0.1,
+          fields: [...document.querySelectorAll(`${body} input:not([type=checkbox]), ${body} select`)].map((f) => rgb(bg(f)).join(",")),
+          canvas: rgb(canvas).join(","),
+          canvasLum: lum(canvas),
+          cardLum: lum(bg(document.querySelector("#sd-canvas .react-flow__node-table > div"))),
+        };
+      }, INSPECTOR_BODY);
+      assert(r.dark, "the page is not in dark mode");
+      assert(r.fields.length > 3 && !r.fields.includes("0,0,0"), `field backgrounds ${[...new Set(r.fields)].join(" | ")}`);
+      assert(r.canvas !== "0,0,0", "the canvas is pure black");
+      assert(r.cardLum - r.canvasLum >= 0.002, `card luminance ${r.cardLum.toFixed(4)} vs canvas ${r.canvasLum.toFixed(4)}`);
+      await shot(page, "sd3-1440x900-dark");
+    },
+  },
+  {
+    name: "light mode: a selected table's Inspector with a column open",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "light" }]);
+      await open(page);
+      await selectInRail(page, "users");
+      await (await page.$$(`${COLUMN_ROWS} > button`))[1].click();
+      await sleep(350);
+      await installColorHelpers(page);
+      const r = await page.evaluate((body) => {
+        const { lum, contrast } = window.__sdColor;
+        const input = document.querySelector(`${body} li[data-expanded] input`);
+        const s = getComputedStyle(input);
+        return { lum: lum(s.backgroundColor), text: contrast(s.color, s.backgroundColor) };
+      }, INSPECTOR_BODY);
+      assert(r.lum > 0.7 && r.text >= 4.5, `light field luminance ${r.lum.toFixed(3)}, text contrast ${r.text.toFixed(2)}`);
+      await shot(page, "sd3-1440x900-light");
+    },
+  },
+  {
+    name: "Checks: an issue chip selects its table",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.evaluateOnNewDocument((key, value) => localStorage.setItem(key, value), SCHEMA_KEY, JSON.stringify(SCHEMA_WITH_ISSUES));
+      await open(page);
+      const chips = await page.$$(`${INSPECTOR_BODY} button[data-sd-issue]`);
+      assert(chips.length >= 2, `${chips.length} issue chips`);
+      const bg = await chips[0].evaluate((c) => getComputedStyle(c).backgroundColor);
+      assert(bg !== "rgba(0, 0, 0, 0)", "the chip has no tonal background");
+      await chips[0].click();
+      await page.waitForFunction(() => document.querySelector("#sd-inspector-body input")?.value === "BookList", { timeout: 3_000 });
+      const selected = await page.$eval("#sd-canvas .react-flow__node-table.selected [data-sd-table-name]", (n) => n.textContent).catch(() => null);
+      assert(selected === "BookList", `selected card ${selected}`);
+    },
+  },
+  /* ------------------------------------------------------------- toolbar */
+  {
+    name: "the info button opens the lead on click; Escape closes it and focus returns",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      const info = 'button[aria-label="About the schema designer"]';
+      await page.click(info);
+      const pop = await page.waitForSelector("[data-sd-about]", { visible: true, timeout: 3_000 });
+      const text = await pop.evaluate((p) => p.textContent);
+      assert(text.includes("drag a column onto the column it references"), `popover text ${text}`);
+      assert((await page.$eval(info, (b) => b.getAttribute("aria-expanded"))) === "true", "trigger not aria-expanded");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("[data-sd-about]", { hidden: true, timeout: 3_000 });
+      assert(await page.$eval(info, (b) => document.activeElement === b), "focus did not return to the info button");
+    },
+  },
+  {
+    name: "375x812: tapping the info button shows the lead",
+    viewport: { width: 375, height: 812, isMobile: true, hasTouch: true },
+    async run(page) {
+      await open(page);
+      await page.tap('button[aria-label="About the schema designer"]');
+      const pop = await page.waitForSelector("[data-sd-about]", { visible: true, timeout: 3_000 });
+      const box = await pop.boundingBox();
+      assert(box.x >= 0 && box.x + box.width <= 375, `popover at ${box.x}..${box.x + box.width}`);
+    },
+  },
+  {
+    name: "menus by keyboard: Templates opens with Enter, Escape returns focus; a More item runs with Enter",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.evaluateOnNewDocument(() => {
+        window.__downloads = [];
+        const click = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function () {
+          if (this.download) return void window.__downloads.push(this.download);
+          return click.call(this);
+        };
+      });
+      await open(page);
+      const templatesSel = "::-p-xpath(//*[@role='toolbar']//button[normalize-space()='Templates'])";
+      await (await page.$(templatesSel)).focus();
+      await page.keyboard.press("Enter");
+      await page.waitForSelector("[role='menu']", { visible: true, timeout: 3_000 });
+      await page.keyboard.press("ArrowDown");
+      await sleep(50);
+      const inMenu = await page.evaluate(() => !!document.activeElement?.closest("[role='menu']"));
+      assert(inMenu, "focus is not in the menu after ArrowDown");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("[role='menu']", { hidden: true, timeout: 3_000 });
+      const back = await page.evaluate(() => document.activeElement?.textContent?.trim());
+      assert(back === "Templates", `focus after Escape is on "${back}"`);
+
+      await page.focus('[role="toolbar"] button[aria-label="More actions"]');
+      await page.keyboard.press("Enter");
+      await page.waitForSelector("[role='menu']", { visible: true, timeout: 3_000 });
+      for (let i = 0; i < 4; i++) {
+        const label = await page.evaluate(() => document.activeElement?.textContent?.trim());
+        if (label === "Export JSON") break;
+        await page.keyboard.press("ArrowDown");
+        await sleep(50);
+      }
+      assert((await page.evaluate(() => document.activeElement?.textContent?.trim())) === "Export JSON", "could not reach Export JSON");
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => window.__downloads.length > 0, { timeout: 3_000 });
+      const files = await page.evaluate(() => window.__downloads);
+      assert(files[0] === "schema.json", `downloaded ${files.join(", ")}`);
+    },
+  },
+  /* -------------------------------------------------------------- canvas */
+  {
+    name: "1440x900 with reduced motion: closing both rails re-fits; every card is inside the canvas",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+      await open(page);
+      await sleep(200);
+      await toggle(page, TABLES_RAIL);
+      await toggle(page, INSPECTOR_RAIL);
+      await sleep(300);
+      const out = await cardsOutsideCanvas(page);
+      assert(!out.length, `after closing both rails: ${out.join("; ")}`);
+      const fill = await page.evaluate(() => {
+        const c = document.getElementById("sd-canvas").getBoundingClientRect();
+        const rs = [...document.querySelectorAll("#sd-canvas .react-flow__node")].map((n) => n.getBoundingClientRect());
+        return (Math.max(...rs.map((r) => r.right)) - Math.min(...rs.map((r) => r.left))) / c.width;
+      });
+      assert(fill > 0.6, `the diagram spans only ${Math.round(fill * 100)}% of the wider canvas (fitted to the old width?)`);
+    },
+  },
+  {
+    name: "375x812: the leftmost table card starts inside the canvas (a clamped fit aligns to the left)",
+    viewport: { width: 375, height: 812, isMobile: true, hasTouch: true },
+    async run(page) {
+      await open(page);
+      await sleep(400);
+      const r = await page.evaluate(() => {
+        const c = document.getElementById("sd-canvas").getBoundingClientRect();
+        const rs = [...document.querySelectorAll("#sd-canvas .react-flow__node")].map((n) => n.getBoundingClientRect());
+        return { canvas: c.left, left: Math.min(...rs.map((r) => r.left)), top: Math.min(...rs.map((r) => r.top)), canvasTop: c.top };
+      });
+      assert(r.left >= r.canvas + 4, `leftmost card at ${r.left}, canvas starts at ${r.canvas}`);
+      assert(r.top >= r.canvasTop, `topmost card at ${r.top}, canvas top ${r.canvasTop}`);
+      await shot(page, "sd3-375x812-diagram");
+      // Back from another tab the same fit applies.
+      await page.click(mobileTab("Code"));
+      await page.click(mobileTab("Diagram"));
+      await sleep(400);
+      const left = await page.evaluate(() => Math.min(...[...document.querySelectorAll("#sd-canvas .react-flow__node")].map((n) => n.getBoundingClientRect().left)));
+      assert(left >= r.canvas + 4, `after switching tabs the leftmost card is at ${left}`);
+    },
+  },
+  {
+    name: "375x812: tabs control mounted panels (role=tabpanel, aria-labelledby the tab)",
+    viewport: { width: 375, height: 812, isMobile: true, hasTouch: true },
+    async run(page) {
+      await open(page);
+      const r = await page.evaluate(() =>
+        [...document.querySelectorAll("[role='tablist'][aria-label='Schema Designer'] [role='tab']")].map((tab) => {
+          const panel = document.getElementById(tab.getAttribute("aria-controls"));
+          return {
+            tab: tab.textContent.trim(),
+            panel: !!panel,
+            role: panel?.getAttribute("role"),
+            labelled: panel?.getAttribute("aria-labelledby") === tab.id && !!tab.id,
+            shown: !!panel?.checkVisibility(),
+            selected: tab.getAttribute("aria-selected") === "true",
+          };
+        }),
+      );
+      assert(r.length === 3, `${r.length} tabs`);
+      const bad = r.filter((t) => !t.panel || t.role !== "tabpanel" || !t.labelled || t.shown !== t.selected);
+      assert(!bad.length, JSON.stringify(bad));
+      await page.click(mobileTab("Tables"));
+      await page.waitForSelector("#sd-tables-panel", { visible: true });
+      await shot(page, "sd3-375x812-tables");
     },
   },
 ];
