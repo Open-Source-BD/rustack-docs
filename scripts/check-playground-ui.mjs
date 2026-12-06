@@ -612,6 +612,26 @@ const CHECKS = [
     },
   },
   {
+    name: "1440 and 1366, both rails open: the toolbar keeps the Database changed chip on one row",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await page.evaluateOnNewDocument((key) => localStorage.setItem(key, JSON.stringify({ examples: "open", schema: "open" })), PANELS_KEY);
+      for (const width of [1440, 1366]) {
+        await page.setViewport({ width, height: 900 });
+        // A fresh load each time (a goto to the same #hash URL would not reload), so the database starts unchanged.
+        if (width === 1440) await open(page, { hash: "#example=insert" });
+        else {
+          await page.reload({ waitUntil: "load" });
+          await waitReady(page);
+        }
+        await page.click(RUN);
+        await page.waitForFunction(() => document.querySelector('main [role="status"]')?.textContent.includes("Database changed"), { timeout: 10_000 });
+        const h = await page.evaluate(() => document.querySelector('main [role="status"]').parentElement.getBoundingClientRect().height);
+        assert(h <= 44, `${width}px: toolbar is ${h}px tall (wrapped)`);
+      }
+    },
+  },
+  {
     name: "an error switches to Messages with one alert",
     viewport: { width: 1440, height: 900 },
     async run(page) {

@@ -44,10 +44,12 @@ export function Toolbar({
         disabled={!ready || running}
         icon={<PlayIcon weight="fill" />}
         aria-keyshortcuts="Control+Enter Meta+Enter"
+        title={`${d.run} (${shortcut})`}
         className="max-lg:[--ex-control-height:2.75rem]"
       >
         {running ? d.running : d.run}
-        <kbd className="hidden rounded-shape-small bg-current/15 px-1.5 py-0.5 font-sans text-label-small sm:inline">{shortcut}</kbd>
+        {/* Dropped in a narrow toolbar so it stays on one row; aria-keyshortcuts and the editor hint still give the shortcut. */}
+        <kbd className="hidden rounded-shape-small bg-current/15 px-1.5 py-0.5 font-sans text-label-small sm:inline @max-[52rem]:hidden">{shortcut}</kbd>
       </Button>
       {/* Icon-only on phones (44px circles), so the bar fits one row; the label stays the accessible name. */}
       <Button variant="text" onClick={onReset} disabled={!canReset} aria-label={d.reset} title={d.reset} icon={<ArrowCounterClockwiseIcon />} className={SECONDARY}>

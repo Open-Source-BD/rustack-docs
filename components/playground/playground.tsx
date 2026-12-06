@@ -365,9 +365,11 @@ export function Playground({
             type="button"
             onClick={reset}
             disabled={!canReset}
+            aria-label={d.reset}
+            title={d.reset}
             className="state-layer focus-ring rounded-pill px-1.5 py-0.5 text-label-medium underline underline-offset-4 disabled:opacity-60 [--ex-control-height:1.5rem]"
           >
-            {d.reset}
+            {d.resetShort}
           </button>
         </span>
       )}
@@ -464,7 +466,8 @@ export function Playground({
         <Tabs value={mobileTab} onValueChange={(v) => setMobileTab(v as typeof mobileTab)} className="lg:hidden">
           <TabsList
             aria-label={d.title}
-            // A pill track instead of the underline: the selected tab carries the colour, so no indicator.
+            // A pill track instead of the underline: the selected tab carries the colour, so no indicator
+            // (the hidden span is the sliding indicator that TabsList in components/expressive/tabs.tsx renders).
             className="grid grid-cols-3 gap-1 rounded-pill border-0 bg-surface-container-low p-1 [&>span[aria-hidden=true]]:hidden"
           >
             <Tab value="code" aria-controls="pg-code" className={SEGMENT}>
@@ -587,7 +590,7 @@ export function Playground({
           ref={outputRef}
           tabIndex={-1}
           className={cn(
-            "flex min-h-64 flex-col overflow-hidden rounded-shape-large border border-outline-variant/60 outline-none max-lg:grow lg:min-h-0 lg:flex-1",
+            "focus-ring flex min-h-64 flex-col overflow-hidden rounded-shape-large border border-outline-variant/60 outline-none max-lg:grow lg:min-h-0 lg:flex-1",
             mobileTab !== "results" && "max-lg:hidden",
           )}
         >
