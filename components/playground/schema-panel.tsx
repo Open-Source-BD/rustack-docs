@@ -1,26 +1,56 @@
 "use client";
 
-import { DatabaseIcon } from "@phosphor-icons/react";
+import { DatabaseIcon, SidebarSimpleIcon } from "@phosphor-icons/react";
 
+import { IconButton } from "@/components/expressive/icon-button";
 import type { Dict } from "@/lib/i18n";
+import type { PanelState } from "@/lib/playground/workbench";
 
+const LIST_ID = "pg-schema-list";
+
+/**
+ * Tables and columns; clicking one inserts it into the editor. On desktop its width comes from the
+ * workbench grid (open or a thin rail, set by CSS before first paint); a container query hides the
+ * list when it is a rail. Below `lg` it sits under the editor, always open.
+ */
 export function SchemaPanel({
   schema,
   onInsert,
+  state,
+  onToggle,
   dict,
 }: {
   schema: Record<string, { name: string; type: string }[]>;
   onInsert: (text: string) => void;
+  /** Effective state after hydration; undefined until then. */
+  state: PanelState | undefined;
+  onToggle: () => void;
   dict: Dict;
 }) {
   const d = dict.pg;
   return (
-    <aside aria-labelledby="schema-title" className="border-t border-outline-variant/60 px-4 py-6 lg:col-span-2 xl:col-span-1 xl:overflow-y-auto xl:border-s xl:border-t-0">
-      <h2 id="schema-title" className="mb-3 flex items-center gap-2 text-title-small text-on-surface">
-        <DatabaseIcon aria-hidden="true" className="size-5" />
-        {d.schema}
-      </h2>
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-1">
+    <aside
+      aria-labelledby="schema-title"
+      className="@container border-t border-outline-variant/60 px-4 py-6 lg:flex lg:min-h-0 lg:flex-col lg:border-s lg:border-t-0 lg:p-0"
+    >
+      <div className="mb-3 flex items-center justify-between gap-2 lg:mb-0 lg:ps-4 lg:pe-2 lg:pt-2 lg:@max-[6rem]:justify-center lg:@max-[6rem]:px-0">
+        <h2 id="schema-title" className="flex min-w-0 items-center gap-2 text-title-small text-on-surface lg:@max-[6rem]:sr-only">
+          <DatabaseIcon aria-hidden="true" className="size-5 shrink-0" />
+          {d.schema}
+        </h2>
+        <IconButton
+          size="xs"
+          onClick={onToggle}
+          aria-expanded={state === undefined ? undefined : state === "open"}
+          aria-controls={LIST_ID}
+          aria-label={state === "closed" ? d.expandSchema : d.collapseSchema}
+          title={state === "closed" ? d.expandSchema : d.collapseSchema}
+          className="hidden lg:inline-flex"
+        >
+          <SidebarSimpleIcon className="-scale-x-100 rtl:scale-x-100" />
+        </IconButton>
+      </div>
+      <div id={LIST_ID} className="grid gap-3 sm:grid-cols-2 lg:min-h-0 lg:flex-1 lg:grid-cols-1 lg:content-start lg:overflow-y-auto lg:px-4 lg:pt-2 lg:pb-6 lg:@max-[6rem]:hidden">
         {Object.entries(schema).map(([table, cols]) => (
           <div key={table} className="rounded-shape-medium border border-outline-variant">
             <button

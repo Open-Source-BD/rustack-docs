@@ -5,6 +5,7 @@ import { Playground } from "@/components/playground/playground";
 import { highlight } from "@/lib/highlight";
 import { t } from "@/lib/i18n";
 import { categories, examples } from "@/lib/playground/examples";
+import { panelPrefsScript } from "@/lib/playground/workbench";
 import { SEED_SQL } from "@/lib/playground/seed";
 import { pageMetadata } from "@/lib/seo";
 import { isLocale, type Locale } from "@/lib/site";
@@ -31,6 +32,8 @@ export default async function PlaygroundPage({ params }: PageProps<"/[lang]/play
   return (
     <>
       <Header locale={locale} showMenu={false} />
+      {/* Stored panel open/closed choices, applied before first paint (the layout's CSS reads them). */}
+      <script dangerouslySetInnerHTML={{ __html: panelPrefsScript() }} />
       <Playground locale={locale} dict={t(locale)} examples={views} categories={categories} seed={SEED_SQL} />
     </>
   );

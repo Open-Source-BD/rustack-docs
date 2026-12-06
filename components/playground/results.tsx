@@ -43,7 +43,7 @@ export function DbStatus({ state, dict }: { state: DbState; dict: Dict }) {
   );
 }
 
-export function Results({ run, dict, db }: { run: RunState; dict: Dict; db: DbState }) {
+export function Results({ run, dict, db, onShowMessages }: { run: RunState; dict: Dict; db: DbState; onShowMessages: () => void }) {
   const d = dict.pg;
   if (db.status === "failed") {
     return <p className="p-2 text-body-medium text-on-error-container">{db.message}</p>;
@@ -52,16 +52,16 @@ export function Results({ run, dict, db }: { run: RunState; dict: Dict; db: DbSt
     return <p className="p-2 text-body-medium text-on-surface-variant">{d.runHint}</p>;
   }
   if (run.kind === "error") {
+    // The error itself is shown in Messages; point there.
     return (
-      <div role="alert" className="flex gap-3 rounded-shape-medium bg-error-container p-4 text-on-error-container">
-        <WarningCircleIcon aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
-        <div className="flex min-w-0 flex-col gap-1">
-          <p className="text-title-small">{d.error}</p>
-          <p className="font-mono text-body-medium break-words">{run.message}</p>
-          {run.detail && <p className="font-mono text-body-small break-words">{run.detail}</p>}
-          {run.hint && <p className="text-body-small">{run.hint}</p>}
-        </div>
-      </div>
+      <p className="flex items-center gap-2 p-2 text-body-medium text-on-surface">
+        <WarningCircleIcon aria-hidden="true" className="size-5 shrink-0 text-error" />
+        {d.error}
+        <span aria-hidden="true">·</span>
+        <button type="button" onClick={onShowMessages} className="focus-ring rounded-shape-extra-small text-label-large text-primary underline underline-offset-4">
+          {d.messages}
+        </button>
+      </p>
     );
   }
 
@@ -71,6 +71,45 @@ export function Results({ run, dict, db }: { run: RunState; dict: Dict; db: DbSt
       {results.map((res, i) => (
         <ResultBlock key={i} index={i + 1} total={results.length} res={res} dict={dict} />
       ))}
+    </div>
+  );
+}
+
+/** Per statement: its command and rows affected; on failure, the error with detail and hint. */
+export function Messages({ run, dict, note }: { run: RunState; dict: Dict; note: string }) {
+  const d = dict.pg;
+  return (
+    <div className="flex flex-col gap-3">
+      {run.kind === "error" && (
+        <div role="alert" className="flex gap-3 rounded-shape-medium bg-error-container p-4 text-on-error-container">
+          <WarningCircleIcon aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
+          <div className="flex min-w-0 flex-col gap-1">
+            <p className="text-title-small">{d.error}</p>
+            <p className="font-mono text-body-medium break-words">{run.message}</p>
+            {run.detail && <p className="font-mono text-body-small break-words">{run.detail}</p>}
+            {run.hint && <p className="text-body-small">{run.hint}</p>}
+          </div>
+        </div>
+      )}
+      {run.kind === "ok" && (
+        <ol className="flex flex-col gap-1 font-mono text-body-small text-on-surface-variant">
+          {run.results.map((res, i) => (
+            <li key={i} className="flex flex-wrap items-center gap-2">
+              <span className="text-label-medium tabular-nums">
+                {d.statement} {i + 1}
+              </span>
+              <span className="rounded-shape-extra-small bg-surface-container-high px-1.5 py-0.5 text-on-surface">{res.command ?? "OK"}</span>
+              {typeof res.affectedRows === "number" && (
+                <span>
+                  {res.affectedRows} {d.affected}
+                </span>
+              )}
+            </li>
+          ))}
+        </ol>
+      )}
+      {run.kind === "idle" && <p className="text-body-medium text-on-surface-variant">{d.runHint}</p>}
+      <p className="text-body-small text-on-surface-variant">{note}</p>
     </div>
   );
 }

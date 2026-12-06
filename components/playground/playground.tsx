@@ -2,19 +2,22 @@
 
 import * as React from "react";
 import type { SQLNamespace } from "@codemirror/lang-sql";
-import { ArrowCounterClockwiseIcon, LinkSimpleIcon, PlayIcon, TableIcon } from "@phosphor-icons/react";
 
-import { Button } from "@/components/expressive/button";
 import { CodeBlock } from "@/components/expressive/code-block";
 import { Tab, Tabs, TabsList, TabsPanel } from "@/components/expressive/tabs";
+import { cn } from "@/lib/expressive/utils";
 import type { Dict } from "@/lib/i18n";
 import type { Category, Example } from "@/lib/playground/examples";
+import { neighbors, type PanelState } from "@/lib/playground/workbench";
 import type { Locale } from "@/lib/site";
 import { createDatabase, readSchema, type DbState, type PgDb, type RunState } from "./db";
 import { ExampleList } from "./example-list";
-import { DbStatus, Results } from "./results";
+import { LessonBar } from "./lesson-bar";
+import { DbStatus, Messages, Results } from "./results";
 import { SchemaPanel } from "./schema-panel";
 import { SqlEditor, type SqlEditorHandle } from "./sql-editor";
+import { Toolbar } from "./toolbar";
+import { usePanels, useWideScreen } from "./use-panels";
 
 /* ------------------------------------------------------------------ types */
 
@@ -75,7 +78,7 @@ export function Playground({
   const [sql, setSql] = React.useState(examples[0]!.sql);
   const [run, setRun] = React.useState<RunState>({ kind: "idle" });
   const [running, setRunning] = React.useState(false);
-  const [tab, setTab] = React.useState<"sql" | "seaorm">("sql");
+  const [codeTab, setCodeTab] = React.useState<"sql" | "seaorm">("sql");
   const [notice, setNotice] = React.useState("");
   const editor = React.useRef<SqlEditorHandle>(null);
   const dbRef = React.useRef<PgDb | null>(null);
@@ -187,20 +190,63 @@ export function Playground({
     () => /Mac|iPhone|iPad/.test(navigator.platform),
     () => false,
   );
+  const isHydrated = React.useSyncExternalStore(
+    noop,
+    () => true,
+    () => false,
+  );
+
+  const ids = React.useMemo(() => examples.map((e) => e.id), [examples]);
+  const { index, prev, next } = neighbors(ids, exampleId);
+  const panels = usePanels();
+  const wide = useWideScreen();
+  const examplesState: PanelState | undefined = isHydrated ? (panels.examples ?? "open") : undefined;
+  const schemaState: PanelState | undefined = isHydrated ? (panels.schema ?? (wide ? "open" : "closed")) : undefined;
+  const [outputTab, setOutputTab] = React.useState<"results" | "messages">("results");
+
+  // Rows of the last statement that returned a result set, for the status line.
+  const lastSet = run.kind === "ok" ? [...run.results].reverse().find((r) => r.fields.length) : undefined;
+  const status = (
+    <>
+      <DbStatus state={db} dict={dict} />
+      {run.kind !== "idle" && (
+        <span className="shrink-0 tabular-nums">
+          {run.kind === "error" ? d.error : lastSet ? `${lastSet.rows.length} ${lastSet.rows.length === 1 ? d.row : d.rows}` : "OK"} · {run.ms.toFixed(1)} {d.ms}
+        </span>
+      )}
+      {notice && (
+        <span className="truncate" title={notice}>
+          {notice}
+        </span>
+      )}
+    </>
+  );
 
   return (
-    <div className="mx-auto grid max-w-[110rem] lg:h-[calc(100dvh-4rem)] lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_16rem]">
-      {/* ------------------------------------------------ examples (desktop) */}
-      <nav aria-label={d.examples} className="hidden overflow-y-auto border-e border-outline-variant/60 px-3 py-6 lg:block">
-        <ExampleList locale={locale} examples={examples} categories={categories} current={exampleId} onChoose={choose} />
-      </nav>
+    <div
+      className={cn(
+        // Fills the viewport under the 64px header and its 1px bottom border.
+        "mx-auto max-w-[110rem] lg:grid lg:h-[calc(100dvh-4rem-1px)] lg:overflow-hidden",
+        "lg:grid-cols-[var(--pg-examples)_minmax(0,1fr)_var(--pg-schema)]",
+        // Panel widths: CSS defaults, overridden by <html data-pg-*> (set before first paint).
+        "lg:[--pg-examples:16rem] lg:[[data-pg-examples=closed]_&]:[--pg-examples:3rem]",
+        "lg:[--pg-schema:3rem] lg:[[data-pg-schema=open]_&]:[--pg-schema:15rem] xl:[--pg-schema:15rem] xl:[[data-pg-schema=closed]_&]:[--pg-schema:3rem]",
+      )}
+    >
+      <ExampleList
+        locale={locale}
+        examples={examples}
+        categories={categories}
+        current={exampleId}
+        onChoose={choose}
+        state={examplesState}
+        onToggle={() => panels.toggle("examples")}
+        dict={dict}
+      />
 
       {/* ------------------------------------------------------------- main */}
-      <main id="main" tabIndex={-1} className="flex min-w-0 flex-col gap-4 px-4 py-6 outline-none sm:px-6 lg:overflow-y-auto [&>*]:shrink-0">
-        <header className="flex flex-col gap-2">
-          <h1 className="text-headline-small font-semibold text-on-surface">{d.title}</h1>
-          <p className="max-w-3xl text-body-medium text-on-surface-variant">{d.lead}</p>
-        </header>
+      <main id="main" tabIndex={-1} className="flex min-w-0 flex-col gap-3 px-4 py-4 outline-none sm:px-6 lg:min-h-0 lg:overflow-hidden lg:py-3 [&>*]:shrink-0">
+        <h1 className="sr-only">{d.title}</h1>
 
         {/* Examples on small screens: a native select is the most usable picker there. */}
         <label className="flex flex-col gap-1 lg:hidden">
@@ -225,8 +271,19 @@ export function Playground({
           </select>
         </label>
 
+        <LessonBar
+          index={index}
+          total={examples.length}
+          title={example ? example.title[locale] : d.title}
+          description={example ? example.description[locale] : d.lead}
+          prev={prev}
+          next={index === -1 ? ids[0] : next}
+          onNavigate={choose}
+          dict={dict}
+        />
+
         {emptyDb && (
-          <div className="flex flex-wrap items-center gap-3 rounded-shape-large bg-tertiary-container px-4 py-3 text-on-tertiary-container">
+          <div className="flex flex-wrap items-center gap-3 rounded-shape-large bg-tertiary-container px-4 py-2 text-on-tertiary-container">
             <p className="text-body-medium">{d.emptyDb}</p>
             <a href="#example=all-users" className="focus-ring rounded-shape-extra-small text-label-large underline underline-offset-4">
               {d.loadSample}
@@ -234,91 +291,84 @@ export function Playground({
           </div>
         )}
 
-        {example && (
-          <div className="rounded-shape-large bg-surface-container-low px-4 py-3">
-            <p className="text-title-small text-on-surface">{example.title[locale]}</p>
-            <p className="text-body-medium text-on-surface-variant">{example.description[locale]}</p>
-          </div>
-        )}
-
-        {/* Toolbar */}
-        <div className="flex flex-wrap items-center gap-2">
-          <Button onClick={execute} disabled={!ready || running} icon={<PlayIcon weight="fill" />} aria-keyshortcuts="Control+Enter Meta+Enter">
-            {running ? d.running : d.run}
-          </Button>
-          <Button variant="text" onClick={reset} disabled={db.status === "loading"} icon={<ArrowCounterClockwiseIcon />}>
-            {d.reset}
-          </Button>
-          <Button variant="text" onClick={share} icon={<LinkSimpleIcon />}>
-            {d.share}
-          </Button>
-          <span className="ms-auto hidden text-label-medium text-on-surface-variant sm:inline">
-            {isMacLike ? d.runHint.replace("Ctrl", "⌘") : d.runHint}
-          </span>
-        </div>
-
-        <p role="status" aria-live="polite" className="sr-only">
-          {notice}
-        </p>
-        {notice && <p className="break-all text-body-small text-on-surface-variant">{notice}</p>}
-
-        {/* Editor / SeaORM */}
-        <Tabs value={tab} onValueChange={(v) => setTab(v as "sql" | "seaorm")} className="flex flex-col">
-          <TabsList aria-label={d.title} variant="secondary">
-            <Tab value="sql">{d.sql}</Tab>
-            <Tab value="seaorm">{d.seaorm}</Tab>
+        {/* SQL | SeaORM: tabs below xl, side by side from xl. */}
+        <Tabs value={codeTab} onValueChange={(v) => setCodeTab(v as "sql" | "seaorm")} className="flex flex-col lg:min-h-0 lg:basis-[40%]">
+          <TabsList aria-label={d.title} variant="secondary" className="xl:hidden">
+            <Tab value="sql" aria-controls="pg-sql-pane">
+              {d.sql}
+            </Tab>
+            <Tab value="seaorm" aria-controls="pg-seaorm-pane">
+              {d.seaorm}
+            </Tab>
           </TabsList>
-          <TabsPanel value="sql" keepMounted className="mt-3 h-64 overflow-hidden rounded-shape-large ring-1 ring-outline-variant lg:h-[30vh] lg:min-h-56">
-            <SqlEditor
-              ref={editor}
-              value={sql}
-              onChange={(v) => setSql(v)}
-              onRun={execute}
-              schema={completion}
-              label={d.editorLabel}
-              placeholder="SELECT * FROM posts;"
-            />
-          </TabsPanel>
-          <TabsPanel value="seaorm" className="mt-3 flex flex-col gap-2 lg:h-[30vh] lg:min-h-56 lg:overflow-y-auto">
-            {example ? (
-              <>
-                <p className="text-body-small text-on-surface-variant">{d.seaormNote}</p>
-                <CodeBlock
-                  className="bg-surface-container-lowest ring-1 ring-outline-variant"
-                  code={example.seaorm}
-                  html={example.seaormHtml}
-                  language="rust"
-                  labels={{ copy: dict.copy, copied: dict.copied }}
+          <div className="mt-3 grid min-h-0 flex-1 gap-3 xl:mt-0 xl:grid-cols-2">
+            <section
+              id="pg-sql-pane"
+              aria-label={d.sql}
+              className={cn("flex min-h-0 flex-col gap-1", codeTab !== "sql" && "max-xl:hidden")}
+            >
+              <h2 className="hidden text-label-large text-on-surface-variant xl:block">{d.sql}</h2>
+              <div className="h-64 overflow-hidden rounded-shape-large ring-1 ring-outline-variant lg:h-auto lg:min-h-0 lg:flex-1">
+                <SqlEditor
+                  ref={editor}
+                  value={sql}
+                  onChange={(v) => setSql(v)}
+                  onRun={execute}
+                  schema={completion}
+                  label={d.editorLabel}
+                  placeholder="SELECT * FROM posts;"
                 />
-              </>
-            ) : (
-              <p className="text-body-medium text-on-surface-variant">{d.pickExample}</p>
-            )}
-          </TabsPanel>
+              </div>
+            </section>
+            <section
+              id="pg-seaorm-pane"
+              aria-label={d.seaorm}
+              className={cn("flex min-h-0 flex-col gap-1", codeTab !== "seaorm" && "max-xl:hidden")}
+            >
+              <h2 className="hidden text-label-large text-on-surface-variant xl:block">{d.seaorm}</h2>
+              <div className="flex min-h-0 flex-1 flex-col gap-2 lg:overflow-y-auto">
+                {example ? (
+                  <>
+                    <p className="text-body-small text-on-surface-variant">{d.seaormNote}</p>
+                    <CodeBlock
+                      className="bg-surface-container-lowest ring-1 ring-outline-variant"
+                      code={example.seaorm}
+                      html={example.seaormHtml}
+                      language="rust"
+                      labels={{ copy: dict.copy, copied: dict.copied }}
+                    />
+                  </>
+                ) : (
+                  <p className="text-body-medium text-on-surface-variant">{d.pickExample}</p>
+                )}
+              </div>
+            </section>
+          </div>
         </Tabs>
 
-        {/* Results */}
-        <section aria-labelledby="results-title" className="flex min-h-48 flex-col gap-3 lg:min-h-80 lg:flex-1">
-          <div className="flex flex-wrap items-center gap-3">
-            <h2 id="results-title" className="flex items-center gap-2 text-title-medium text-on-surface">
-              <TableIcon aria-hidden="true" className="size-5" />
-              {d.results}
-            </h2>
-            <DbStatus state={db} dict={dict} />
-            {run.kind !== "idle" && (
-              <span className="text-label-medium text-on-surface-variant tabular-nums">
-                {run.ms.toFixed(1)} {d.ms}
-              </span>
-            )}
-          </div>
-          <div className="min-h-0 flex-1 overflow-y-auto rounded-shape-large bg-surface-container-low p-3" aria-live="polite">
-            <Results run={run} dict={dict} db={db} />
-          </div>
-          <p className="text-body-small text-on-surface-variant">{emptyDb ? d.localNoteEmpty : d.localNote}</p>
+        <Toolbar onRun={execute} onReset={reset} onShare={share} running={running} ready={ready} status={status} isMacLike={isMacLike} dict={dict} />
+
+        {/* Results | Messages: takes the rest of the height. */}
+        <section aria-label={d.results} data-pg-output className="flex min-h-64 flex-col lg:min-h-0 lg:flex-1">
+          <Tabs value={outputTab} onValueChange={(v) => setOutputTab(v as "results" | "messages")} className="flex min-h-0 flex-1 flex-col">
+            <TabsList aria-label={d.results} variant="secondary" scrollable>
+              <Tab value="results">{d.results}</Tab>
+              <Tab value="messages">{d.messages}</Tab>
+            </TabsList>
+            <TabsPanel value="results" className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-shape-large bg-surface-container-low p-3">
+              <Results run={run} dict={dict} db={db} onShowMessages={() => setOutputTab("messages")} />
+            </TabsPanel>
+            <TabsPanel value="messages" className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-shape-large bg-surface-container-low p-3">
+              <Messages run={run} dict={dict} note={emptyDb ? d.localNoteEmpty : d.localNote} />
+            </TabsPanel>
+          </Tabs>
         </section>
       </main>
 
-      <SchemaPanel schema={schema} onInsert={(text) => editor.current?.insert(text)} dict={dict} />
+      <SchemaPanel schema={schema} onInsert={(text) => {
+          setCodeTab("sql");
+          editor.current?.insert(text);
+        }} state={schemaState} onToggle={() => panels.toggle("schema")} dict={dict} />
     </div>
   );
 }
