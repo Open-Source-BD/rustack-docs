@@ -1,6 +1,6 @@
 "use client";
 
-import { CheckIcon, WarningCircleIcon } from "@phosphor-icons/react";
+import { WarningCircleIcon } from "@phosphor-icons/react";
 
 import type { Dict } from "@/lib/i18n";
 import { cn } from "@/lib/expressive/utils";
@@ -22,27 +22,51 @@ export function stageText(state: Extract<DbState, { status: "loading" }>, dict: 
   return state.stage === "engine" ? dict.pg.stageEngine : dict.pg.stageSeed;
 }
 
-export function DbStatus({ state, dict }: { state: DbState; dict: Dict }) {
+/**
+ * The toolbar's one status pill: a dot and the database stage, or "Ready" / the last run's rows and time /
+ * "Error", then the engine. A database that failed to load turns the whole pill into an error.
+ */
+export function StatusPill({
+  state,
+  run,
+  compact = false,
+  dict,
+}: {
+  state: DbState;
+  run?: { kind: "ok" | "error"; text: string };
+  /** Leaves the engine to the tooltip, so the pill and a chip beside it fit one row. */
+  compact?: boolean;
+  dict: Dict;
+}) {
   const d = dict.pg;
-  const base = "inline-flex items-center gap-1.5 rounded-pill px-2.5 py-1 text-label-medium [--ex-control-height:1.75rem]";
-  if (state.status === "loading")
-    return (
-      <span className={cn(base, "bg-surface-container-high text-on-surface-variant")}>
-        <span aria-hidden="true" className="size-2 animate-pulse rounded-shape-full bg-current" />
-        {stageText(state, dict)}
-      </span>
-    );
+  const base = "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-pill px-3 text-label-medium whitespace-nowrap";
   if (state.status === "failed")
     return (
-      <span className={cn(base, "bg-error-container text-on-error-container")}>
+      <span data-pg-status-pill className={cn(base, "bg-error-container text-on-error-container")}>
         <WarningCircleIcon aria-hidden="true" className="size-4" />
         {d.loadFailed}
       </span>
     );
+  const dot = "size-2 shrink-0 rounded-shape-full";
+  if (state.status === "loading")
+    return (
+      <span data-pg-status-pill className={cn(base, "bg-surface-container text-on-surface-variant")}>
+        <span aria-hidden="true" className={cn(dot, "bg-current motion-safe:animate-pulse")} />
+        {stageText(state, dict)}
+      </span>
+    );
   return (
-    <span className={cn(base, "bg-tertiary-container text-on-tertiary-container")} title={d.engine}>
-      <CheckIcon aria-hidden="true" className="size-4" />
-      {d.ready} · PostgreSQL 19
+    <span data-pg-status-pill className={cn(base, "bg-surface-container text-on-surface-variant")} title={d.engine}>
+      <span aria-hidden="true" className={cn(dot, run?.kind === "error" ? "bg-error" : "bg-tertiary")} />
+      <span className={cn("tabular-nums", run ? "text-on-surface" : undefined)}>{run ? run.text : d.ready}</span>
+      {!compact && (
+        <>
+          <span aria-hidden="true" className="max-sm:hidden">
+            ·
+          </span>
+          <span className="max-sm:hidden">PostgreSQL 19</span>
+        </>
+      )}
     </span>
   );
 }
@@ -168,7 +192,7 @@ function ResultBlock({ index, total, res, dict }: { index: number; total: number
     return (
       <figure className="flex flex-col gap-1">
         <figcaption className="text-label-medium text-on-surface-variant">{total > 1 ? `${label} · EXPLAIN` : "EXPLAIN"}</figcaption>
-        <pre className="overflow-x-auto rounded-shape-medium bg-surface-container-lowest p-3 font-mono text-body-small text-on-surface">
+        <pre className="overflow-x-auto rounded-shape-medium bg-surface-container-low p-3 font-mono text-body-small text-on-surface">
           {res.rows.map((r) => String(r[0])).join("\n")}
         </pre>
       </figure>
@@ -184,7 +208,7 @@ function ResultBlock({ index, total, res, dict }: { index: number; total: number
           {d.noRows}
         </p>
       ) : (
-        <div role="region" aria-label={caption} tabIndex={0} className="focus-ring max-h-[60vh] overflow-auto rounded-shape-medium border border-outline-variant bg-surface-container-lowest">
+        <div role="region" aria-label={caption} tabIndex={0} className="focus-ring max-h-[60vh] overflow-auto rounded-shape-medium border border-outline-variant/60">
           <table className="w-full border-separate border-spacing-0 text-start text-body-small">
             <caption className="caption-top px-3 py-2 text-start text-label-medium text-on-surface-variant">{caption}</caption>
             <thead className="sticky top-0 z-1 bg-surface-container">
@@ -194,7 +218,7 @@ function ResultBlock({ index, total, res, dict }: { index: number; total: number
                     key={i}
                     scope="col"
                     className={cn(
-                      "border-b border-outline-variant px-3 py-2 font-mono text-label-medium whitespace-nowrap text-on-surface",
+                      "border-b border-outline-variant/60 px-3 py-2 font-mono text-label-medium whitespace-nowrap text-on-surface-variant",
                       NUMERIC_TYPES.has(f.dataTypeID) ? "text-end" : "text-start",
                     )}
                   >
@@ -205,7 +229,7 @@ function ResultBlock({ index, total, res, dict }: { index: number; total: number
             </thead>
             <tbody>
               {res.rows.slice(0, MAX_ROWS).map((row, r) => (
-                <tr key={r} className="odd:bg-surface-container-lowest even:bg-surface-container-low">
+                <tr key={r} className="even:bg-surface-container-low">
                   {row.map((cell, c) => {
                     const { text, muted } = formatCell(cell);
                     const numeric = typeof cell === "number" || typeof cell === "bigint";

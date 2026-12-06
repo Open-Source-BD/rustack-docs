@@ -3,10 +3,9 @@
 import * as React from "react";
 import { flushSync } from "react-dom";
 import type { SQLNamespace } from "@codemirror/lang-sql";
-import { ListIcon } from "@phosphor-icons/react";
+import { InfoIcon, ListIcon } from "@phosphor-icons/react";
 
 import { lazyLoader, useLazyDialog } from "@/components/docs/use-lazy-dialog";
-import { CodeBlock } from "@/components/expressive/code-block";
 import { IconButton } from "@/components/expressive/icon-button";
 import { Tab, Tabs, TabsList, TabsPanel } from "@/components/expressive/tabs";
 import { cn } from "@/lib/expressive/utils";
@@ -14,10 +13,11 @@ import type { Dict } from "@/lib/i18n";
 import type { Category, Example } from "@/lib/playground/examples";
 import { errorLocation, neighbors, shouldAutoRun, sqlMutates, type PanelState } from "@/lib/playground/workbench";
 import type { Locale } from "@/lib/site";
+import { CodeCard } from "./code-card";
 import { createDatabase, readSchema, type DbState, type PgDb, type RunState } from "./db";
 import { ExampleList } from "./example-list";
 import { LessonBar } from "./lesson-bar";
-import { DbStatus, Messages, Results } from "./results";
+import { Messages, Results, StatusPill } from "./results";
 import { SchemaPanel } from "./schema-panel";
 import { SqlEditor, type SqlEditorHandle } from "./sql-editor";
 import { Toolbar } from "./toolbar";
@@ -345,18 +345,18 @@ export function Playground({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Status: database stage, then the last run's rows and time (the last statement that returned rows, else rows affected).
-  let runStatus: string | undefined;
+  // Status pill: database stage, then the last run's rows and time (the last statement that returned rows, else rows affected).
+  let runStatus: { kind: "ok" | "error"; text: string } | undefined;
   let runRows: number | undefined;
-  if (run.kind === "error") runStatus = d.failed;
+  if (run.kind === "error") runStatus = { kind: "error", text: d.failed };
   else if (run.kind === "ok") {
     const last = [...run.results].reverse();
     runRows = last.find((r) => r.fields.length)?.rows.length ?? last.find((r) => typeof r.affectedRows === "number")?.affectedRows ?? 0;
-    runStatus = (runRows === 1 ? d.rowsTimeOne : d.rowsTime).replace("{rows}", String(runRows)).replace("{ms}", run.ms.toFixed(1));
+    runStatus = { kind: "ok", text: (runRows === 1 ? d.rowsTimeOne : d.rowsTime).replace("{rows}", String(runRows)).replace("{ms}", run.ms.toFixed(1)) };
   }
   const status = (
     <>
-      <DbStatus state={db} dict={dict} />
+      <StatusPill state={db} run={runStatus} compact={dbChanged} dict={dict} />
       {dbChanged && (
         <span className="inline-flex shrink-0 items-center gap-1 rounded-pill bg-secondary-container py-0.5 ps-2.5 pe-1 text-label-medium text-on-secondary-container">
           {d.dbChanged}
@@ -371,7 +371,6 @@ export function Playground({
           </button>
         </span>
       )}
-      {runStatus && <span className="shrink-0 tabular-nums">{runStatus}</span>}
       {notice && (
         <span className="truncate" title={notice}>
           {notice}
@@ -418,12 +417,13 @@ export function Playground({
       />
 
       {/* ------------------------------------------------------------- main */}
-      <main id="main" tabIndex={-1} className="flex min-w-0 flex-col gap-3 px-4 pt-4 outline-none max-lg:min-h-[calc(100dvh-4rem-1px)] sm:px-6 lg:min-h-0 lg:overflow-hidden lg:py-3 [&>*]:shrink-0">
+      <main id="main" tabIndex={-1} className="flex min-w-0 flex-col gap-3.5 px-4 pt-4 outline-none max-lg:min-h-[calc(100dvh-4rem-1px)] sm:px-6 lg:min-h-0 lg:overflow-hidden lg:pt-4.5 lg:pb-5 [&>*]:shrink-0">
         <h1 className="sr-only">{d.title}</h1>
 
         <LessonBar
           index={index}
           total={examples.length}
+          progress={index >= 0 ? (index + 1) / examples.length : 0}
           title={example ? example.title[locale] : d.title}
           description={example ? example.description[locale] : d.lead}
           prev={prev}
@@ -493,14 +493,19 @@ export function Playground({
               {d.seaorm}
             </Tab>
           </TabsList>
-          <div className="mt-3 grid min-h-0 flex-1 gap-3 xl:mt-0 xl:grid-cols-2">
-            <section
+          {/* One grid row, so both cards share one height; each body scrolls on its own. */}
+          <div className="mt-3.5 grid min-h-0 flex-1 gap-3.5 xl:mt-0 xl:grid-cols-2">
+            <CodeCard
               id="pg-sql-pane"
               aria-label={d.sql}
-              className={cn("flex min-h-0 flex-col gap-1", codeTab !== "sql" && "max-xl:hidden")}
+              title={d.sql}
+              label={d.editable}
+              copyText={sql}
+              copyLabel={`${dict.copy} ${d.sql}`}
+              copiedLabel={dict.copied}
+              className={cn(codeTab !== "sql" && "max-xl:hidden")}
             >
-              <h2 className="hidden text-label-large text-on-surface-variant xl:block">{d.sql}</h2>
-              <div className="min-h-64 flex-1 overflow-hidden rounded-shape-large ring-1 ring-outline-variant lg:min-h-0">
+              <div className="min-h-64 flex-1 lg:min-h-0">
                 <SqlEditor
                   ref={editor}
                   value={sql}
@@ -511,30 +516,39 @@ export function Playground({
                   placeholder="SELECT * FROM posts;"
                 />
               </div>
-            </section>
-            <section
+            </CodeCard>
+            <CodeCard
               id="pg-seaorm-pane"
               aria-label={d.seaorm}
-              className={cn("flex min-h-0 flex-col gap-1", codeTab !== "seaorm" && "max-xl:hidden")}
+              title={d.seaormName}
+              label={d.rustReadOnly}
+              actions={
+                example && (
+                  <IconButton size="xs" aria-label={d.seaormInfo} title={d.seaormNote} className="[&_svg]:size-4.5">
+                    <InfoIcon />
+                  </IconButton>
+                )
+              }
+              copyText={example?.seaorm}
+              copyLabel={`${dict.copy} ${d.seaormName}`}
+              copiedLabel={dict.copied}
+              className={cn(codeTab !== "seaorm" && "max-xl:hidden")}
             >
-              <h2 className="hidden text-label-large text-on-surface-variant xl:block">{d.seaorm}</h2>
-              <div className="flex min-h-0 flex-1 flex-col gap-2 lg:overflow-y-auto">
-                {example ? (
-                  <>
-                    <p className="text-body-small text-on-surface-variant">{d.seaormNote}</p>
-                    <CodeBlock
-                      className="bg-surface-container-lowest ring-1 ring-outline-variant"
-                      code={example.seaorm}
-                      html={example.seaormHtml}
-                      language="rust"
-                      labels={{ copy: dict.copy, copied: dict.copied }}
-                    />
-                  </>
-                ) : (
-                  <p className="text-body-medium text-on-surface-variant">{d.pickExample}</p>
-                )}
-              </div>
-            </section>
+              {example ? (
+                // Scrolls inside the card from lg; below it the card grows with the code and only scrolls sideways.
+                <div
+                  data-pg-card-body
+                  tabIndex={0}
+                  className={cn(
+                    "focus-ring min-h-0 flex-1 outline-none max-lg:overflow-x-auto lg:overflow-auto",
+                    "[&_pre]:m-0 [&_pre]:w-max [&_pre]:min-w-full [&_pre]:bg-transparent! [&_pre]:px-4 [&_pre]:py-3 [&_pre]:font-mono [&_pre]:text-[14px] [&_pre]:leading-[1.6]",
+                  )}
+                  dangerouslySetInnerHTML={{ __html: example.seaormHtml }}
+                />
+              ) : (
+                <p className="p-4 text-body-medium text-on-surface-variant">{d.pickExample}</p>
+              )}
+            </CodeCard>
           </div>
         </Tabs>
 
@@ -561,14 +575,17 @@ export function Playground({
           data-pg-output
           ref={outputRef}
           tabIndex={-1}
-          className={cn("flex min-h-64 flex-col max-lg:grow lg:min-h-0 lg:flex-1", mobileTab !== "results" && "max-lg:hidden")}
+          className={cn(
+            "flex min-h-64 flex-col overflow-hidden rounded-shape-large border border-outline-variant/60 outline-none max-lg:grow lg:min-h-0 lg:flex-1",
+            mobileTab !== "results" && "max-lg:hidden",
+          )}
         >
           <Tabs value={outputTab} onValueChange={(v) => setOutputTab(v as "results" | "messages")} className="flex min-h-0 flex-1 flex-col">
-            <TabsList aria-label={d.output} variant="secondary" scrollable>
+            <TabsList aria-label={d.output} variant="secondary" scrollable className="border-outline-variant/60 px-2.5 [&>[data-slot=tab]]:h-11">
               <Tab value="results">{d.results}</Tab>
               <Tab value="messages">{d.messages}</Tab>
             </TabsList>
-            <TabsPanel value="results" className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-shape-large bg-surface-container-low p-3">
+            <TabsPanel value="results" className="min-h-0 flex-1 overflow-y-auto p-3">
               <Results
                 run={run}
                 dict={dict}
@@ -577,7 +594,7 @@ export function Playground({
                 onShowMessages={() => setOutputTab("messages")}
               />
             </TabsPanel>
-            <TabsPanel keepMounted value="messages" className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-shape-large bg-surface-container-low p-3">
+            <TabsPanel keepMounted value="messages" className="min-h-0 flex-1 overflow-y-auto p-3">
               <Messages run={run} dict={dict} runHint={runHint} note={emptyDb ? d.localNoteEmpty : d.localNote} />
             </TabsPanel>
           </Tabs>

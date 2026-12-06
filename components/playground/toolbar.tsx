@@ -7,7 +7,7 @@ import { Button } from "@/components/expressive/button";
 import { cn } from "@/lib/expressive/utils";
 import type { Dict } from "@/lib/i18n";
 
-/** Run (with the platform's shortcut), Reset database, Copy link, and a live status line. */
+/** Run (with the platform's shortcut), Reset database, Copy link, 8px apart, and the live status pill on the right. */
 export function Toolbar({
   onRun,
   onReset,
@@ -38,7 +38,7 @@ export function Toolbar({
     <div className={cn("flex flex-wrap items-center gap-2", className)}>
       <Button onClick={onRun} disabled={!ready || running} icon={<PlayIcon weight="fill" />} aria-keyshortcuts="Control+Enter Meta+Enter">
         {running ? d.running : d.run}
-        <kbd className="hidden font-sans text-label-small opacity-80 sm:inline">{shortcut}</kbd>
+        <kbd className="hidden rounded-shape-small bg-current/15 px-1.5 py-0.5 font-sans text-label-small sm:inline">{shortcut}</kbd>
       </Button>
       {/* Icon-only on phones, so the buttons fit one row. */}
       <Button variant="text" onClick={onReset} disabled={!canReset} title={d.reset} icon={<ArrowCounterClockwiseIcon />} className="max-sm:px-2.5">

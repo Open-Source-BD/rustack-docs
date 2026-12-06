@@ -2,11 +2,14 @@ import { HighlightStyle } from "@codemirror/language";
 import { EditorView } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 
-/** Editor colors come from the Expressive role tokens, so they follow light/dark automatically. */
+/**
+ * Editor colors come from the Expressive role tokens, so they follow light/dark automatically. The background
+ * is the code card's (`surface-container-low`), so the editor sits in its card without a second surface.
+ */
 export const editorTheme = EditorView.theme({
   "&": {
     height: "100%",
-    backgroundColor: "var(--ex-color-surface-container-lowest)",
+    backgroundColor: "var(--ex-color-surface-container-low)",
     color: "var(--ex-color-on-surface)",
     fontSize: "14px",
   },
@@ -15,12 +18,16 @@ export const editorTheme = EditorView.theme({
   ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--ex-color-primary)", borderLeftWidth: "2px" },
   "&.cm-focused": { outline: "none" },
   ".cm-gutters": {
-    backgroundColor: "var(--ex-color-surface-container-lowest)",
+    backgroundColor: "var(--ex-color-surface-container-low)",
     color: "var(--ex-color-on-surface-variant)",
     border: "none",
   },
-  ".cm-activeLine": { backgroundColor: "color-mix(in oklab, var(--ex-color-primary) 6%, transparent)" },
-  ".cm-activeLineGutter": { backgroundColor: "transparent", color: "var(--ex-color-on-surface)" },
+  // Translucent, so the selection layer drawn under the text still shows on the active line.
+  ".cm-activeLine": { backgroundColor: "color-mix(in oklab, var(--ex-color-surface-container-highest) 55%, transparent)" },
+  ".cm-activeLineGutter": {
+    backgroundColor: "color-mix(in oklab, var(--ex-color-surface-container-highest) 55%, transparent)",
+    color: "var(--ex-color-on-surface)",
+  },
   "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": {
     backgroundColor: "var(--ex-color-primary-container) !important",
   },

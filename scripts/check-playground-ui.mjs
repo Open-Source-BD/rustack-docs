@@ -212,6 +212,54 @@ const CHECKS = [
     },
   },
   {
+    name: "1440x900: SQL and SeaORM cards share top and height; the SeaORM code scrolls to its end",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page, { hash: "#example=posts-with-tags" });
+      const r = await page.evaluate(() => {
+        const [sql, orm] = ["pg-sql-pane", "pg-seaorm-pane"].map((id) => document.getElementById(id).getBoundingClientRect());
+        const body = document.querySelector("#pg-seaorm-pane [data-pg-card-body]");
+        body.scrollTop = body.scrollHeight;
+        const pre = body.querySelector("pre").getBoundingClientRect();
+        const box = body.getBoundingClientRect();
+        return {
+          sql: { top: sql.top, h: sql.height },
+          orm: { top: orm.top, h: orm.height },
+          overflow: getComputedStyle(body).overflowY,
+          reached: body.scrollTop + body.clientHeight >= body.scrollHeight - 1,
+          preBottom: pre.bottom,
+          boxBottom: box.bottom,
+        };
+      });
+      assert(Math.abs(r.sql.top - r.orm.top) <= 1, `card tops ${r.sql.top} / ${r.orm.top}`);
+      assert(Math.abs(r.sql.h - r.orm.h) <= 1, `card heights ${r.sql.h} / ${r.orm.h}`);
+      assert(r.overflow === "auto", `SeaORM body overflow-y is ${r.overflow}`);
+      assert(r.reached && r.preBottom <= r.boxBottom + 1, `SeaORM code end not reachable (${JSON.stringify(r)})`);
+    },
+  },
+  {
+    name: "1440x900: the editor background is the card surface, not black",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      for (const scheme of ["light", "dark"]) {
+        await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: scheme }]);
+        await open(page);
+        const bg = await page.evaluate(() => getComputedStyle(document.querySelector("#pg-sql-pane .cm-editor")).backgroundColor);
+        assert(bg !== "rgb(0, 0, 0)" && bg !== "rgba(0, 0, 0, 0)", `${scheme}: editor background is ${bg}`);
+      }
+    },
+  },
+  {
+    name: "1440x900: the status pill shows rows after the auto-run",
+    viewport: { width: 1440, height: 900 },
+    async run(page) {
+      await open(page);
+      await page.waitForSelector("[data-pg-output] table", { timeout: 15_000 });
+      const text = await page.evaluate(() => document.querySelector('main [role="status"] [data-pg-status-pill]')?.textContent ?? "");
+      assert(/\d+ rows/.test(text), `status pill says "${text}"`);
+    },
+  },
+  {
     name: "1280x720: results area at least 200px tall",
     viewport: { width: 1280, height: 720 },
     async run(page) {
@@ -500,7 +548,8 @@ const CHECKS = [
       await open(page, { hash: `#sql=${b64url("SELECT 1 AS one;")}` });
       await page.click(RUN);
       await page.waitForSelector("[data-pg-output] table", { timeout: 10_000 });
-      const parts = await page.evaluate(() => [...document.querySelectorAll('main [role="status"] > span')].map((e) => e.textContent));
+      // The run summary is one span inside the status pill.
+      const parts = await page.evaluate(() => [...document.querySelectorAll('main [role="status"] span')].map((e) => e.textContent));
       assert(parts.some((t) => /^1 row · [\d.]+ ms$/.test(t)), `status parts are ${JSON.stringify(parts)}`);
     },
   },

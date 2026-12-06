@@ -88,6 +88,10 @@ const dict = {
       code: "Code",
       openExamples: "All examples",
       closeExamples: "Close examples",
+      seaormName: "SeaORM",
+      editable: "editable",
+      rustReadOnly: "Rust · read-only",
+      seaormInfo: "About this code",
     },
     schemaDesigner: "Schema Designer",
     sd: {
@@ -228,6 +232,10 @@ const dict = {
       code: "কোড",
       openExamples: "সব উদাহরণ",
       closeExamples: "উদাহরণ বন্ধ করুন",
+      seaormName: "SeaORM",
+      editable: "এডিট করা যায়",
+      rustReadOnly: "Rust · শুধু পড়ার জন্য",
+      seaormInfo: "এই কোড সম্পর্কে",
     },
     schemaDesigner: "স্কিমা ডিজাইনার",
     sd: {
