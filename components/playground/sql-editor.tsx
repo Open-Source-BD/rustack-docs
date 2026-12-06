@@ -142,5 +142,5 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, Props>(function SqlEd
     },
   }));
 
-  return <div ref={host} className="h-full min-h-56 overflow-hidden [&_.cm-editor]:h-full" />;
+  return <div ref={host} className="h-full min-h-56 overflow-hidden lg:min-h-0 [&_.cm-editor]:h-full" />;
 });

@@ -960,6 +960,30 @@ const CHECKS = [
       assert(r.outBottom <= r.barTop + 0.5, `results end at ${r.outBottom}, under the toolbar at ${r.barTop}`);
     },
   },
+  ...[
+    { width: 1024, height: 768 },
+    { width: 1180, height: 820 },
+    { width: 1280, height: 720 },
+    { width: 1440, height: 700 },
+  ].map((viewport) => ({
+    name: `${viewport.width}x${viewport.height}: the SQL editor fits its card and scrolls to the last line`,
+    viewport,
+    async run(page) {
+      await open(page, { hash: "#example=users-with-posts" });
+      const r = await page.evaluate(async () => {
+        const scroller = document.querySelector(".cm-scroller");
+        const card = scroller.closest("[data-pg-card]").getBoundingClientRect();
+        const box = scroller.getBoundingClientRect();
+        scroller.scrollTop = scroller.scrollHeight;
+        await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+        const lines = document.querySelectorAll(".cm-content .cm-line");
+        const last = lines[lines.length - 1].getBoundingClientRect();
+        return { cardBottom: card.bottom, boxBottom: box.bottom, lastBottom: last.bottom };
+      });
+      assert(r.boxBottom <= r.cardBottom + 0.5, `editor ends at ${r.boxBottom}, below its card at ${r.cardBottom} (clipped)`);
+      assert(r.lastBottom <= r.cardBottom + 0.5, `last line ends at ${r.lastBottom} after scrolling, below the card at ${r.cardBottom}`);
+    },
+  })),
 ];
 
 /* ------------------------------------------------------------------- main */
