@@ -19,6 +19,7 @@ import {
 import { editorTheme as theme, highlight } from "./editor-theme";
 
 export interface SqlEditorHandle {
+  /** Inserts at the cursor and focuses; at the end of the SQL if the editor hasn't been focused since it was loaded. */
   insert: (text: string) => void;
   focus: () => void;
   /** Underlines a range (an error position); null clears it. Any edit clears it too. */
@@ -58,6 +59,8 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, Props>(function SqlEd
   const host = React.useRef<HTMLDivElement>(null);
   const view = React.useRef<EditorView | null>(null);
   const language = React.useRef(new Compartment());
+  // Focused since the current SQL was loaded? Until then the cursor is just the default (the start).
+  const touched = React.useRef(false);
   // Keep the latest callbacks without re-creating the editor.
   const callbacks = React.useRef({ onChange, onRun });
   React.useEffect(() => {
@@ -89,6 +92,7 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, Props>(function SqlEd
           EditorView.contentAttributes.of({ "aria-label": label }),
           EditorView.updateListener.of((u) => {
             if (u.docChanged) callbacks.current.onChange(u.state.doc.toString());
+            if (u.focusChanged && u.view.hasFocus) touched.current = true;
           }),
         ],
       }),
@@ -107,6 +111,7 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, Props>(function SqlEd
     const editor = view.current;
     if (!editor || editor.state.doc.toString() === value) return;
     editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: value } });
+    touched.current = editor.hasFocus;
   }, [value]);
 
   // Schema arrives after the database starts: refresh autocomplete.
@@ -120,7 +125,12 @@ export const SqlEditor = React.forwardRef<SqlEditorHandle, Props>(function SqlEd
     insert(text) {
       const editor = view.current;
       if (!editor) return;
-      const { from, to } = editor.state.selection.main;
+      let { from, to } = editor.state.selection.main;
+      if (!touched.current) {
+        from = to = editor.state.doc.length;
+        // Keep it apart from the SQL before it.
+        if (from > 0 && !/\s/.test(editor.state.sliceDoc(from - 1, from))) text = ` ${text}`;
+      }
       editor.dispatch({ changes: { from, to, insert: text }, selection: { anchor: from + text.length } });
       editor.focus();
     },

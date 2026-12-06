@@ -23,8 +23,17 @@ function readPanel(panel: Panel): PanelState | undefined {
   return value === "open" || value === "closed" ? value : undefined;
 }
 
+/** Below `lg` (64rem) the workbench is the tabbed small-screen layout. */
+const NARROW_QUERY = "(width < 64rem)";
+
 function subscribeWide(onChange: () => void) {
   const query = matchMedia(WIDE_QUERY);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+}
+
+function subscribeNarrow(onChange: () => void) {
+  const query = matchMedia(NARROW_QUERY);
   query.addEventListener("change", onChange);
   return () => query.removeEventListener("change", onChange);
 }
@@ -32,6 +41,11 @@ function subscribeWide(onChange: () => void) {
 /** True from `xl` up, false on the server and during hydration. */
 export function useWideScreen(): boolean {
   return React.useSyncExternalStore(subscribeWide, () => matchMedia(WIDE_QUERY).matches, () => false);
+}
+
+/** True below `lg`, false on the server and during hydration. */
+export function useNarrowScreen(): boolean {
+  return React.useSyncExternalStore(subscribeNarrow, () => matchMedia(NARROW_QUERY).matches, () => false);
 }
 
 /**

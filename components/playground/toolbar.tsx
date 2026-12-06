@@ -4,6 +4,7 @@ import type * as React from "react";
 import { ArrowCounterClockwiseIcon, LinkSimpleIcon, PlayIcon } from "@phosphor-icons/react";
 
 import { Button } from "@/components/expressive/button";
+import { cn } from "@/lib/expressive/utils";
 import type { Dict } from "@/lib/i18n";
 
 /** Run (with the platform's shortcut), Reset database, Copy link, and a live status line. */
@@ -17,6 +18,7 @@ export function Toolbar({
   status,
   shortcut,
   dict,
+  className,
 }: {
   onRun: () => void;
   onReset: () => void;
@@ -29,19 +31,21 @@ export function Toolbar({
   /** Run shortcut text for this platform ("Ctrl + Enter" or "⌘ + Enter"). */
   shortcut: string;
   dict: Dict;
+  className?: string;
 }) {
   const d = dict.pg;
   return (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className={cn("flex flex-wrap items-center gap-2", className)}>
       <Button onClick={onRun} disabled={!ready || running} icon={<PlayIcon weight="fill" />} aria-keyshortcuts="Control+Enter Meta+Enter">
         {running ? d.running : d.run}
         <kbd className="hidden font-sans text-label-small opacity-80 sm:inline">{shortcut}</kbd>
       </Button>
-      <Button variant="text" onClick={onReset} disabled={!canReset} icon={<ArrowCounterClockwiseIcon />}>
-        {d.reset}
+      {/* Icon-only on phones, so the buttons fit one row. */}
+      <Button variant="text" onClick={onReset} disabled={!canReset} title={d.reset} icon={<ArrowCounterClockwiseIcon />} className="max-sm:px-2.5">
+        <span className="max-sm:sr-only">{d.reset}</span>
       </Button>
-      <Button variant="text" onClick={onShare} icon={<LinkSimpleIcon />}>
-        {d.share}
+      <Button variant="text" onClick={onShare} title={d.share} icon={<LinkSimpleIcon />} className="max-sm:px-2.5">
+        <span className="max-sm:sr-only">{d.share}</span>
       </Button>
       <div role="status" aria-live="polite" className="ms-auto flex min-w-0 items-center gap-2 text-label-medium text-on-surface-variant">
         {status}

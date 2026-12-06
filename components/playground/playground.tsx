@@ -1,9 +1,13 @@
 "use client";
 
 import * as React from "react";
+import { flushSync } from "react-dom";
 import type { SQLNamespace } from "@codemirror/lang-sql";
+import { ListIcon } from "@phosphor-icons/react";
 
+import { lazyLoader, useLazyDialog } from "@/components/docs/use-lazy-dialog";
 import { CodeBlock } from "@/components/expressive/code-block";
+import { IconButton } from "@/components/expressive/icon-button";
 import { Tab, Tabs, TabsList, TabsPanel } from "@/components/expressive/tabs";
 import { cn } from "@/lib/expressive/utils";
 import type { Dict } from "@/lib/i18n";
@@ -17,7 +21,7 @@ import { DbStatus, Messages, Results } from "./results";
 import { SchemaPanel } from "./schema-panel";
 import { SqlEditor, type SqlEditorHandle } from "./sql-editor";
 import { Toolbar } from "./toolbar";
-import { usePanels, useWideScreen } from "./use-panels";
+import { useNarrowScreen, usePanels, useWideScreen } from "./use-panels";
 import { useVisited } from "./use-visited";
 
 /* ------------------------------------------------------------------ types */
@@ -56,6 +60,9 @@ function parseHash(hash: string): { exampleId?: string; sql?: string; empty: boo
   }
 }
 
+// The small-screen example sheet (Base UI Dialog) is fetched on first hover/focus of its ☰ button, or on open.
+const loadSheet = lazyLoader(() => import("./example-sheet").then((m) => m.ExampleSheet));
+
 const IDLE_OUTPUT: { wanted: number; run: RunState } = { wanted: 0, run: { kind: "idle" } };
 
 /* -------------------------------------------------------------- component */
@@ -90,6 +97,8 @@ export function Playground({
   const [dbChanged, setDbChanged] = React.useState(false);
   const [codeTab, setCodeTab] = React.useState<"sql" | "seaorm">("sql");
   const [outputTab, setOutputTab] = React.useState<"results" | "messages">("results");
+  // Below `lg` one panel shows at a time.
+  const [mobileTab, setMobileTab] = React.useState<"code" | "results" | "schema">("code");
   const [notice, setNotice] = React.useState("");
   const editor = React.useRef<SqlEditorHandle>(null);
   const dbRef = React.useRef<PgDb | null>(null);
@@ -198,6 +207,12 @@ export function Playground({
     setRunning(false);
   }, [running, sql, schema]);
 
+  /** Run pressed (button or shortcut): below `lg` show where the result lands. */
+  const runNow = () => {
+    setMobileTab("results");
+    void execute();
+  };
+
   // The pending auto-run fires once the database is ready and nothing else is running.
   const runPending = React.useEffectEvent(() => {
     setPendingRun(false);
@@ -235,6 +250,7 @@ export function Playground({
 
   const reset = async () => {
     setOutput(IDLE_OUTPUT);
+    editor.current?.markError(null);
     setDbChanged(false);
     // Re-run the current example once the fresh database is ready, as when it was selected.
     setPendingRun(!!example && !edited && shouldAutoRun({ mutates: example.mutates, fromSqlLink: false, emptyDb }));
@@ -264,6 +280,23 @@ export function Playground({
     }
   };
 
+  const sheetButton = React.useRef<HTMLButtonElement>(null);
+  const sheet = useLazyDialog(loadSheet, sheetButton);
+  const chooseFromSheet = (id: string) => {
+    choose(id);
+    setMobileTab("code");
+    sheet.setOpen(false);
+  };
+
+  /** A schema name goes into the SQL editor: show it first (it may be behind the SeaORM or a mobile tab), so it can take focus. */
+  const insertFromSchema = (text: string) => {
+    flushSync(() => {
+      setCodeTab("sql");
+      setMobileTab("code");
+    });
+    editor.current?.insert(text);
+  };
+
   // CodeMirror's autocomplete schema: { table: [columns] }
   const completion = React.useMemo<SQLNamespace>(
     () => Object.fromEntries(Object.entries(schema).map(([table, cols]) => [table, cols.map((c) => c.name)])),
@@ -287,6 +320,7 @@ export function Playground({
   const nextId = index === -1 ? ids[0] : next;
   const panels = usePanels();
   const wide = useWideScreen();
+  const narrow = useNarrowScreen();
   const examplesState: PanelState | undefined = isHydrated ? (panels.examples ?? "open") : undefined;
   const schemaState: PanelState | undefined = isHydrated ? (panels.schema ?? (wide ? "open" : "closed")) : undefined;
 
@@ -309,11 +343,12 @@ export function Playground({
 
   // Status: database stage, then the last run's rows and time (the last statement that returned rows, else rows affected).
   let runStatus: string | undefined;
+  let runRows: number | undefined;
   if (run.kind === "error") runStatus = d.failed;
   else if (run.kind === "ok") {
     const last = [...run.results].reverse();
-    const rows = last.find((r) => r.fields.length)?.rows.length ?? last.find((r) => typeof r.affectedRows === "number")?.affectedRows ?? 0;
-    runStatus = (rows === 1 ? d.rowsTimeOne : d.rowsTime).replace("{rows}", String(rows)).replace("{ms}", run.ms.toFixed(1));
+    runRows = last.find((r) => r.fields.length)?.rows.length ?? last.find((r) => typeof r.affectedRows === "number")?.affectedRows ?? 0;
+    runStatus = (runRows === 1 ? d.rowsTimeOne : d.rowsTime).replace("{rows}", String(runRows)).replace("{ms}", run.ms.toFixed(1));
   }
   const status = (
     <>
@@ -341,6 +376,20 @@ export function Playground({
     </>
   );
 
+  // Below lg it is the Schema tab's panel, inside <main> so the sticky toolbar stays under it; the server
+  // (and hydration) renders the desktop place.
+  const schemaPanel = (
+    <SchemaPanel
+      id="pg-schema"
+      schema={schema}
+      onInsert={insertFromSchema}
+      state={schemaState}
+      onToggle={() => panels.toggle("schema")}
+      dict={dict}
+      className={cn(mobileTab !== "schema" && "max-lg:hidden")}
+    />
+  );
+
   return (
     <div
       className={cn(
@@ -365,31 +414,8 @@ export function Playground({
       />
 
       {/* ------------------------------------------------------------- main */}
-      <main id="main" tabIndex={-1} className="flex min-w-0 flex-col gap-3 px-4 py-4 outline-none sm:px-6 lg:min-h-0 lg:overflow-hidden lg:py-3 [&>*]:shrink-0">
+      <main id="main" tabIndex={-1} className="flex min-w-0 flex-col gap-3 px-4 pt-4 outline-none max-lg:min-h-[calc(100dvh-4rem-1px)] sm:px-6 lg:min-h-0 lg:overflow-hidden lg:py-3 [&>*]:shrink-0">
         <h1 className="sr-only">{d.title}</h1>
-
-        {/* Examples on small screens: a native select is the most usable picker there. */}
-        <label className="flex flex-col gap-1 lg:hidden">
-          <span className="text-label-large text-on-surface-variant">{d.pickExample}</span>
-          <select
-            value={exampleId}
-            onChange={(e) => choose(e.target.value)}
-            className="focus-ring h-12 rounded-shape-small border border-outline bg-surface-container-lowest px-3 text-body-large text-on-surface"
-          >
-            {exampleId === "" && <option value="">—</option>}
-            {categories.map((c) => (
-              <optgroup key={c.id} label={c.title[locale]}>
-                {examples
-                  .filter((e) => e.category === c.id)
-                  .map((e) => (
-                    <option key={e.id} value={e.id}>
-                      {e.title[locale]}
-                    </option>
-                  ))}
-              </optgroup>
-            ))}
-          </select>
-        </label>
 
         <LessonBar
           index={index}
@@ -399,6 +425,21 @@ export function Playground({
           prev={prev}
           next={nextId}
           onNavigate={choose}
+          menu={
+            <IconButton
+              ref={sheetButton}
+              size="sm"
+              aria-label={d.openExamples}
+              title={d.openExamples}
+              aria-haspopup="dialog"
+              aria-expanded={sheet.open}
+              onClick={sheet.show}
+              onPointerEnter={sheet.preload}
+              onFocus={sheet.preload}
+            >
+              <ListIcon />
+            </IconButton>
+          }
           dict={dict}
         />
 
@@ -411,9 +452,35 @@ export function Playground({
           </div>
         )}
 
-        {/* SQL | SeaORM: tabs below xl, side by side from xl. */}
-        <Tabs value={codeTab} onValueChange={(v) => setCodeTab(v as "sql" | "seaorm")} className="flex flex-col lg:min-h-0 lg:basis-[40%]">
-          <TabsList aria-label={d.title} variant="secondary" className="xl:hidden">
+        {/* Code | Results | Schema below lg: each is shown or hidden with CSS, so desktop keeps all of them. */}
+        <Tabs value={mobileTab} onValueChange={(v) => setMobileTab(v as typeof mobileTab)} className="lg:hidden">
+          <TabsList aria-label={d.title}>
+            <Tab value="code" aria-controls="pg-code">
+              {d.code}
+            </Tab>
+            <Tab value="results" aria-controls="pg-output">
+              {d.results}
+              {runRows !== undefined && (
+                <>
+                  {" "}
+                  <span className="ms-1 rounded-pill bg-secondary-container px-1.5 py-0.5 text-label-small text-on-secondary-container tabular-nums">{runRows}</span>
+                </>
+              )}
+            </Tab>
+            <Tab value="schema" aria-controls="pg-schema">
+              {d.schema}
+            </Tab>
+          </TabsList>
+        </Tabs>
+
+        {/* SQL | SeaORM: tabs below xl (a small switch below lg), side by side from xl. */}
+        <Tabs
+          id="pg-code"
+          value={codeTab}
+          onValueChange={(v) => setCodeTab(v as "sql" | "seaorm")}
+          className={cn("flex flex-col max-lg:grow lg:min-h-0 lg:basis-[40%]", mobileTab !== "code" && "max-lg:hidden")}
+        >
+          <TabsList aria-label={d.code} variant="secondary" className="max-lg:self-start max-lg:[&>[data-slot=tab]]:h-10 xl:hidden">
             <Tab value="sql" aria-controls="pg-sql-pane">
               {d.sql}
             </Tab>
@@ -428,12 +495,12 @@ export function Playground({
               className={cn("flex min-h-0 flex-col gap-1", codeTab !== "sql" && "max-xl:hidden")}
             >
               <h2 className="hidden text-label-large text-on-surface-variant xl:block">{d.sql}</h2>
-              <div className="h-64 overflow-hidden rounded-shape-large ring-1 ring-outline-variant lg:h-auto lg:min-h-0 lg:flex-1">
+              <div className="min-h-64 flex-1 overflow-hidden rounded-shape-large ring-1 ring-outline-variant lg:min-h-0">
                 <SqlEditor
                   ref={editor}
                   value={sql}
                   onChange={(v) => setSql(v)}
-                  onRun={execute}
+                  onRun={runNow}
                   schema={completion}
                   label={d.editorLabel}
                   placeholder="SELECT * FROM posts;"
@@ -466,8 +533,10 @@ export function Playground({
           </div>
         </Tabs>
 
+        {narrow && schemaPanel}
+
         <Toolbar
-          onRun={execute}
+          onRun={runNow}
           onReset={reset}
           onShare={share}
           running={running}
@@ -476,10 +545,17 @@ export function Playground({
           status={status}
           shortcut={shortcut}
           dict={dict}
+          // Below lg: last, stuck to the bottom of the screen (it keeps its own space, so it covers nothing).
+          className="max-lg:sticky max-lg:bottom-0 max-lg:mt-auto max-lg:z-10 max-lg:order-last max-lg:-mx-4 max-lg:border-t max-lg:border-outline-variant/60 max-lg:bg-surface max-lg:px-4 max-lg:pt-3 max-lg:pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:max-lg:-mx-6 sm:max-lg:px-6"
         />
 
         {/* Results | Messages: takes the rest of the height. */}
-        <section aria-label={d.results} data-pg-output className="flex min-h-64 flex-col lg:min-h-0 lg:flex-1">
+        <section
+          id="pg-output"
+          aria-label={d.results}
+          data-pg-output
+          className={cn("flex min-h-64 flex-col max-lg:grow lg:min-h-0 lg:flex-1", mobileTab !== "results" && "max-lg:hidden")}
+        >
           <Tabs value={outputTab} onValueChange={(v) => setOutputTab(v as "results" | "messages")} className="flex min-h-0 flex-1 flex-col">
             <TabsList aria-label={d.results} variant="secondary" scrollable>
               <Tab value="results">{d.results}</Tab>
@@ -501,10 +577,22 @@ export function Playground({
         </section>
       </main>
 
-      <SchemaPanel schema={schema} onInsert={(text) => {
-          setCodeTab("sql");
-          editor.current?.insert(text);
-        }} state={schemaState} onToggle={() => panels.toggle("schema")} dict={dict} />
+      {!narrow && schemaPanel}
+
+      {sheet.Dialog && (
+        <sheet.Dialog
+          open={sheet.open}
+          onOpenChange={sheet.setOpen}
+          finalFocus={sheetButton}
+          locale={locale}
+          examples={examples}
+          categories={categories}
+          current={exampleId}
+          visited={visited}
+          onChoose={chooseFromSheet}
+          dict={dict}
+        />
+      )}
     </div>
   );
 }

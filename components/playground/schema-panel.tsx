@@ -4,6 +4,7 @@ import { DatabaseIcon, SidebarSimpleIcon } from "@phosphor-icons/react";
 
 import { IconButton } from "@/components/expressive/icon-button";
 import type { Dict } from "@/lib/i18n";
+import { cn } from "@/lib/expressive/utils";
 import type { PanelState } from "@/lib/playground/workbench";
 
 const LIST_ID = "pg-schema-list";
@@ -11,7 +12,7 @@ const LIST_ID = "pg-schema-list";
 /**
  * Tables and columns; clicking one inserts it into the editor. On desktop its width comes from the
  * workbench grid (open or a thin rail, set by CSS before first paint); a container query hides the
- * list when it is a rail. Below `lg` it sits under the editor, always open.
+ * list when it is a rail. Below `lg` it is the Schema tab's panel, always open.
  */
 export function SchemaPanel({
   schema,
@@ -19,6 +20,8 @@ export function SchemaPanel({
   state,
   onToggle,
   dict,
+  id,
+  className,
 }: {
   schema: Record<string, { name: string; type: string }[]>;
   onInsert: (text: string) => void;
@@ -26,12 +29,15 @@ export function SchemaPanel({
   state: PanelState | undefined;
   onToggle: () => void;
   dict: Dict;
+  id?: string;
+  className?: string;
 }) {
   const d = dict.pg;
   return (
     <aside
+      id={id}
       aria-labelledby="schema-title"
-      className="@container border-t border-outline-variant/60 px-4 py-6 lg:flex lg:min-h-0 lg:flex-col lg:border-s lg:border-t-0 lg:p-0"
+      className={cn("@container border-outline-variant/60 lg:flex lg:min-h-0 lg:flex-col lg:border-s", className)}
     >
       <div className="mb-3 flex items-center justify-between gap-2 lg:mb-0 lg:ps-4 lg:pe-2 lg:pt-2 lg:@max-[6rem]:justify-center lg:@max-[6rem]:px-0">
         <h2 id="schema-title" className="flex min-w-0 items-center gap-2 text-title-small text-on-surface lg:@max-[6rem]:sr-only">

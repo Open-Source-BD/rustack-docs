@@ -3,7 +3,7 @@
 // Serves out/ on :4000 and runs layout/behaviour checks of /en/playground/ in headless Chrome.
 // Prints PASS <name> / FAIL <name>: reason / INFO <name>: note; exits 1 on any FAIL.
 // Chrome: CHROME_PATH, else the default macOS or Linux location.
-// PG_UI_SCREENSHOTS=<dir> also saves a screenshot per desktop viewport.
+// PG_UI_SCREENSHOTS=<dir> also saves screenshots (desktop viewports; small screens: Code, Results, sheet).
 // Add a check by appending { name, viewport, run(page, ctx) } to CHECKS; throw to fail, return a string for INFO.
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
@@ -70,6 +70,95 @@ const lessonProgress = (page) =>
 const hasResultsTable = (page) => page.evaluate(() => !!document.querySelector("[data-pg-output] table"));
 const statusText = (page) => page.evaluate(() => document.querySelector('main [role="status"]')?.textContent ?? "");
 const outputText = (page) => page.evaluate(() => document.querySelector("[data-pg-output]")?.textContent ?? "");
+
+/* ----------------------------------------------------- small screens (<lg) */
+
+const SMALL = [
+  { width: 375, height: 812 },
+  { width: 768, height: 1024 },
+];
+
+/** A tab of the small-screen Code | Results | Schema row (its list is labelled with the page title). */
+const mobileTabSel = (label) => `::-p-xpath(//main//*[@role='tablist'][@aria-label='Query Playground']/*[@role='tab'][starts-with(normalize-space(), '${label}')])`;
+const selectedMobileTab = (page) =>
+  page.evaluate(() => document.querySelector('main [role="tablist"][aria-label="Query Playground"] [role="tab"][aria-selected="true"]')?.textContent.trim());
+const isVisible = (page, sel) => page.evaluate((s) => !!document.querySelector(s)?.checkVisibility(), sel);
+const editorText = (page) => page.evaluate(() => [...document.querySelectorAll("#pg-sql-pane .cm-line")].map((l) => l.textContent).join("\n"));
+const noSideScroll = async (page, where) => {
+  const { sw, iw } = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, iw: innerWidth }));
+  assert(sw <= iw, `${where}: scrollWidth ${sw} > innerWidth ${iw}`);
+};
+
+function smallChecks(viewport) {
+  const size = `${viewport.width}x${viewport.height}`;
+  return [
+    {
+      name: `${size}: no horizontal page scroll on any tab`,
+      viewport,
+      async run(page) {
+        await open(page);
+        await noSideScroll(page, "Code");
+        await shot(page, `playground-${size}-code`);
+        await page.click(mobileTabSel("Results"));
+        await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
+        await noSideScroll(page, "Results");
+        await shot(page, `playground-${size}-results`);
+        await page.click(mobileTabSel("Schema"));
+        await page.waitForSelector("#pg-schema-list li button", { visible: true });
+        await noSideScroll(page, "Schema");
+      },
+    },
+    {
+      name: `${size}: the sheet picks Most used tags; Code shows its SQL, Results counts its rows`,
+      viewport,
+      async run(page) {
+        await open(page);
+        await page.click('main button[aria-label="All examples"]');
+        const pick = await page.waitForSelector("::-p-xpath(//*[@role='dialog']//li/button[normalize-space()='Most used tags'])", { visible: true });
+        await shot(page, `playground-${size}-sheet`);
+        await pick.click();
+        await page.waitForSelector('[role="dialog"]', { hidden: true, timeout: 5_000 });
+        assert((await selectedMobileTab(page)) === "Code", `selected tab is ${await selectedMobileTab(page)}`);
+        assert(await isVisible(page, "#pg-sql-pane .cm-content"), "the SQL editor is hidden");
+        const text = await editorText(page);
+        assert(text.startsWith("SELECT t.name, count(*) AS posts"), `editor holds "${text.slice(0, 40)}"`);
+        // The auto-run's row count lands on the Results tab label.
+        await page.waitForFunction(
+          () => /^Results\s*\d+$/.test(document.querySelector('main [role="tablist"][aria-label="Query Playground"] [aria-controls="pg-output"]')?.textContent.trim() ?? ""),
+          { timeout: 10_000 },
+        );
+        await noSideScroll(page, "after the sheet");
+      },
+    },
+    {
+      name: `${size}: Run switches to Results`,
+      viewport,
+      async run(page) {
+        await open(page, { hash: "#example=insert" });
+        assert((await selectedMobileTab(page)) === "Code", "not on Code before Run");
+        await page.click(RUN);
+        const tab = await selectedMobileTab(page);
+        assert(tab?.startsWith("Results"), `selected tab is ${tab}`);
+        await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
+      },
+    },
+    {
+      name: `${size}: Schema tab, click users: Code tab, users at the end of the SQL, editor focused`,
+      viewport,
+      async run(page) {
+        await open(page, { hash: `#sql=${b64url("SELECT 1;")}` });
+        await page.click(mobileTabSel("Schema"));
+        const users = await page.waitForSelector("::-p-xpath(//aside//button[normalize-space()='users'])", { visible: true });
+        await users.click();
+        assert((await selectedMobileTab(page)) === "Code", `selected tab is ${await selectedMobileTab(page)}`);
+        const text = await editorText(page);
+        assert(text === "SELECT 1; users", `editor holds "${text}"`);
+        const focused = await page.evaluate(() => !!document.activeElement?.closest("#pg-sql-pane .cm-editor"));
+        assert(focused, "the editor does not have focus");
+      },
+    },
+  ];
+}
 
 /* ----------------------------------------------------------------- checks */
 
@@ -412,13 +501,53 @@ const CHECKS = [
     },
   },
   {
-    name: "375x812: horizontal overflow (mobile is Task 6)",
-    viewport: { width: 375, height: 812 },
-    info: true,
+    name: "1100x800: a schema click while SeaORM shows switches to SQL and focuses the editor",
+    viewport: { width: 1100, height: 800 },
     async run(page) {
+      await page.evaluateOnNewDocument((key) => localStorage.setItem(key, JSON.stringify({ schema: "open" })), PANELS_KEY);
       await open(page);
-      const { sw, iw } = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, iw: innerWidth }));
-      return sw <= iw ? `scrollWidth ${sw} <= innerWidth ${iw}` : `scrollWidth ${sw} > innerWidth ${iw} (known, not a failure yet)`;
+      await page.click("::-p-xpath(//main//*[@role='tab'][normalize-space()='SeaORM (Rust)'])");
+      await page.waitForSelector("#pg-sql-pane", { hidden: true });
+      await page.click("#pg-schema-list li button");
+      const { tab, focused } = await page.evaluate(() => ({
+        tab: document.querySelector('[role="tab"][aria-controls="pg-sql-pane"]')?.getAttribute("aria-selected"),
+        focused: !!document.activeElement?.closest("#pg-sql-pane .cm-editor"),
+      }));
+      assert(tab === "true", "the SQL tab is not selected");
+      assert(focused, `focus is on ${await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 80))}`);
+    },
+  },
+  ...SMALL.flatMap(smallChecks),
+  {
+    name: "375x812: Results tab shows the database loading stage",
+    viewport: { width: 375, height: 812 },
+    async run(page) {
+      // Hold PGlite back so the stage is still showing.
+      await page.setRequestInterception(true);
+      page.on("request", (req) => (req.url().includes("/pglite/") ? sleep(4_000).then(() => req.continue()) : req.continue()));
+      await page.goto(URL_, { waitUntil: "domcontentloaded" });
+      // Hydrated once the first example's visited mark appears (the desktop list is in the DOM, hidden).
+      await page.waitForSelector("#pg-examples-list li button span[aria-hidden] svg", { timeout: 15_000 });
+      await page.click(mobileTabSel("Results"));
+      await page.waitForFunction(() => document.querySelector("[data-pg-output]")?.textContent.includes("Downloading PostgreSQL"), { timeout: 3_000 });
+      assert(await isVisible(page, "[data-pg-output]"), "the results panel is hidden");
+    },
+  },
+  {
+    name: "375x812: the sticky toolbar covers nothing when scrolled to the end",
+    viewport: { width: 375, height: 812 },
+    async run(page) {
+      await open(page, { hash: "#example=posts-with-tags" });
+      await page.click(RUN);
+      await page.waitForSelector("[data-pg-output] table", { visible: true, timeout: 10_000 });
+      const r = await page.evaluate(() => {
+        scrollTo(0, document.scrollingElement.scrollHeight);
+        const bar = document.querySelector('main [role="status"]').parentElement.getBoundingClientRect();
+        const out = document.querySelector("[data-pg-output]").getBoundingClientRect();
+        return { barTop: bar.top, barBottom: bar.bottom, outBottom: out.bottom, inner: innerHeight };
+      });
+      assert(Math.abs(r.barBottom - r.inner) < 1, `toolbar bottom ${r.barBottom} != innerHeight ${r.inner}`);
+      assert(r.outBottom <= r.barTop + 0.5, `results end at ${r.outBottom}, under the toolbar at ${r.barTop}`);
     },
   },
 ];

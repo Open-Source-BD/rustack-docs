@@ -83,6 +83,9 @@ const dict = {
       rowsTime: "{rows} rows · {ms} ms",
       rowsTimeOne: "{rows} row · {ms} ms",
       failed: "Error",
+      code: "Code",
+      openExamples: "All examples",
+      closeExamples: "Close examples",
     },
     schemaDesigner: "Schema Designer",
     sd: {
@@ -218,6 +221,9 @@ const dict = {
       rowsTime: "{rows}টি row · {ms} ms",
       rowsTimeOne: "{rows}টি row · {ms} ms",
       failed: "এরর",
+      code: "কোড",
+      openExamples: "সব উদাহরণ",
+      closeExamples: "উদাহরণ বন্ধ করুন",
     },
     schemaDesigner: "স্কিমা ডিজাইনার",
     sd: {
