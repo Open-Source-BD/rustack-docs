@@ -81,6 +81,21 @@ for (const path of pages) {
     },
   });
   checks.push({
+    name: `${path} og:image and twitter:image`,
+    run() {
+      const h = html();
+      for (const k of ["og:image", "twitter:image"]) {
+        const url = metaContent(h, k);
+        assert.ok(url, `missing ${k}`);
+        assert.ok(url.startsWith(`${expectedUrl}/`), `${k} not under site URL: ${url}`);
+        const file = readFileSync(join(OUT, url.slice(expectedUrl.length + 1).split("?")[0]!));
+        assert.deepEqual([...file.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47], `${k} is not a PNG`);
+        assert.equal(file.readUInt32BE(16), 1200, `${k} width`);
+        assert.equal(file.readUInt32BE(20), 630, `${k} height`);
+      }
+    },
+  });
+  checks.push({
     name: `${path} robots`,
     run() {
       const robots = metaContent(html(), "robots") ?? "";

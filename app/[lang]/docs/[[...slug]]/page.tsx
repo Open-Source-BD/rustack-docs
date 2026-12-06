@@ -44,6 +44,7 @@ export async function generateMetadata({ params }: PageProps<"/[lang]/docs/[[...
     description: doc.frontmatter.description,
     pathFor: (l) => docHref(l, slug),
     type: "article",
+    image: `/${locale}/og/${slug.replaceAll("/", "--")}.png`,
   });
 }
 
