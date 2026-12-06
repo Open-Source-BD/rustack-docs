@@ -82,3 +82,25 @@ Mobile, median of 3 runs, 2026-12-06.
 ### HTML weight (Task 8, step 2b)
 
 `out/en/docs/axum/routing/index.html` is 187 KB raw, of which ~89 KB is the `self.__next_f` RSC payload. A distinctive code line (`// GET /api/v1/users/42`) appears once in the markup and twice in the payload: once inside the Shiki HTML passed as `CodeBlock`'s `html` prop (9 text rows, 25.4 KB raw in total), once in the plain `code` prop the copy button copies (1.75 KB raw in total). The `html` copy is the normal RSC cost of rendering anything: a server-rendered `CodeBlock` would still put the same string in the payload via `dangerouslySetInnerHTML`. The only real duplicate is the plain `code` (~1.75 KB raw, less gzipped), and removing it means changing how the copy button gets its text. Result: **no cheap fix**; nothing changed.
+
+## Task 9 before (HEAD 035247a)
+
+Mobile, median of 3 runs, 2026-12-06.
+
+| Page | HTML gz (KB) | JS raw (KB) | JS gz (KB) | CSS gz (KB) | Score | LCP (s) | TBT (ms) | CLS | Transfer (KB) |
+|---|---|---|---|---|---|---|---|---|---|
+| /en/ | 17.5 | 801.5 | 256.2 | 17.6 | 100 | 0.90 | 14 | 0.000 | 557.6 |
+| /en/docs/axum/routing/ | 22.4 | 799.7 | 255.9 | 17.6 | 100 | 0.90 | 16 | 0.008 | 395.8 |
+| /bn/docs/tutorial/crud/ | 39.6 | 799.7 | 255.9 | 17.6 | 100 | 0.91 | 69 | 0.000 | 530.2 |
+
+## lazy search
+
+Mobile, median of 3 runs, 2026-12-06.
+
+| Page | HTML gz (KB) | JS raw (KB) | JS gz (KB) | CSS gz (KB) | Score | LCP (s) | TBT (ms) | CLS | Transfer (KB) |
+|---|---|---|---|---|---|---|---|---|---|
+| /en/ | 17.6 | 788.0 | 251.9 | 17.6 | 100 | 0.91 | 14 | 0.000 | 564.8 |
+| /en/docs/axum/routing/ | 22.5 | 786.3 | 252.3 | 17.6 | 100 | 0.91 | 16 | 0.008 | 402.9 |
+| /bn/docs/tutorial/crud/ | 39.7 | 786.3 | 252.3 | 17.6 | 100 | 0.91 | 32 | 0.000 | 537.2 |
+
+**Lazy search (Task 9) — decision: kept.** `search.tsx` keeps only the trigger button (same markup), the `Ctrl/⌘+K` and `/` shortcut and the `isMac` label; the dialog, `TextField`, results and the Pagefind loader moved to `search-dialog.tsx`, loaded with `next/dynamic(..., { ssr: false })` on first open and preloaded on `pointerenter`/`focus` of the trigger. The new chunk (~7.6 KB gz) is not referenced by any page's HTML and is fetched only on hover/focus/open. Docs JS gz 255.9 → 252.3 KB (−3.6), home 256.2 → 251.9; LCP/TBT/CLS unchanged within noise (docs en 0.91 s / 16 ms, bn 0.91 s / 32 ms vs 0.91 s / 69 ms). The gain is small because Base UI Dialog itself is still pulled in by `mobile-nav`. Transfer is +7 KB on every page: that is Next's prefetch of other routes' chunks (e.g. the home route's chunks via the logo link), regrouped by the split; the search chunk is not among them. Also fixed a pre-existing bug found while verifying: closing search left focus on `<body>` (no `Dialog.Trigger` to return to); focus now returns to whatever had it before opening, else the trigger.
