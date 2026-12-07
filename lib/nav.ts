@@ -47,6 +47,13 @@ export const nav: NavSection[] = [
     ],
   },
   {
+    id: "recipes",
+    title: { en: "Recipes", bn: "রেসিপি" },
+    items: [
+      { slug: "recipes/validation", title: { en: "Request Validation", bn: "রিকোয়েস্ট ভ্যালিডেশন" }, level: "beginner" },
+    ],
+  },
+  {
     id: "axum",
     title: { en: "Axum", bn: "Axum" },
     items: [

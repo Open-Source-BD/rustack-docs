@@ -1,0 +1,463 @@
+---
+title: রিকোয়েস্ট ভ্যালিডেশন
+description: Handler চালানোর আগেই খারাপ input আটকে দিন। এমন একটি ValidatedJson extractor, যা normalize ও validate করে এবং প্রতিটি ব্যর্থতার উত্তর দেয় একটিমাত্র JSON error envelope-এ। Axum 0.8 আর validator crate দিয়ে।
+level: beginner
+prerequisites:
+  - এক্সট্র্যাক্টর
+  - এরর হ্যান্ডলিং
+---
+
+## কখন এটা দরকার \{#when-you-need-this}
+
+ইউজারের input নেয় এমন প্রতিটি endpoint-কে একই প্রশ্নের উত্তর দিতে হয়: এই body কি ব্যবহার করার মতো? প্রতিটি handler হাতে-কলমে যাচাই করলে নিয়মগুলো ধীরে ধীরে আলাদা হয়ে যায়, কিছু field অযাচাইকৃত থেকে যায়, আর প্রতিটি route ক্লায়েন্টকে আলাদা আকারের error দেয়। এই রেসিপিতে যাচাইয়ের কাজটা extractor-এ সরিয়ে নেওয়া হয়েছে, ফলে handler শুধু এমন data-ই দেখে যা আগেই পাস করেছে, আর প্রতিটি rejection (ভাঙা JSON, ভুল content type, অতিরিক্ত বড় body, ব্যর্থ নিয়ম) একই JSON envelope-এ ফেরত আসে।
+
+যা লাগবে:
+
+- একটি Axum router ও handler ([রাউটিং](/docs/axum/routing), [এক্সট্র্যাক্টর](/docs/axum/extractors))
+- `IntoResponse` implement করা একটি error type ([এরর হ্যান্ডলিং](/docs/axum/error-handling))
+- `Router::with_state`-এ দেওয়ার মতো একটি `AppState` ([শেয়ার্ড স্টেট](/docs/axum/state))
+
+## কী বানাবেন \{#what-youll-build}
+
+`POST /accounts` একটি অ্যাকাউন্ট সাইন-আপ নেয় এবং পরিষ্কার করা `email` ও `username` সহ `201` ফেরত দেয়। রিকোয়েস্টে কিছু ভুল থাকলে `4xx` আর একটি JSON body আসে। কোনো ডাটাবেসে কিছু লেখা হয় না, তাই পুরো মনোযোগ থাকে ভ্যালিডেশনের ওপর।
+
+```bash
+curl -i -X POST http://localhost:3000/accounts \
+  -H 'content-type: application/json' \
+  -d '{"email":"nope","username":"admin","password":"short","address":{"city":"","country":"BD"}}'
+```
+
+```json
+{
+  "error": "validation failed",
+  "fields": {
+    "address.city": [{ "code": "length", "message": "length" }],
+    "email": [{ "code": "email", "message": "email" }],
+    "password": [{ "code": "length", "message": "length" }],
+    "username": [{ "code": "reserved", "message": "this username is reserved" }]
+  }
+}
+```
+
+ভুল হওয়া প্রতিটি field একসঙ্গে জানানো হয় এবং key হয় তার path (nested field-এর জন্য `address.city`)। ফলে একটি ফর্ম একবারেই সব ভুল field চিহ্নিত করতে পারে।
+
+## Crate যোগ করুন \{#add-the-crates}
+
+```toml title="Cargo.toml"
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+serde = { version = "1", features = ["derive"] }
+validator = { version = "0.21", features = ["derive"] }
+regex = "1"
+```
+
+`AppError`, `AppJson` ও `AppQuery` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে। এগুলো [এরর হ্যান্ডলিং](/docs/axum/error-handling)-এর error type ও extractor, প্যাকেজ করা যাতে প্রতিটি রেসিপি একই envelope ব্যবহার করে। নিজের প্রজেক্টে সমতুল্য নিজস্ব type ব্যবহার করুন।
+
+## ধাপগুলো \{#steps}
+
+<Steps>
+<Step title="Struct-এ নিয়মগুলো লিখুন">
+
+নিয়মগুলো রাখুন যে field-কে পাহারা দেয় তার ঠিক পাশে। `#[validate(...)]` attribute আসে `validator` crate থেকে; `nested` দিলে সেটা `Address`-এর ভেতরেও নামে, আর `regex` নিয়মের জন্য দরকার একটি compiled `Regex`, যেটা একবারই বানাতে হয়।
+
+```rust title="src/models.rs"
+//! The request and response bodies, with their validation rules.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Deserializer, Serialize};
+use validator::{Validate, ValidationError};
+
+static USERNAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    // The pattern is a literal, so it always compiles.
+    Regex::new(r"^[a-z0-9_]+$").expect("valid username regex")
+});
+
+const RESERVED: [&str; 3] = ["admin", "root", "support"];
+
+fn not_reserved(username: &str) -> Result<(), ValidationError> {
+    if RESERVED.contains(&username) {
+        return Err(
+            ValidationError::new("reserved").with_message("this username is reserved".into())
+        );
+    }
+    Ok(())
+}
+
+/// Runs while the body is deserialized, so validation sees the cleaned value.
+fn trim_lowercase<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    Ok(raw.trim().to_lowercase())
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct CreateAccount {
+    #[serde(deserialize_with = "trim_lowercase")]
+    #[validate(email)]
+    pub email: String,
+
+    #[serde(deserialize_with = "trim_lowercase")]
+    #[validate(
+        length(min = 3, max = 32),
+        regex(path = *USERNAME_RE),
+        custom(function = "not_reserved")
+    )]
+    pub username: String,
+
+    #[validate(length(min = 12))]
+    pub password: String,
+
+    #[validate(range(min = 13, max = 120))]
+    pub age: Option<u8>,
+
+    #[validate(url)]
+    pub website: Option<String>,
+
+    #[validate(nested)]
+    pub address: Address,
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct Address {
+    #[validate(length(min = 1))]
+    pub city: String,
+
+    #[validate(length(equal = 2))]
+    pub country: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccountCreated {
+    pub email: String,
+    pub username: String,
+}
+```
+
+Username-এর নিয়ম তিন অংশের: দৈর্ঘ্য, অক্ষরের সেট (regex) ও একটি custom function। Custom function নিজস্ব code `reserved` দিয়ে `ValidationError` ফেরত দেয়, যাতে ক্লায়েন্ট বুঝতে পারে "policy-র কারণে নেওয়া যাবে না" আর "আকার ভুল" আলাদা ব্যাপার।
+
+</Step>
+<Step title="Extractor লিখুন">
+
+Extractor চলে handler-এর আগে। এটা প্রথমে `AppJson`-কে দিয়ে body parse করায় (তাই parse ব্যর্থ হলে সেটা আগেই `AppError`), তারপর `validate()` কল করে। `ValidatedQuery` একই কাজ করে query string-এর জন্য।
+
+```rust title="src/extract.rs"
+//! `ValidatedJson` / `ValidatedQuery`: parse, then validate, with one error envelope.
+
+use axum::{
+    extract::{FromRequest, FromRequestParts, Request},
+    http::request::Parts,
+};
+use recipes_core::{AppError, AppJson, AppQuery};
+use serde::de::DeserializeOwned;
+use validator::Validate;
+
+/// A JSON body that has been parsed and validated.
+pub struct ValidatedJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ValidatedJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Validate,
+{
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        // Bad JSON, wrong content type and oversized bodies become `AppError` here.
+        let AppJson(value) = AppJson::<T>::from_request(req, state).await?;
+        value.validate()?;
+        Ok(Self(value))
+    }
+}
+
+/// A query string that has been parsed and validated.
+pub struct ValidatedQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ValidatedQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Validate,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let AppQuery(value) = AppQuery::<T>::from_request_parts(parts, state).await?;
+        value.validate()?;
+        Ok(Self(value))
+    }
+}
+```
+
+`validate()` ফেরত দেয় `ValidationErrors`, আর `?` তার `From` impl দিয়ে সেটাকে `AppError::Validation`-এ রূপান্তর করে। ওই variant `fields` map সহ `422` হিসেবে রেন্ডার হয়।
+
+</Step>
+<Step title="Handler-এ ব্যবহার করুন ও route বসান">
+
+`Json<T>`-এর জায়গায় `ValidatedJson<T>` দিন, তাহলে handler-এর ভেতরে input নিশ্চিন্তে বিশ্বাস করা যায়।
+
+```rust title="src/lib.rs"
+//! Request validation: one extractor, one error envelope for every bad request.
+
+mod extract;
+mod models;
+
+use axum::{Json, Router, extract::DefaultBodyLimit, http::StatusCode, routing::post};
+use recipes_core::{AppError, AppState};
+
+pub use extract::{ValidatedJson, ValidatedQuery};
+pub use models::{AccountCreated, Address, CreateAccount};
+
+async fn create_account(
+    ValidatedJson(input): ValidatedJson<CreateAccount>,
+) -> Result<(StatusCode, Json<AccountCreated>), AppError> {
+    // A real handler would hash `input.password` and insert a row here.
+    let created = AccountCreated {
+        email: input.email,
+        username: input.username,
+    };
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route(
+            "/accounts",
+            post(create_account).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .with_state(state)
+}
+```
+
+</Step>
+</Steps>
+
+## Production-ready করুন \{#production-ready}
+
+ধাপগুলোর পর এখানেই থামতে পারেন। নিচের চারটি পরিবর্তন উপরের কোডে আগে থেকেই আছে; এই অংশে ব্যাখ্যা করা হয়েছে প্রতিটি কেন আছে।
+
+**অনুরোধ-না-করা field আটকান।** `#[serde(deny_unknown_fields)]` থাকলে `"is_admin": true`-এর মতো বাড়তি key পেলে `400` আসে। এটা না থাকলে serde key-টা চুপচাপ ফেলে দেয়, আর যেদিন এই struct-এ `is_admin` field যোগ হবে, সেদিন যেকোনো ক্লায়েন্ট সেটা সেট করতে পারবে। এই ধরনের বাগকে বলে mass assignment।
+
+```rust title="src/models.rs" {2}
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct CreateAccount {
+```
+
+**Validate করার আগে normalize করুন।** `" Ann@X.io "` আর `ann@x.io` একই অ্যাকাউন্ট হওয়া উচিত, আর দৈর্ঘ্যের নিয়মে বাড়তি স্পেস গোনা উচিত নয়। পরিষ্কার করার কাজটা `deserialize_with` দিয়ে deserialization-এর ভেতরেই হয়, তাই `validate()` চলার সময় মান ইতিমধ্যে trim ও lowercase করা, আর handler সেটাই সংরক্ষণ করে যেটা যাচাই হয়েছে।
+
+```rust title="src/models.rs"
+/// Runs while the body is deserialized, so validation sees the cleaned value.
+fn trim_lowercase<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    Ok(raw.trim().to_lowercase())
+}
+
+    #[serde(deserialize_with = "trim_lowercase")]
+    #[validate(email)]
+    pub email: String,
+```
+
+**Body-র আকারে সীমা দিন।** Axum-এর ডিফল্ট সীমা 2 MiB, যা একটি সাইন-আপ ফর্মের জন্য অনেক বেশি। সীমাটা সেট করা হয় route-এ, গ্লোবালি নয়, তাই অন্য route (যেমন আপলোড) নিজের সীমা বেছে নিতে পারে। সীমা পেরোলে extractor `413` দিয়ে ব্যর্থ হয়, তখনও envelope-এর ভেতরেই।
+
+```rust title="src/lib.rs" {3-6}
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route(
+            "/accounts",
+            post(create_account).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .with_state(state)
+}
+```
+
+**প্রতিটি rejection-এর জন্য একটিই envelope।** Extractor `AppJson`-এর মধ্য দিয়ে যায় বলে সব ব্যর্থতার আকার `{ "error": string }`, আর নিয়ম ভাঙলে তার সঙ্গে `fields`:
+
+| সমস্যা | Status |
+| --- | --- |
+| ভাঙা JSON, অজানা field, ভুল type | `400` |
+| `content-type: application/json` নেই | `415` |
+| Body 64 KiB-এর বেশি | `413` |
+| কোনো নিয়ম ভেঙেছে | `422`, সঙ্গে `fields` |
+
+## টেস্ট করুন \{#test-it}
+
+টেস্টগুলো `tower`-এর `oneshot` দিয়ে router-এ আসল রিকোয়েস্ট পাঠায়। প্রতিটি টেস্ট শেয়ার্ড test harness থেকে নিজের router ও নিজের আলাদা Postgres ডাটাবেস বানায়, তাই টেস্টগুলো সমান্তরালে চলে।
+
+```rust title="tests/validation.rs"
+use axum::{Router, routing::get};
+use recipe_validation::{ValidatedQuery, router};
+use recipes_core::testing::{TestDb, json_request, send, test_state};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use validator::Validate;
+
+async fn app() -> (Router, TestDb) {
+    let db = TestDb::new().await.unwrap();
+    (router(test_state(&db)), db)
+}
+
+fn valid_body() -> Value {
+    json!({
+        "email": " Ann@X.io ",
+        "username": "  Ann_99 ",
+        "password": "correct horse battery",
+        "age": 30,
+        "website": "https://example.com",
+        "address": { "city": "Dhaka", "country": "BD" }
+    })
+}
+
+#[tokio::test]
+async fn valid_account_is_201_and_normalized() {
+    let (app, db) = app().await;
+    let res = send(
+        &app,
+        json_request("POST", "/accounts", Some(valid_body()), None),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["email"], "ann@x.io");
+    assert_eq!(res.json["username"], "ann_99");
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn invalid_fields_are_all_reported() {
+    let (app, db) = app().await;
+    let mut body = valid_body();
+    body["email"] = json!("not-an-email");
+    body["password"] = json!("short");
+    body["address"]["city"] = json!("");
+    let res = send(&app, json_request("POST", "/accounts", Some(body), None)).await;
+    assert_eq!(res.status, 422);
+    assert_eq!(res.json["error"], "validation failed");
+    let fields = res.json["fields"].as_object().unwrap();
+    for key in ["email", "password", "address.city"] {
+        assert!(fields.contains_key(key), "missing {key}: {fields:?}");
+    }
+    assert_eq!(fields.len(), 3, "only the bad fields: {fields:?}");
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn reserved_username_has_code() {
+    let (app, db) = app().await;
+    let mut body = valid_body();
+    body["username"] = json!(" Admin ");
+    let res = send(&app, json_request("POST", "/accounts", Some(body), None)).await;
+    assert_eq!(res.status, 422);
+    assert_eq!(res.json["fields"]["username"][0]["code"], "reserved");
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn unknown_field_is_rejected() {
+    let (app, db) = app().await;
+    let mut body = valid_body();
+    body["is_admin"] = json!(true);
+    let res = send(&app, json_request("POST", "/accounts", Some(body), None)).await;
+    assert_eq!(res.status, 400);
+    assert!(res.json["error"].is_string());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn malformed_json_is_400() {
+    let (app, db) = app().await;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/accounts")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from("{ not json"))
+        .unwrap();
+    let res = send(&app, req).await;
+    assert_eq!(res.status, 400);
+    assert!(res.json["error"].is_string());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn missing_content_type_is_415() {
+    let (app, db) = app().await;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/accounts")
+        .body(axum::body::Body::from(valid_body().to_string()))
+        .unwrap();
+    let res = send(&app, req).await;
+    assert_eq!(res.status, 415);
+    assert!(res.json["error"].is_string());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn oversized_body_is_413() {
+    let (app, db) = app().await;
+    let mut body = valid_body();
+    body["password"] = json!("x".repeat(70 * 1024));
+    let res = send(&app, json_request("POST", "/accounts", Some(body), None)).await;
+    assert_eq!(res.status, 413);
+    assert!(res.json["error"].is_string());
+    db.teardown().await;
+}
+
+#[derive(Deserialize, Validate)]
+struct Search {
+    #[validate(length(min = 2))]
+    q: String,
+}
+
+async fn search(ValidatedQuery(s): ValidatedQuery<Search>) -> String {
+    s.q
+}
+
+#[tokio::test]
+async fn validated_query_uses_the_same_envelope() {
+    let app = Router::new().route("/search", get(search));
+
+    let ok = send(&app, json_request("GET", "/search?q=rust", None, None)).await;
+    assert_eq!(ok.status, 200);
+
+    let short = send(&app, json_request("GET", "/search?q=r", None, None)).await;
+    assert_eq!(short.status, 422);
+    assert_eq!(short.json["fields"]["q"][0]["code"], "length");
+
+    let missing = send(&app, json_request("GET", "/search", None, None)).await;
+    assert_eq!(missing.status, 400);
+    assert!(missing.json["error"].is_string());
+}
+```
+
+Postgres service চালু করে এই কমান্ড দিন:
+
+```bash
+cd examples/recipes
+docker compose up -d --wait
+cargo test -p recipe-validation --all-features
+```
+
+## Production নোট \{#production-notes}
+
+- Validate করুন সীমানায়, একবার। Handler-এর পেছনের domain কোড এমন type নেবে যা অবৈধ হতে পারে না; আবার string যাচাই করবে না।
+- ক্লায়েন্টকে দেখানো `message` ছোট ও স্থিতিশীল রাখুন। ক্লায়েন্ট সিদ্ধান্ত নেয় `code` দেখে; message মানুষের জন্য।
+- এক field-এর সব নিয়ম একসঙ্গে চলে এবং সবগুলোর ফল জানানো হয়। প্রথম ব্যর্থতায় থেমে যায় না, ফর্মের জন্য এটাই চাই।
+
+<Callout type="warning" title="Validation মানে authorization নয়">
+বৈধ body-ও নিষিদ্ধ রিকোয়েস্ট হতে পারে। কে অনুরোধ করছে তা যাচাই করুন handler বা auth extractor-এ, `validate()`-এ নয়।
+</Callout>
+
+<Callout type="note" title="শুধু Content-Length-কে বিশ্বাস করবেন না">
+`DefaultBodyLimit` body স্ট্রিম হয়ে আসার সময়ই byte গোনে, তাই যে ক্লায়েন্ট দৈর্ঘ্য নিয়ে মিথ্যা বলে তাকেও সীমায় থামানো হয়। অ্যাপের সামনে reverse proxy-র সীমা ভালো দ্বিতীয় স্তর।
+</Callout>
+
+- অনন্য মান (এই email কি নেওয়া হয়ে গেছে?) `validate()` দিয়ে যাচাই করা যায় না। ডাটাবেসে যাচাই করুন, আর race মেটাতে unique index-এর ওপর ভরসা করুন ([CRUD](/docs/tutorial/crud) দেখুন)।
+- কোন field ব্যর্থ হয়েছে তার নাম log করুন, মান কখনো নয়। প্রত্যাখ্যাত পাসওয়ার্ডও পাসওয়ার্ডই।
+
+## বিকল্প \{#alternatives}
+
+- **`garde`**: context সাপোর্ট সহ validation derive; কোনো নিয়মের জন্য অ্যাপ state (যেমন config মান) লাগলে কাজের।
+- **`axum-valid`**: `validator`, `garde` ইত্যাদির জন্য তৈরি `Valid<Json<T>>` wrapper; নিজের extractor রক্ষণাবেক্ষণ করতে না চাইলে।
+- **হাতে লেখা `TryFrom<Raw> for Valid` type**: "parse, don't validate" ধরন। কোড বেশি, কিন্তু অবৈধ মানের অস্তিত্বই থাকে না।
+- **`schemars` + JSON Schema**: একই নিয়ম যখন OpenAPI ডকুমেন্ট হিসেবেও প্রকাশ করতে হয়।

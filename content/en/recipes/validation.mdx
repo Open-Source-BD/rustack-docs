@@ -1,0 +1,463 @@
+---
+title: Request Validation
+description: Reject bad input before your handler runs. A ValidatedJson extractor that normalizes, validates and answers every failure with one JSON error envelope, using the validator crate on Axum 0.8.
+level: beginner
+prerequisites:
+  - Extractors
+  - Error Handling
+---
+
+## When you need this \{#when-you-need-this}
+
+Every endpoint that accepts user input has to answer the same question: is this body fit to use? If each handler checks by hand, the checks drift apart, some fields go unchecked, and clients get a different error shape from every route. This recipe moves the check into an extractor, so a handler only ever sees data that already passed, and every rejection (bad JSON, wrong content type, oversized body, failed rule) comes back as the same JSON envelope.
+
+You'll need:
+
+- An Axum router and handlers ([Routing](/docs/axum/routing), [Extractors](/docs/axum/extractors))
+- An error type that implements `IntoResponse` ([Error Handling](/docs/axum/error-handling))
+- An `AppState` you can pass to `Router::with_state` ([Shared State](/docs/axum/state))
+
+## What you'll build \{#what-youll-build}
+
+`POST /accounts` accepts an account sign-up and answers `201` with the cleaned `email` and `username`. Anything wrong with the request gets a `4xx` and a JSON body. Nothing is written to a database, so you can focus on validation.
+
+```bash
+curl -i -X POST http://localhost:3000/accounts \
+  -H 'content-type: application/json' \
+  -d '{"email":"nope","username":"admin","password":"short","address":{"city":"","country":"BD"}}'
+```
+
+```json
+{
+  "error": "validation failed",
+  "fields": {
+    "address.city": [{ "code": "length", "message": "length" }],
+    "email": [{ "code": "email", "message": "email" }],
+    "password": [{ "code": "length", "message": "length" }],
+    "username": [{ "code": "reserved", "message": "this username is reserved" }]
+  }
+}
+```
+
+Every failing field is reported at once, keyed by its path (`address.city` for a nested field), so a form can mark all of them in one round trip.
+
+## Add the crates \{#add-the-crates}
+
+```toml title="Cargo.toml"
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+serde = { version = "1", features = ["derive"] }
+validator = { version = "0.21", features = ["derive"] }
+regex = "1"
+```
+
+`AppError`, `AppJson` and `AppQuery` come from the shared `recipes-core` crate in `examples/recipes/core`. They are the error type and the extractors from [Error Handling](/docs/axum/error-handling), packaged so every recipe uses the same envelope. In your own project, depend on your equivalent.
+
+## Steps \{#steps}
+
+<Steps>
+<Step title="Describe the rules on the struct">
+
+Put the rules next to the fields they guard. `#[validate(...)]` attributes come from the `validator` crate; `nested` makes it descend into `Address`, and the `regex` rule needs a compiled `Regex` that you build once.
+
+```rust title="src/models.rs"
+//! The request and response bodies, with their validation rules.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Deserializer, Serialize};
+use validator::{Validate, ValidationError};
+
+static USERNAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    // The pattern is a literal, so it always compiles.
+    Regex::new(r"^[a-z0-9_]+$").expect("valid username regex")
+});
+
+const RESERVED: [&str; 3] = ["admin", "root", "support"];
+
+fn not_reserved(username: &str) -> Result<(), ValidationError> {
+    if RESERVED.contains(&username) {
+        return Err(
+            ValidationError::new("reserved").with_message("this username is reserved".into())
+        );
+    }
+    Ok(())
+}
+
+/// Runs while the body is deserialized, so validation sees the cleaned value.
+fn trim_lowercase<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    Ok(raw.trim().to_lowercase())
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct CreateAccount {
+    #[serde(deserialize_with = "trim_lowercase")]
+    #[validate(email)]
+    pub email: String,
+
+    #[serde(deserialize_with = "trim_lowercase")]
+    #[validate(
+        length(min = 3, max = 32),
+        regex(path = *USERNAME_RE),
+        custom(function = "not_reserved")
+    )]
+    pub username: String,
+
+    #[validate(length(min = 12))]
+    pub password: String,
+
+    #[validate(range(min = 13, max = 120))]
+    pub age: Option<u8>,
+
+    #[validate(url)]
+    pub website: Option<String>,
+
+    #[validate(nested)]
+    pub address: Address,
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct Address {
+    #[validate(length(min = 1))]
+    pub city: String,
+
+    #[validate(length(equal = 2))]
+    pub country: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccountCreated {
+    pub email: String,
+    pub username: String,
+}
+```
+
+The username rule has three parts: a length, a character set (the regex) and a custom function. The custom function returns a `ValidationError` with its own code, `reserved`, so a client can tell "taken by policy" from "wrong shape".
+
+</Step>
+<Step title="Write the extractor">
+
+An extractor runs before the handler. This one asks `AppJson` to parse the body (so a parse failure is already an `AppError`), then calls `validate()`. `ValidatedQuery` does the same for the query string.
+
+```rust title="src/extract.rs"
+//! `ValidatedJson` / `ValidatedQuery`: parse, then validate, with one error envelope.
+
+use axum::{
+    extract::{FromRequest, FromRequestParts, Request},
+    http::request::Parts,
+};
+use recipes_core::{AppError, AppJson, AppQuery};
+use serde::de::DeserializeOwned;
+use validator::Validate;
+
+/// A JSON body that has been parsed and validated.
+pub struct ValidatedJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ValidatedJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Validate,
+{
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        // Bad JSON, wrong content type and oversized bodies become `AppError` here.
+        let AppJson(value) = AppJson::<T>::from_request(req, state).await?;
+        value.validate()?;
+        Ok(Self(value))
+    }
+}
+
+/// A query string that has been parsed and validated.
+pub struct ValidatedQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ValidatedQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Validate,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let AppQuery(value) = AppQuery::<T>::from_request_parts(parts, state).await?;
+        value.validate()?;
+        Ok(Self(value))
+    }
+}
+```
+
+`validate()` returns `ValidationErrors`, and `?` converts it into `AppError::Validation` through its `From` impl. That variant renders as a `422` with a `fields` map.
+
+</Step>
+<Step title="Use it in a handler and mount the route">
+
+Swap `Json<T>` for `ValidatedJson<T>` and the handler body can trust its input.
+
+```rust title="src/lib.rs"
+//! Request validation: one extractor, one error envelope for every bad request.
+
+mod extract;
+mod models;
+
+use axum::{Json, Router, extract::DefaultBodyLimit, http::StatusCode, routing::post};
+use recipes_core::{AppError, AppState};
+
+pub use extract::{ValidatedJson, ValidatedQuery};
+pub use models::{AccountCreated, Address, CreateAccount};
+
+async fn create_account(
+    ValidatedJson(input): ValidatedJson<CreateAccount>,
+) -> Result<(StatusCode, Json<AccountCreated>), AppError> {
+    // A real handler would hash `input.password` and insert a row here.
+    let created = AccountCreated {
+        email: input.email,
+        username: input.username,
+    };
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route(
+            "/accounts",
+            post(create_account).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .with_state(state)
+}
+```
+
+</Step>
+</Steps>
+
+## Make it production-ready \{#production-ready}
+
+You can stop after the steps. These four changes are already in the code above; this section explains why each one is there.
+
+**Reject fields you did not ask for.** `#[serde(deny_unknown_fields)]` turns an extra key such as `"is_admin": true` into a `400`. Without it serde silently drops the key, and the day this struct gains an `is_admin` field, any client can set it. This class of bug is called mass assignment.
+
+```rust title="src/models.rs" {2}
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct CreateAccount {
+```
+
+**Normalize before you validate.** `" Ann@X.io "` should be the same account as `ann@x.io`, and the length rule should not count padding spaces. The cleanup runs inside deserialization with `deserialize_with`, so by the time `validate()` runs the value is already trimmed and lowercased, and the handler stores what was checked.
+
+```rust title="src/models.rs"
+/// Runs while the body is deserialized, so validation sees the cleaned value.
+fn trim_lowercase<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    Ok(raw.trim().to_lowercase())
+}
+
+    #[serde(deserialize_with = "trim_lowercase")]
+    #[validate(email)]
+    pub email: String,
+```
+
+**Cap the body size.** Axum's default limit is 2 MiB, far more than a sign-up form. The limit is set on the route, not globally, so other routes (an upload, say) can choose their own. A body over the limit fails the extractor with `413`, still in the envelope.
+
+```rust title="src/lib.rs" {3-6}
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route(
+            "/accounts",
+            post(create_account).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .with_state(state)
+}
+```
+
+**One envelope for every rejection.** Because the extractor goes through `AppJson`, all failures share the shape `{ "error": string }`, plus `fields` for rule failures:
+
+| Problem | Status |
+| --- | --- |
+| Malformed JSON, unknown field, wrong type | `400` |
+| Missing `content-type: application/json` | `415` |
+| Body over 64 KiB | `413` |
+| A rule failed | `422`, with `fields` |
+
+## Test it \{#test-it}
+
+The tests send real requests through the router with `tower`'s `oneshot`. Each test builds its own router and its own throwaway Postgres database from the shared test harness, so they run in parallel.
+
+```rust title="tests/validation.rs"
+use axum::{Router, routing::get};
+use recipe_validation::{ValidatedQuery, router};
+use recipes_core::testing::{TestDb, json_request, send, test_state};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use validator::Validate;
+
+async fn app() -> (Router, TestDb) {
+    let db = TestDb::new().await.unwrap();
+    (router(test_state(&db)), db)
+}
+
+fn valid_body() -> Value {
+    json!({
+        "email": " Ann@X.io ",
+        "username": "  Ann_99 ",
+        "password": "correct horse battery",
+        "age": 30,
+        "website": "https://example.com",
+        "address": { "city": "Dhaka", "country": "BD" }
+    })
+}
+
+#[tokio::test]
+async fn valid_account_is_201_and_normalized() {
+    let (app, db) = app().await;
+    let res = send(
+        &app,
+        json_request("POST", "/accounts", Some(valid_body()), None),
+    )
+    .await;
+    assert_eq!(res.status, 201, "{}", res.json);
+    assert_eq!(res.json["email"], "ann@x.io");
+    assert_eq!(res.json["username"], "ann_99");
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn invalid_fields_are_all_reported() {
+    let (app, db) = app().await;
+    let mut body = valid_body();
+    body["email"] = json!("not-an-email");
+    body["password"] = json!("short");
+    body["address"]["city"] = json!("");
+    let res = send(&app, json_request("POST", "/accounts", Some(body), None)).await;
+    assert_eq!(res.status, 422);
+    assert_eq!(res.json["error"], "validation failed");
+    let fields = res.json["fields"].as_object().unwrap();
+    for key in ["email", "password", "address.city"] {
+        assert!(fields.contains_key(key), "missing {key}: {fields:?}");
+    }
+    assert_eq!(fields.len(), 3, "only the bad fields: {fields:?}");
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn reserved_username_has_code() {
+    let (app, db) = app().await;
+    let mut body = valid_body();
+    body["username"] = json!(" Admin ");
+    let res = send(&app, json_request("POST", "/accounts", Some(body), None)).await;
+    assert_eq!(res.status, 422);
+    assert_eq!(res.json["fields"]["username"][0]["code"], "reserved");
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn unknown_field_is_rejected() {
+    let (app, db) = app().await;
+    let mut body = valid_body();
+    body["is_admin"] = json!(true);
+    let res = send(&app, json_request("POST", "/accounts", Some(body), None)).await;
+    assert_eq!(res.status, 400);
+    assert!(res.json["error"].is_string());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn malformed_json_is_400() {
+    let (app, db) = app().await;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/accounts")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from("{ not json"))
+        .unwrap();
+    let res = send(&app, req).await;
+    assert_eq!(res.status, 400);
+    assert!(res.json["error"].is_string());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn missing_content_type_is_415() {
+    let (app, db) = app().await;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/accounts")
+        .body(axum::body::Body::from(valid_body().to_string()))
+        .unwrap();
+    let res = send(&app, req).await;
+    assert_eq!(res.status, 415);
+    assert!(res.json["error"].is_string());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn oversized_body_is_413() {
+    let (app, db) = app().await;
+    let mut body = valid_body();
+    body["password"] = json!("x".repeat(70 * 1024));
+    let res = send(&app, json_request("POST", "/accounts", Some(body), None)).await;
+    assert_eq!(res.status, 413);
+    assert!(res.json["error"].is_string());
+    db.teardown().await;
+}
+
+#[derive(Deserialize, Validate)]
+struct Search {
+    #[validate(length(min = 2))]
+    q: String,
+}
+
+async fn search(ValidatedQuery(s): ValidatedQuery<Search>) -> String {
+    s.q
+}
+
+#[tokio::test]
+async fn validated_query_uses_the_same_envelope() {
+    let app = Router::new().route("/search", get(search));
+
+    let ok = send(&app, json_request("GET", "/search?q=rust", None, None)).await;
+    assert_eq!(ok.status, 200);
+
+    let short = send(&app, json_request("GET", "/search?q=r", None, None)).await;
+    assert_eq!(short.status, 422);
+    assert_eq!(short.json["fields"]["q"][0]["code"], "length");
+
+    let missing = send(&app, json_request("GET", "/search", None, None)).await;
+    assert_eq!(missing.status, 400);
+    assert!(missing.json["error"].is_string());
+}
+```
+
+Start the Postgres service, then run:
+
+```bash
+cd examples/recipes
+docker compose up -d --wait
+cargo test -p recipe-validation --all-features
+```
+
+## Production notes \{#production-notes}
+
+- Validate at the edge, once. Domain code behind the handler should take types that cannot be invalid, not re-check strings.
+- Keep client-facing `message` text short and stable. Clients branch on `code`; messages are for humans.
+- Rules on one field run together and all are reported. Rules do not stop at the first failure, which is what you want for forms.
+
+<Callout type="warning" title="Validation is not authorization">
+A valid body can still be a forbidden request. Check who is asking in the handler or an auth extractor, not in `validate()`.
+</Callout>
+
+<Callout type="note" title="Do not trust the Content-Length alone">
+`DefaultBodyLimit` counts bytes as they stream in, so a client that lies about the length is still cut off at the limit. A reverse proxy limit in front of the app is a good second layer.
+</Callout>
+
+- Unique values (is this email taken?) cannot be checked by `validate()`. Check them in the database, and rely on a unique index to settle races (see [CRUD](/docs/tutorial/crud)).
+- Log the field names that failed, never the values. A rejected password is still a password.
+
+## Alternatives \{#alternatives}
+
+- **`garde`**: validation derive with context support, handy when a rule needs access to app state (for example a config value).
+- **`axum-valid`**: ready-made `Valid<Json<T>>` wrappers for `validator`, `garde` and others, if you would rather not maintain your own extractor.
+- **Hand-written `TryFrom<Raw> for Valid` types**: the "parse, don't validate" style. More code, but an invalid value cannot exist at all.
+- **`schemars` + JSON Schema**: when the same rules must also be published as an OpenAPI document.
