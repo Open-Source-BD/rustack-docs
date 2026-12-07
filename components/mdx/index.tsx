@@ -187,7 +187,7 @@ function makeLinkCards(locale: Locale) {
     const url = localizeHref(href, locale);
     return (
       <Card variant="outlined" interactive render={<Link href={url} />} className="h-full">
-        <CardHeader className="gap-1">
+        <CardHeader className="gap-1 pb-4">
           <CardTitle className="flex items-center justify-between gap-2 text-title-medium">
             {title}
             <ArrowRightIcon aria-hidden="true" className="size-4 shrink-0 text-primary" />

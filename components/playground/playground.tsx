@@ -515,7 +515,7 @@ export function Playground({
           id="pg-code"
           value={codeTab}
           onValueChange={(v) => setCodeTab(v as "sql" | "seaorm")}
-          className={cn("flex flex-col max-lg:grow lg:min-h-40 lg:shrink lg:grow-2 lg:basis-0", mobileTab !== "code" && "max-lg:hidden")}
+          className={cn("flex flex-col max-lg:grow lg:min-h-60 lg:shrink lg:grow-2 lg:basis-0 xl:min-h-44", mobileTab !== "code" && "max-lg:hidden")}
         >
           <TabsList aria-label={d.code} variant="secondary" className="max-lg:self-start max-lg:[&>[data-slot=tab]]:h-10 xl:hidden">
             <Tab value="sql" aria-controls="pg-sql-pane">
