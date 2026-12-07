@@ -48,6 +48,15 @@ async fn get(app: &Router, uri: &str) -> recipes_core::testing::TestResponse {
     send(app, json_request("GET", uri, None, None)).await
 }
 
+fn titles(res: &Value) -> Vec<String> {
+    res["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["title"].as_str().unwrap().to_string())
+        .collect()
+}
+
 fn ids(res: &Value) -> Vec<i64> {
     res["data"]
         .as_array()
@@ -93,14 +102,18 @@ async fn sort_desc_title_orders() {
     let (app, db) = app().await;
     let res = get(&app, "/posts?sort=-title&per_page=100").await;
     assert_eq!(res.status, 200);
-    let titles: Vec<String> = res.json["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p["title"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(titles.len(), 25);
-    assert!(titles.windows(2).all(|w| w[0] >= w[1]), "{titles:?}");
+    let desc = titles(&res.json);
+    assert_eq!(desc.len(), 25);
+
+    // Postgres orders text by the database collation, which differs from Rust's
+    // byte order, so compare the two directions with each other instead.
+    let res = get(&app, "/posts?sort=title&per_page=100").await;
+    let mut asc = titles(&res.json);
+    asc.reverse();
+    assert_eq!(asc, desc);
+    // Plain ASCII anchors at the ends, whatever the locale.
+    assert_eq!(desc.last().unwrap(), "100% real");
+    assert_eq!(desc.first().unwrap(), "snake_case title");
     db.teardown().await;
 }
 

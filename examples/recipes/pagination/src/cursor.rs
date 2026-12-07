@@ -29,3 +29,31 @@ impl Cursor {
         Ok(cursor)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    fn cursor_in_year(year: i32) -> String {
+        let created_at = FixedOffset::east_opt(0)
+            .and_then(|tz| tz.with_ymd_and_hms(year, 1, 1, 0, 0, 0).single())
+            .expect("valid timestamp");
+        Cursor { created_at, id: 1 }.encode().expect("encodes")
+    }
+
+    #[test]
+    fn year_range_is_enforced_after_parsing() {
+        assert!(Cursor::decode(&cursor_in_year(2026)).is_ok());
+        // Both of these parse as timestamps; only the range check rejects them.
+        for year in [0, 10_000] {
+            let bytes = URL_SAFE_NO_PAD
+                .decode(cursor_in_year(year))
+                .expect("valid base64");
+            assert!(serde_json::from_slice::<Cursor>(&bytes).is_ok(), "{year}");
+        }
+        assert!(Cursor::decode(&cursor_in_year(0)).is_err());
+        assert!(Cursor::decode(&cursor_in_year(10_000)).is_err());
+    }
+}

@@ -363,6 +363,34 @@ impl Cursor {
         Ok(cursor)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    fn cursor_in_year(year: i32) -> String {
+        let created_at = FixedOffset::east_opt(0)
+            .and_then(|tz| tz.with_ymd_and_hms(year, 1, 1, 0, 0, 0).single())
+            .expect("valid timestamp");
+        Cursor { created_at, id: 1 }.encode().expect("encodes")
+    }
+
+    #[test]
+    fn year_range_is_enforced_after_parsing() {
+        assert!(Cursor::decode(&cursor_in_year(2026)).is_ok());
+        // Both of these parse as timestamps; only the range check rejects them.
+        for year in [0, 10_000] {
+            let bytes = URL_SAFE_NO_PAD
+                .decode(cursor_in_year(year))
+                .expect("valid base64");
+            assert!(serde_json::from_slice::<Cursor>(&bytes).is_ok(), "{year}");
+        }
+        assert!(Cursor::decode(&cursor_in_year(0)).is_err());
+        assert!(Cursor::decode(&cursor_in_year(10_000)).is_err());
+    }
+}
 ```
 
 </Step>
@@ -617,7 +645,6 @@ pub fn contains_pattern(q: &str) -> String {
 **পুরো sort key তুলনা করুন, আর তাতে index দিন।** `WHERE created_at < $1` cursor row-র সঙ্গে একই `created_at` থাকা row-গুলো বাদ দিয়ে দিত। Row-value তুলনা `(created_at, id) < ($1, $2)` দুটি column একসঙ্গে তুলনা করে, তাই সমান মানের row `id` দিয়ে আলাদা হয় এবং কিছু বাদ পড়ে না বা পুনরাবৃত্তি হয় না। এটি কাজ করে কেবল যখন order সম্পূর্ণ, আর সেজন্যই feed `created_at DESC, id DESC` দিয়ে order করে। ধাপ 1-এর index-এ একই column একই দিকে আছে, তাই Postgres টেবিল sort না করে cursor row থেকে শুরু করে index-এর ক্রমে পরের `limit`টি entry পড়তে পারে।
 
 ```rust title="src/lib.rs"
-) -> Result<Json<Feed>, AppError> {
     let mut select = post::Entity::find();
     if let Some(raw) = &params.after {
         let after = Cursor::decode(raw)?;
@@ -737,6 +764,15 @@ async fn get(app: &Router, uri: &str) -> recipes_core::testing::TestResponse {
     send(app, json_request("GET", uri, None, None)).await
 }
 
+fn titles(res: &Value) -> Vec<String> {
+    res["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["title"].as_str().unwrap().to_string())
+        .collect()
+}
+
 fn ids(res: &Value) -> Vec<i64> {
     res["data"]
         .as_array()
@@ -782,14 +818,18 @@ async fn sort_desc_title_orders() {
     let (app, db) = app().await;
     let res = get(&app, "/posts?sort=-title&per_page=100").await;
     assert_eq!(res.status, 200);
-    let titles: Vec<String> = res.json["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p["title"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(titles.len(), 25);
-    assert!(titles.windows(2).all(|w| w[0] >= w[1]), "{titles:?}");
+    let desc = titles(&res.json);
+    assert_eq!(desc.len(), 25);
+
+    // Postgres orders text by the database collation, which differs from Rust's
+    // byte order, so compare the two directions with each other instead.
+    let res = get(&app, "/posts?sort=title&per_page=100").await;
+    let mut asc = titles(&res.json);
+    asc.reverse();
+    assert_eq!(asc, desc);
+    // Plain ASCII anchors at the ends, whatever the locale.
+    assert_eq!(desc.last().unwrap(), "100% real");
+    assert_eq!(desc.first().unwrap(), "snake_case title");
     db.teardown().await;
 }
 
