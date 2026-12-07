@@ -7,25 +7,24 @@ Tested Rust examples for the Recipes section of the docs. Each recipe is a crate
 ```bash
 cd examples/recipes
 cp .env.example .env
-docker compose up -d --wait   # postgres, minio, mailpit; blocks until healthy
+docker compose up -d --wait   # postgres, s3, mailpit; blocks until healthy
 cargo test --workspace
 docker compose down -v        # stop and wipe data
 ```
 
 ## Services
 
-| Service    | Host port   | Notes                                              |
-| ---------- | ----------- | -------------------------------------------------- |
-| PostgreSQL | 5433        | user/password `postgres`, database `recipes`       |
-| MinIO S3   | 9000        | `minioadmin` / `minioadmin`, bucket `recipes-test` |
-| MinIO UI   | 9001        | web console                                        |
-| Mailpit    | 1025 / 8025 | SMTP / web UI and HTTP API                         |
+| Service    | Host port   | Notes                                                              |
+| ---------- | ----------- | ------------------------------------------------------------------ |
+| PostgreSQL | 55433       | user/password `postgres`, database `recipes`                       |
+| S3         | 8333        | SeaweedFS, keys `recipes` / `recipes-secret`, bucket `recipes-test` |
+| Mailpit    | 1025 / 8025 | SMTP / web UI and HTTP API                                         |
 
-`minio-init` is a one-shot container that creates the `recipes-test` bucket, then exits with code 0.
+`s3-init` is a one-shot container (official `amazon/aws-cli`) that creates the `recipes-test` bucket if it is missing, then exits with code 0. S3 credentials are enforced; they come from `s3.json`.
 
-If 5433 is already taken on your machine (check with `lsof -nP -iTCP:5433`), run `POSTGRES_PORT=5434 docker compose up -d --wait` and update `DATABASE_URL` to match.
+Why SeaweedFS and not MinIO: the official MinIO images are no longer published, and third-party mirrors are not a sound base for an example.
 
-MinIO images: the official `minio/minio` and `minio/mc` images are no longer pullable, so compose uses `alpine/minio` (a source build of the same release) and `rancher/mirrored-minio-mc`.
+The default Postgres port is 55433 so it does not collide with a local Postgres on 5433 or 5432. To change it, run `POSTGRES_PORT=5434 docker compose up -d --wait` and update `DATABASE_URL`.
 
 ## Dependency spike (Task 1)
 
