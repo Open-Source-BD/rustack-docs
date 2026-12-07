@@ -1,0 +1,185 @@
+use std::collections::HashSet;
+
+use axum::Router;
+use chrono::{DateTime, Duration, FixedOffset, TimeZone, Utc};
+use recipe_pagination::{PaginationState, migration::Migrator, post, router};
+use recipes_core::testing::{TestDb, json_request, send, test_state};
+use sea_orm::{ActiveModelTrait, Set};
+use sea_orm_migration::MigratorTrait;
+use serde_json::{Value, json};
+
+/// 25 posts. Posts 0-4 share one `created_at`, 5-9 the next, and so on, so every
+/// sort and every cursor has to break ties. Authors cycle 1..=3 and every other
+/// post is published. Two titles contain `%` and `_` as literal characters.
+async fn app() -> (Router, TestDb) {
+    let db = TestDb::new().await.unwrap();
+    Migrator::up(&db.db, None).await.unwrap();
+    let base: DateTime<FixedOffset> = Utc
+        .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+        .unwrap()
+        .fixed_offset();
+    for i in 0..25_i32 {
+        let title = match i {
+            7 => "100% real".to_string(),
+            12 => "snake_case title".to_string(),
+            _ => format!("Post {i:02}"),
+        };
+        post::ActiveModel {
+            title: Set(title),
+            body: Set(format!("Body {i}")),
+            published: Set(i % 2 == 0),
+            author_id: Set(1 + i % 3),
+            created_at: Set(base + Duration::minutes(i64::from(i / 5))),
+            ..Default::default()
+        }
+        .insert(&db.db)
+        .await
+        .unwrap();
+    }
+    let state = PaginationState {
+        app: test_state(&db),
+    };
+    (router(state), db)
+}
+
+async fn get(app: &Router, uri: &str) -> recipes_core::testing::TestResponse {
+    send(app, json_request("GET", uri, None, None)).await
+}
+
+fn ids(res: &Value) -> Vec<i64> {
+    res["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_i64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn default_page_has_meta() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts").await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(
+        res.json["meta"],
+        json!({ "page": 1, "per_page": 20, "total": 25, "total_pages": 2 })
+    );
+    assert_eq!(res.json["data"].as_array().unwrap().len(), 20);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn per_page_over_max_is_422() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?per_page=101").await;
+    assert_eq!(res.status, 422);
+    assert!(res.json["fields"]["per_page"].is_array());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn unknown_sort_is_422() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?sort=password_hash").await;
+    assert_eq!(res.status, 422);
+    assert!(res.json["fields"]["sort"].is_array());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn sort_desc_title_orders() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?sort=-title&per_page=100").await;
+    assert_eq!(res.status, 200);
+    let titles: Vec<String> = res.json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["title"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(titles.len(), 25);
+    assert!(titles.windows(2).all(|w| w[0] >= w[1]), "{titles:?}");
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn ties_are_broken_by_id() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?sort=created_at&per_page=100").await;
+    assert_eq!(res.status, 200);
+    let seen = ids(&res.json);
+    // Equal `created_at` values keep a stable order: ascending id.
+    assert_eq!(&seen[..5], &[1, 2, 3, 4, 5]);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn filters_combine() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?published=true&author_id=2&per_page=100").await;
+    assert_eq!(res.status, 200);
+    let rows = res.json["data"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    for p in rows {
+        assert_eq!(p["published"], true);
+        assert_eq!(p["author_id"], 2);
+    }
+    assert_eq!(res.json["meta"]["total"], rows.len());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn like_wildcards_are_literal() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?q=%25").await;
+    assert_eq!(res.status, 200);
+    let rows = res.json["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], "100% real");
+
+    let res = get(&app, "/posts?q=_").await;
+    let rows = res.json["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], "snake_case title");
+
+    // Case-insensitive substring match.
+    let res = get(&app, "/posts?q=SNAKE").await;
+    assert_eq!(res.json["data"].as_array().unwrap().len(), 1);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn cursor_walk_has_no_gaps_or_duplicates() {
+    let (app, db) = app().await;
+    let mut seen = Vec::new();
+    let mut uri = "/posts/feed?limit=7".to_string();
+    loop {
+        let res = get(&app, &uri).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        seen.extend(ids(&res.json));
+        match res.json["next_cursor"].as_str() {
+            Some(cursor) => uri = format!("/posts/feed?limit=7&after={cursor}"),
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), 25);
+    assert_eq!(seen.iter().collect::<HashSet<_>>().len(), 25);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn bad_cursor_is_400() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts/feed?after=not-a-cursor").await;
+    assert_eq!(res.status, 400);
+    assert!(res.json["error"].is_string());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn malformed_query_is_400() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?page=abc").await;
+    assert_eq!(res.status, 400);
+    db.teardown().await;
+}

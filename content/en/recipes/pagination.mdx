@@ -1,0 +1,891 @@
+---
+title: Pagination, Filtering and Sorting
+description: List endpoints that stay fast and safe. Offset pages with a total, a filter and sort allowlist, escaped LIKE search, and keyset cursors for feeds, using SeaORM 2 and Axum 0.8.
+level: beginner
+prerequisites:
+  - Extractors
+  - Entities
+  - CRUD Operations
+---
+
+## When you need this \{#when-you-need-this}
+
+The first version of a list endpoint is `SELECT * FROM posts`. It works until the table has ten thousand rows, then one request ships megabytes, and the first client that wants "only published posts by author 2, newest first" gets a new query parameter bolted on by hand. This recipe gives you a list endpoint that returns one page at a time, filters and sorts through a small set of checked parameters, searches titles safely, and a second endpoint that walks a feed with a cursor instead of page numbers.
+
+You'll need:
+
+- An Axum router and handlers ([Routing](/docs/axum/routing), [Extractors](/docs/axum/extractors))
+- An `AppState` that holds a `DatabaseConnection` ([Shared State](/docs/axum/state))
+- A SeaORM entity and a migration ([Entities](/docs/sea-orm/entities), [Connection & Migrations](/docs/sea-orm/connection-migrations))
+- A `ValidatedQuery` extractor. This crate carries its own copy; [Request Validation](/docs/recipes/validation) explains it
+
+## What you'll build \{#what-youll-build}
+
+`GET /posts` returns one page of posts plus the numbers a UI needs to draw page links. It accepts `page`, `per_page`, `sort`, `q` (title search), `published` and `author_id`. `GET /posts/feed` returns the newest posts first and a `next_cursor` to pass back as `after` for the next batch.
+
+```bash
+curl 'http://localhost:3000/posts?published=true&author_id=2&sort=-created_at&per_page=2'
+```
+
+```json
+{
+  "data": [
+    { "id": 23, "title": "Post 22", "body": "Body 22", "published": true, "author_id": 2, "created_at": "2026-01-01T00:04:00+00:00" },
+    { "id": 17, "title": "Post 16", "body": "Body 16", "published": true, "author_id": 2, "created_at": "2026-01-01T00:03:00+00:00" }
+  ],
+  "meta": { "page": 1, "per_page": 2, "total": 4, "total_pages": 2 }
+}
+```
+
+```bash
+curl 'http://localhost:3000/posts/feed?limit=2'
+# {"data":[...],"next_cursor":"eyJjcmVhdGVkX2F0Ijoi..."}
+curl 'http://localhost:3000/posts/feed?limit=2&after=eyJjcmVhdGVkX2F0Ijoi...'
+```
+
+A bad request gets the same JSON envelope as everywhere else: `422` with `fields` for an out-of-range value or an unknown `sort`, `400` for a value of the wrong type (`page=abc`) or a cursor that cannot be decoded.
+
+## Add the crates \{#add-the-crates}
+
+```toml title="Cargo.toml"
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-uuid", "with-json"] }
+sea-orm-migration = { version = "2", features = ["runtime-tokio-rustls", "sqlx-postgres"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+validator = { version = "0.21", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+async-trait = "0.1"
+```
+
+`AppState`, `AppError` and the `AppQuery` extractor come from the shared `recipes-core` crate in `examples/recipes/core`. `AppQuery` wraps `axum::extract::Query` so that a query string that cannot be parsed becomes an `AppError` (a `400` in the JSON envelope) instead of axum's plain-text reply. It is short enough to copy; [Request Validation](/docs/recipes/validation) walks through it:
+
+```rust title="core/src/extract.rs"
+//! Extractors whose rejections are `AppError`, so bad input always gets the JSON envelope.
+
+use axum::{
+    extract::{FromRequest, FromRequestParts},
+    response::{IntoResponse, Response},
+};
+use serde::Serialize;
+
+use crate::error::AppError;
+
+/// Like `axum::Json`, but rejections become `AppError`.
+#[derive(FromRequest)]
+#[from_request(via(axum::Json), rejection(AppError))]
+pub struct AppJson<T>(pub T);
+
+impl<T: Serialize> IntoResponse for AppJson<T> {
+    fn into_response(self) -> Response {
+        axum::Json(self.0).into_response()
+    }
+}
+
+/// Like `axum::extract::Query`, but rejections become `AppError`.
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Query), rejection(AppError))]
+pub struct AppQuery<T>(pub T);
+```
+
+## Steps \{#steps}
+
+<Steps>
+<Step title="Create the table and the entity">
+
+Posts have a title, a body, a `published` flag and an author. The highlighted index is there for the feed in the last step: it lists `created_at` and `id` in the same descending order the feed sorts by. You can skip it on a first read and add it when you reach [Make it production-ready](#production-ready).
+
+```rust title="src/migration.rs" {32-37}
+//! The `posts` table and the index that keeps the feed fast.
+
+use sea_orm_migration::prelude::*;
+
+pub struct Migrator;
+
+#[async_trait::async_trait]
+impl MigratorTrait for Migrator {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        vec![Box::new(CreatePosts)]
+    }
+}
+
+#[derive(DeriveMigrationName)]
+struct CreatePosts;
+
+#[async_trait::async_trait]
+impl MigrationTrait for CreatePosts {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_unprepared(
+            "CREATE TABLE posts (
+                id serial PRIMARY KEY,
+                title text NOT NULL,
+                body text NOT NULL,
+                published boolean NOT NULL DEFAULT false,
+                author_id integer NOT NULL,
+                created_at timestamptz NOT NULL DEFAULT now()
+            )",
+        )
+        .await?;
+        // Matches the feed's `ORDER BY created_at DESC, id DESC`, so Postgres can
+        // walk the index instead of sorting the table.
+        db.execute_unprepared(
+            "CREATE INDEX posts_created_at_id_idx ON posts (created_at DESC, id DESC)",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared("DROP TABLE posts")
+            .await?;
+        Ok(())
+    }
+}
+```
+
+The entity is plain SeaORM. It derives `Serialize` so a row can be returned as JSON as it is; this table has no column you would hide.
+
+```rust title="src/post.rs"
+//! The `posts` entity.
+
+use sea_orm::entity::prelude::*;
+use serde::Serialize;
+
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize)]
+#[sea_orm(table_name = "posts")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    pub title: String,
+    #[sea_orm(column_type = "Text")]
+    pub body: String,
+    pub published: bool,
+    pub author_id: i32,
+    pub created_at: DateTimeWithTimeZone,
+}
+
+#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+pub enum Relation {}
+
+impl ActiveModelBehavior for ActiveModel {}
+```
+
+</Step>
+<Step title="Describe the query parameters">
+
+`ListParams` is everything a client may ask for. Each field has a default, so `GET /posts` with no query string works, and each has a rule. The highlighted lines are the hardening covered in [Make it production-ready](#production-ready): the sort allowlist, the upper bounds, the offset clamp and the `LIKE` escaping. `FeedParams` is the same idea for the feed.
+
+```rust title="src/params.rs" {21-44,53,57,60,74-80,83-93,102}
+//! Query parameters for the list and the feed, with their rules.
+
+use sea_orm::Order;
+use serde::Deserialize;
+use validator::{Validate, ValidationError};
+
+use crate::post::Column;
+
+fn default_page() -> u64 {
+    1
+}
+
+fn default_per_page() -> u64 {
+    20
+}
+
+fn default_sort() -> String {
+    "-created_at".to_string()
+}
+
+/// Sortable columns. Anything not listed here is rejected, never interpolated.
+fn sort_column(name: &str) -> Option<Column> {
+    match name {
+        "id" => Some(Column::Id),
+        "title" => Some(Column::Title),
+        "created_at" => Some(Column::CreatedAt),
+        _ => None,
+    }
+}
+
+fn parse_sort(sort: &str) -> Option<(Column, Order)> {
+    let (name, order) = match sort.strip_prefix('-') {
+        Some(rest) => (rest, Order::Desc),
+        None => (sort, Order::Asc),
+    };
+    sort_column(name).map(|column| (column, order))
+}
+
+fn allowed_sort(sort: &str) -> Result<(), ValidationError> {
+    parse_sort(sort).map(|_| ()).ok_or_else(|| {
+        ValidationError::new("sort")
+            .with_message("sort must be id, title or created_at, optionally prefixed with -".into())
+    })
+}
+
+#[derive(Debug, Deserialize, Validate)]
+pub struct ListParams {
+    #[serde(default = "default_page")]
+    #[validate(range(min = 1))]
+    pub page: u64,
+
+    #[serde(default = "default_per_page")]
+    #[validate(range(min = 1, max = 100))]
+    pub per_page: u64,
+
+    #[serde(default = "default_sort")]
+    #[validate(custom(function = "allowed_sort"))]
+    pub sort: String,
+
+    #[validate(length(max = 100))]
+    pub q: Option<String>,
+
+    pub published: Option<bool>,
+    pub author_id: Option<i32>,
+}
+
+impl ListParams {
+    /// The column and direction to order by. `validate` has already run, so the
+    /// fallback is only a safe default.
+    pub fn order(&self) -> (Column, Order) {
+        parse_sort(&self.sort).unwrap_or((Column::CreatedAt, Order::Desc))
+    }
+
+    /// `OFFSET` for the requested page, clamped so a huge `page` cannot overflow.
+    pub fn offset(&self) -> u64 {
+        self.page
+            .saturating_sub(1)
+            .saturating_mul(self.per_page)
+            .min(i64::MAX as u64)
+    }
+}
+
+/// A `LIKE` pattern that matches `q` as a literal substring.
+///
+/// `\` is escaped first so the backslashes added for `%` and `_` are not escaped twice.
+/// Backslash is Postgres's default `LIKE` escape character.
+pub fn contains_pattern(q: &str) -> String {
+    let escaped = q
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+fn default_limit() -> u64 {
+    20
+}
+
+#[derive(Debug, Deserialize, Validate)]
+pub struct FeedParams {
+    #[serde(default = "default_limit")]
+    #[validate(range(min = 1, max = 100))]
+    pub limit: u64,
+
+    pub after: Option<String>,
+}
+```
+
+`sort` is a comma-free string such as `title` or `-created_at`; a leading `-` means descending. `parse_sort` turns it into a `Column` and an `Order`, and the `custom` rule rejects anything it cannot turn into one, which `AppError` renders as a `422` with a `sort` entry under `fields`.
+
+</Step>
+<Step title="Validate the query string">
+
+`ValidatedQuery` parses the query string with `AppQuery`, then runs `validate()`. A value of the wrong type (`page=abc`) fails in `AppQuery` with `400`; a value of the right type that breaks a rule (`per_page=101`) fails in `validate()` with `422`. This is the same extractor as in [Request Validation](/docs/recipes/validation), reduced to the query half. Recipe crates never depend on each other, so each one carries its own copy.
+
+```rust title="src/extract.rs"
+//! `ValidatedQuery`: parse the query string, then validate it.
+//!
+//! Copied from the validation recipe (recipe crates never depend on each other).
+
+use axum::{extract::FromRequestParts, http::request::Parts};
+use recipes_core::{AppError, AppQuery};
+use serde::de::DeserializeOwned;
+use validator::Validate;
+
+pub struct ValidatedQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ValidatedQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Validate,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let AppQuery(value) = AppQuery::<T>::from_request_parts(parts, state).await?;
+        value.validate()?;
+        Ok(Self(value))
+    }
+}
+```
+
+</Step>
+<Step title="Write the cursor">
+
+The feed hands the client an opaque string that says "continue after this row". It is the last row's `created_at` and `id` as JSON, encoded as URL-safe base64 without padding so it can sit in a query string unescaped. The highlighted lines turn anything that is not a cursor we issued into a `400`.
+
+```rust title="src/cursor.rs" {20-25}
+//! Opaque keyset cursors: base64url (no padding) JSON of the last row's sort key.
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, FixedOffset};
+use recipes_core::AppError;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Cursor {
+    pub created_at: DateTime<FixedOffset>,
+    pub id: i32,
+}
+
+impl Cursor {
+    pub fn encode(&self) -> Result<String, AppError> {
+        let json = serde_json::to_vec(self).map_err(|e| AppError::Internal(e.into()))?;
+        Ok(URL_SAFE_NO_PAD.encode(json))
+    }
+
+    /// Anything that is not a cursor we issued is the client's mistake: 400.
+    pub fn decode(raw: &str) -> Result<Self, AppError> {
+        let bad = || AppError::BadRequest("invalid cursor".into());
+        let bytes = URL_SAFE_NO_PAD.decode(raw).map_err(|_| bad())?;
+        serde_json::from_slice(&bytes).map_err(|_| bad())
+    }
+}
+```
+
+</Step>
+<Step title="Write the handlers and mount the routes">
+
+`list_posts` builds one `select` with the optional filters, counts it, orders it and cuts out the page. `feed` filters with the cursor, orders by `(created_at, id)` descending and cuts out one batch. The highlighted lines are the hardening explained below. The state follows the recipe pattern: a small struct wrapping `AppState`, plus `FromRef` so core extractors keep working.
+
+```rust title="src/lib.rs" {62,76-80,82,105-115,118,122,126-139}
+//! Pagination, filtering and sorting: offset pages for tables, keyset cursors for feeds.
+
+mod cursor;
+mod extract;
+pub mod migration;
+mod params;
+pub mod post;
+
+use axum::{Json, Router, extract::FromRef, routing::get};
+use recipes_core::{AppError, AppState};
+use sea_orm::{
+    ColumnTrait, EntityTrait, ExprTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    sea_query::{Expr, extension::postgres::PgExpr},
+};
+use serde::Serialize;
+
+use cursor::Cursor;
+pub use extract::ValidatedQuery;
+use params::contains_pattern;
+pub use params::{FeedParams, ListParams};
+pub use post::Model as Post;
+
+#[derive(Clone)]
+pub struct PaginationState {
+    pub app: AppState,
+}
+
+impl FromRef<PaginationState> for AppState {
+    fn from_ref(state: &PaginationState) -> AppState {
+        state.app.clone()
+    }
+}
+
+#[derive(Serialize)]
+pub struct Meta {
+    pub page: u64,
+    pub per_page: u64,
+    pub total: u64,
+    pub total_pages: u64,
+}
+
+#[derive(Serialize)]
+pub struct Page {
+    pub data: Vec<Post>,
+    pub meta: Meta,
+}
+
+#[derive(Serialize)]
+pub struct Feed {
+    pub data: Vec<Post>,
+    pub next_cursor: Option<String>,
+}
+
+async fn list_posts(
+    axum::extract::State(state): axum::extract::State<PaginationState>,
+    ValidatedQuery(params): ValidatedQuery<ListParams>,
+) -> Result<Json<Page>, AppError> {
+    let db = &state.app.db;
+
+    let mut select = post::Entity::find();
+    if let Some(q) = &params.q {
+        select = select.filter(Expr::col(post::Column::Title).ilike(contains_pattern(q)));
+    }
+    if let Some(published) = params.published {
+        select = select.filter(post::Column::Published.eq(published));
+    }
+    if let Some(author_id) = params.author_id {
+        select = select.filter(post::Column::AuthorId.eq(author_id));
+    }
+
+    // One extra query on every page: the total powers "page 3 of 12".
+    let total = select.clone().count(db).await?;
+
+    let (column, order) = params.order();
+    let mut select = select.order_by(column, order);
+    if !matches!(column, post::Column::Id) {
+        // Without a unique tie-breaker, rows with equal sort values can swap
+        // places between pages.
+        select = select.order_by_asc(post::Column::Id);
+    }
+    let data = select
+        .offset(params.offset())
+        .limit(params.per_page)
+        .all(db)
+        .await?;
+
+    Ok(Json(Page {
+        data,
+        meta: Meta {
+            page: params.page,
+            per_page: params.per_page,
+            total,
+            total_pages: total.div_ceil(params.per_page),
+        },
+    }))
+}
+
+async fn feed(
+    axum::extract::State(state): axum::extract::State<PaginationState>,
+    ValidatedQuery(params): ValidatedQuery<FeedParams>,
+) -> Result<Json<Feed>, AppError> {
+    let mut select = post::Entity::find();
+    if let Some(raw) = &params.after {
+        let after = Cursor::decode(raw)?;
+        // Row-value comparison: strictly "older" than the cursor row, ties by id.
+        select = select.filter(
+            Expr::tuple([
+                Expr::col(post::Column::CreatedAt),
+                Expr::col(post::Column::Id),
+            ])
+            .lt(Expr::tuple([
+                Expr::value(after.created_at),
+                Expr::value(after.id),
+            ])),
+        );
+    }
+
+    // Ask for one row more than the page: its existence says there is a next page.
+    let mut data = select
+        .order_by_desc(post::Column::CreatedAt)
+        .order_by_desc(post::Column::Id)
+        .limit(params.limit + 1)
+        .all(&state.app.db)
+        .await?;
+
+    let next_cursor = if data.len() as u64 > params.limit {
+        data.truncate(params.limit as usize);
+        data.last()
+            .map(|last| {
+                Cursor {
+                    created_at: last.created_at,
+                    id: last.id,
+                }
+                .encode()
+            })
+            .transpose()?
+    } else {
+        None
+    };
+
+    Ok(Json(Feed { data, next_cursor }))
+}
+
+pub fn router(state: PaginationState) -> Router {
+    Router::new()
+        .route("/posts", get(list_posts))
+        .route("/posts/feed", get(feed))
+        .with_state(state)
+}
+```
+
+</Step>
+</Steps>
+
+## Make it production-ready \{#production-ready}
+
+The highlighted lines in the steps are the hardening. You can skim this section on a first read; come back to it before you ship. Each item says why the line is there and what breaks without it.
+
+**Sort through an allowlist, never by interpolating the column name.** A bind parameter carries a value, never a column or table name, so the protection you get for `WHERE author_id = $1` does not exist for `ORDER BY <something>`. If you paste the client's `sort` string into the SQL, `sort=id; DROP TABLE posts` is SQL injection. With the allowlist, the client's text is only compared against three literals; what reaches the query is a `Column` that you wrote in the `match`. It also keeps clients from sorting by columns you did not choose to expose (`password_hash` on a users table) or by columns without an index, which turns a list request into a full sort of the table. Anything outside the list is a `422` before the handler runs.
+
+```rust title="src/params.rs"
+/// Sortable columns. Anything not listed here is rejected, never interpolated.
+fn sort_column(name: &str) -> Option<Column> {
+    match name {
+        "id" => Some(Column::Id),
+        "title" => Some(Column::Title),
+        "created_at" => Some(Column::CreatedAt),
+        _ => None,
+    }
+}
+
+fn parse_sort(sort: &str) -> Option<(Column, Order)> {
+    let (name, order) = match sort.strip_prefix('-') {
+        Some(rest) => (rest, Order::Desc),
+        None => (sort, Order::Asc),
+    };
+    sort_column(name).map(|column| (column, order))
+}
+
+fn allowed_sort(sort: &str) -> Result<(), ValidationError> {
+    parse_sort(sort).map(|_| ()).ok_or_else(|| {
+        ValidationError::new("sort")
+            .with_message("sort must be id, title or created_at, optionally prefixed with -".into())
+    })
+}
+```
+
+**Bound every number the client sends.** `per_page` is capped at 100; without a cap, `per_page=1000000` asks the server to load the whole table into memory and serialize it. `q` is capped at 100 characters. `page` has no upper bound by design, so `offset` clamps the multiplication: `page=18446744073709551615` would otherwise overflow `u64`, and an offset above `i64::MAX` cannot be sent to Postgres as a `bigint`.
+
+```rust title="src/params.rs"
+    /// `OFFSET` for the requested page, clamped so a huge `page` cannot overflow.
+    pub fn offset(&self) -> u64 {
+        self.page
+            .saturating_sub(1)
+            .saturating_mul(self.per_page)
+            .min(i64::MAX as u64)
+    }
+```
+
+**Always add a unique tie-breaker to the order.** Many rows share a `created_at` (or a `title`). If you order only by that column, Postgres may return the tied rows in a different order for page 1 and page 2, so a row appears twice or never. Appending `id`, which is unique, makes the order total, so every row has exactly one position. The handler skips the extra term when the client already sorts by `id`.
+
+```rust title="src/lib.rs"
+    let (column, order) = params.order();
+    let mut select = select.order_by(column, order);
+    if !matches!(column, post::Column::Id) {
+        // Without a unique tie-breaker, rows with equal sort values can swap
+        // places between pages.
+        select = select.order_by_asc(post::Column::Id);
+    }
+    let data = select
+        .offset(params.offset())
+        .limit(params.per_page)
+        .all(db)
+        .await?;
+```
+
+**Escape `LIKE` wildcards in the search term.** The search text is sent as a bind parameter, which stops it from being read as SQL, but inside the `LIKE` pattern `%` still means "any run of characters" and `_` means "any one character". An unescaped `q=%` matches every row, `q=_` matches every title with at least one character, and a pattern built from many `%` makes Postgres do more work per row. `contains_pattern` puts a backslash before `\`, `%` and `_`, so they match themselves. The backslash is escaped first so the backslashes added for `%` and `_` are not escaped again. Backslash is Postgres's default `LIKE` escape character, and `ILIKE` makes the match case-insensitive.
+
+```rust title="src/params.rs"
+/// A `LIKE` pattern that matches `q` as a literal substring.
+///
+/// `\` is escaped first so the backslashes added for `%` and `_` are not escaped twice.
+/// Backslash is Postgres's default `LIKE` escape character.
+pub fn contains_pattern(q: &str) -> String {
+    let escaped = q
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+```
+
+**Know what `COUNT(*)` costs.** The total powers "page 3 of 12", but Postgres has no stored row count to read (concurrent transactions each see their own rows), so `COUNT(*)` with a filter visits every matching row, on every request. On a few thousand rows nobody notices; on millions it can cost more than the page query. Options, from cheapest change: cache the total for a few seconds, return an approximate total from table statistics when no filter is set, or drop the total and return only `has_next` (fetch one extra row, as the feed does).
+
+```rust title="src/lib.rs"
+    // One extra query on every page: the total powers "page 3 of 12".
+    let total = select.clone().count(db).await?;
+```
+
+**Switch to cursors when the table is big or the list is a feed.** `OFFSET 100000` makes Postgres read and throw away 100000 rows before it returns the first one, so page 5000 is much slower than page 1. Offset pages also drift while people write: a row inserted at the top pushes every row down one place, so the next page repeats one row; a delete skips one. Keyset pagination fixes both by asking for rows "after this one" instead of "after N rows": the next page starts exactly where the last one ended, and the cost does not grow with depth. The price is that clients can only go forward, cannot jump to page N, and there is no total. Use offset for admin tables and anything with page links; use a cursor for feeds, infinite scroll and exports.
+
+**Compare the whole sort key, and index it.** `WHERE created_at < $1` would skip rows that share the cursor row's `created_at`. The row-value comparison `(created_at, id) < ($1, $2)` compares both columns together, so ties are split by `id` and nothing is skipped or repeated. It only works if the order is total, which is why the feed orders by `created_at DESC, id DESC`. The index from step 1 has the same columns in the same direction, so Postgres can start at the cursor row and read the next `limit` entries in index order instead of sorting the table.
+
+```rust title="src/lib.rs"
+    let mut select = post::Entity::find();
+    if let Some(raw) = &params.after {
+        let after = Cursor::decode(raw)?;
+        // Row-value comparison: strictly "older" than the cursor row, ties by id.
+        select = select.filter(
+            Expr::tuple([
+                Expr::col(post::Column::CreatedAt),
+                Expr::col(post::Column::Id),
+            ])
+            .lt(Expr::tuple([
+                Expr::value(after.created_at),
+                Expr::value(after.id),
+            ])),
+        );
+    }
+
+    // Ask for one row more than the page: its existence says there is a next page.
+    let mut data = select
+        .order_by_desc(post::Column::CreatedAt)
+        .order_by_desc(post::Column::Id)
+        .limit(params.limit + 1)
+        .all(&state.app.db)
+        .await?;
+```
+
+```sql
+CREATE INDEX posts_created_at_id_idx ON posts (created_at DESC, id DESC)
+```
+
+The feed asks for `limit + 1` rows. The extra row is never returned; its existence is how the handler knows there is a next page, so the last page returns `next_cursor: null` without a second count query.
+
+```rust title="src/lib.rs"
+    let next_cursor = if data.len() as u64 > params.limit {
+        data.truncate(params.limit as usize);
+        data.last()
+            .map(|last| {
+                Cursor {
+                    created_at: last.created_at,
+                    id: last.id,
+                }
+                .encode()
+            })
+            .transpose()?
+    } else {
+        None
+    };
+```
+
+**Cursors are positions, not secrets.** Base64 is an encoding, not protection: a client can decode a cursor, edit it and send it back. That is fine here, because the cursor holds nothing private and a forged one only chooses where in the data the client starts reading; the same rows are visible by walking from the start. A cursor that cannot be decoded is the client's mistake, so it is a `400`, not a `500`. If a cursor ever encodes something you must not let the client choose, sign it (an HMAC over the payload) and verify the signature before use.
+
+```rust title="src/cursor.rs"
+    /// Anything that is not a cursor we issued is the client's mistake: 400.
+    pub fn decode(raw: &str) -> Result<Self, AppError> {
+        let bad = || AppError::BadRequest("invalid cursor".into());
+        let bytes = URL_SAFE_NO_PAD.decode(raw).map_err(|_| bad())?;
+        serde_json::from_slice(&bytes).map_err(|_| bad())
+    }
+```
+
+## Test it \{#test-it}
+
+Each test seeds 25 posts through SeaORM in its own throwaway Postgres database. Posts come in groups of five that share a `created_at`, so the sort and the cursor have to break ties to pass. Two titles contain a literal `%` and `_`.
+
+```rust title="tests/pagination.rs"
+use std::collections::HashSet;
+
+use axum::Router;
+use chrono::{DateTime, Duration, FixedOffset, TimeZone, Utc};
+use recipe_pagination::{PaginationState, migration::Migrator, post, router};
+use recipes_core::testing::{TestDb, json_request, send, test_state};
+use sea_orm::{ActiveModelTrait, Set};
+use sea_orm_migration::MigratorTrait;
+use serde_json::{Value, json};
+
+/// 25 posts. Posts 0-4 share one `created_at`, 5-9 the next, and so on, so every
+/// sort and every cursor has to break ties. Authors cycle 1..=3 and every other
+/// post is published. Two titles contain `%` and `_` as literal characters.
+async fn app() -> (Router, TestDb) {
+    let db = TestDb::new().await.unwrap();
+    Migrator::up(&db.db, None).await.unwrap();
+    let base: DateTime<FixedOffset> = Utc
+        .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+        .unwrap()
+        .fixed_offset();
+    for i in 0..25_i32 {
+        let title = match i {
+            7 => "100% real".to_string(),
+            12 => "snake_case title".to_string(),
+            _ => format!("Post {i:02}"),
+        };
+        post::ActiveModel {
+            title: Set(title),
+            body: Set(format!("Body {i}")),
+            published: Set(i % 2 == 0),
+            author_id: Set(1 + i % 3),
+            created_at: Set(base + Duration::minutes(i64::from(i / 5))),
+            ..Default::default()
+        }
+        .insert(&db.db)
+        .await
+        .unwrap();
+    }
+    let state = PaginationState {
+        app: test_state(&db),
+    };
+    (router(state), db)
+}
+
+async fn get(app: &Router, uri: &str) -> recipes_core::testing::TestResponse {
+    send(app, json_request("GET", uri, None, None)).await
+}
+
+fn ids(res: &Value) -> Vec<i64> {
+    res["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_i64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn default_page_has_meta() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts").await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(
+        res.json["meta"],
+        json!({ "page": 1, "per_page": 20, "total": 25, "total_pages": 2 })
+    );
+    assert_eq!(res.json["data"].as_array().unwrap().len(), 20);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn per_page_over_max_is_422() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?per_page=101").await;
+    assert_eq!(res.status, 422);
+    assert!(res.json["fields"]["per_page"].is_array());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn unknown_sort_is_422() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?sort=password_hash").await;
+    assert_eq!(res.status, 422);
+    assert!(res.json["fields"]["sort"].is_array());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn sort_desc_title_orders() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?sort=-title&per_page=100").await;
+    assert_eq!(res.status, 200);
+    let titles: Vec<String> = res.json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["title"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(titles.len(), 25);
+    assert!(titles.windows(2).all(|w| w[0] >= w[1]), "{titles:?}");
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn ties_are_broken_by_id() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?sort=created_at&per_page=100").await;
+    assert_eq!(res.status, 200);
+    let seen = ids(&res.json);
+    // Equal `created_at` values keep a stable order: ascending id.
+    assert_eq!(&seen[..5], &[1, 2, 3, 4, 5]);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn filters_combine() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?published=true&author_id=2&per_page=100").await;
+    assert_eq!(res.status, 200);
+    let rows = res.json["data"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    for p in rows {
+        assert_eq!(p["published"], true);
+        assert_eq!(p["author_id"], 2);
+    }
+    assert_eq!(res.json["meta"]["total"], rows.len());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn like_wildcards_are_literal() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?q=%25").await;
+    assert_eq!(res.status, 200);
+    let rows = res.json["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], "100% real");
+
+    let res = get(&app, "/posts?q=_").await;
+    let rows = res.json["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], "snake_case title");
+
+    // Case-insensitive substring match.
+    let res = get(&app, "/posts?q=SNAKE").await;
+    assert_eq!(res.json["data"].as_array().unwrap().len(), 1);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn cursor_walk_has_no_gaps_or_duplicates() {
+    let (app, db) = app().await;
+    let mut seen = Vec::new();
+    let mut uri = "/posts/feed?limit=7".to_string();
+    loop {
+        let res = get(&app, &uri).await;
+        assert_eq!(res.status, 200, "{}", res.json);
+        seen.extend(ids(&res.json));
+        match res.json["next_cursor"].as_str() {
+            Some(cursor) => uri = format!("/posts/feed?limit=7&after={cursor}"),
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), 25);
+    assert_eq!(seen.iter().collect::<HashSet<_>>().len(), 25);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn bad_cursor_is_400() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts/feed?after=not-a-cursor").await;
+    assert_eq!(res.status, 400);
+    assert!(res.json["error"].is_string());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn malformed_query_is_400() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?page=abc").await;
+    assert_eq!(res.status, 400);
+    db.teardown().await;
+}
+```
+
+Start the services and run the tests. Only Postgres is needed here.
+
+```bash
+cd examples/recipes
+docker compose up -d --wait
+cargo test -p recipe-pagination --all-features
+```
+
+## Production notes \{#production-notes}
+
+- Document the defaults and limits (`per_page` 20, max 100) in your API reference. Clients should never have to guess them.
+- Keep the filter, sort and cursor parameters stable once published. Changing the meaning of `sort=title` breaks every saved link.
+- Give every sort column an index that matches the order, or leave it off the allowlist.
+
+<Callout type="warning" title="A filter is not an access check">
+`author_id=2` narrows the list the client asked for; it does not stop a client from asking for `author_id=3`. If posts are private, add the `WHERE` for the caller's rights in the handler, from the authenticated user, not from a query parameter.
+</Callout>
+
+<Callout type="note" title="Substring search needs an index you have not built">
+`ILIKE '%term%'` cannot use an ordinary B-tree index, so every search scans the table. That is fine for thousands of rows. For more, add a `pg_trgm` GIN index on `title`, or move to full-text search (see [Postgres Performance](/docs/postgres/performance)).
+</Callout>
+
+- If the total is expensive, make it opt-in (`?with_total=true`) or cache it, rather than paying for it on every request.
+- Log the page, `per_page` and sort in your tracing span, never the search text if it can contain personal data.
+
+## Alternatives \{#alternatives}
+
+- **SeaORM's own `paginate`**: `PaginatorTrait::paginate(db, per_page)` gives `num_items_and_pages()` and `fetch_page(n)` with less code, but you still need the validation, allowlist and escaping from this recipe.
+- **SeaORM's `cursor_by`**: a built-in cursor query over one or two columns (`CursorTrait`). Choose it if you do not need to control the SQL; this recipe writes the comparison by hand so you can see what runs.
+- **`pg_trgm` or full-text search**: when title search must be fast on a large table, or needs ranking and stemming.
+- **A search service (Meilisearch, Elasticsearch)**: when search is a product feature with typo tolerance and facets, not a filter.

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "validation"]
+members = ["core", "validation", "pagination"]
 
 [workspace.package]
 edition = "2024"
@@ -40,3 +40,4 @@ futures-util = "0.3"
 base64 = "0.22"
 dotenvy = "0.15"
 regex = "1"
+async-trait = "0.1"
