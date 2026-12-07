@@ -3,6 +3,7 @@ title: পেজিনেশন, ফিল্টারিং ও সর্টি
 description: দ্রুত ও নিরাপদ list endpoint। total সহ offset পেজ, filter ও sort allowlist, escape করা LIKE সার্চ, এবং feed-এর জন্য keyset cursor। SeaORM 2 আর Axum 0.8 দিয়ে।
 level: beginner
 prerequisites:
+  - এক্সট্র্যাক্টর
   - Entity
   - CRUD অপারেশন
 ---
@@ -94,10 +95,10 @@ pub struct AppQuery<T>(pub T);
 <Steps>
 <Step title="টেবিল ও entity তৈরি করুন">
 
-পোস্টের আছে title, body, একটি `published` flag ও একজন author। হাইলাইট করা index-টি শেষ ধাপের feed-এর জন্য: feed যে descending ক্রমে sort করে, এটি `created_at` ও `id` সেই একই ক্রমে রাখে। প্রথম পড়ায় এটি বাদ দিতে পারেন, [Production-ready করুন](#production-ready) অংশে এসে যোগ করবেন।
+পোস্টের আছে title, body, একটি `published` flag ও একজন author। হাইলাইট করা দুটি index endpoint-গুলোর sort ক্রমকে সমর্থন করে: ডিফল্ট sort ও feed-এর জন্য `(created_at DESC, id DESC)`, title দিয়ে sort-এর জন্য `(title, id)`। এগুলো ছাড়াও টেবিল কাজ করে; এগুলো কী লাভ দেয় তা [Production-ready করুন](#production-ready) অংশে ব্যাখ্যা করা আছে।
 
-```rust title="src/migration.rs" {32-37}
-//! The `posts` table and the index that keeps the feed fast.
+```rust title="src/migration.rs" {32-40}
+//! The `posts` table and the indexes behind its sort orders.
 
 use sea_orm_migration::prelude::*;
 
@@ -134,6 +135,9 @@ impl MigrationTrait for CreatePosts {
             "CREATE INDEX posts_created_at_id_idx ON posts (created_at DESC, id DESC)",
         )
         .await?;
+        // For `sort=title` and `sort=-title`; Postgres reads a B-tree backward too.
+        db.execute_unprepared("CREATE INDEX posts_title_id_idx ON posts (title, id)")
+            .await?;
         Ok(())
     }
 
@@ -327,11 +331,11 @@ where
 
 Feed ক্লায়েন্টকে একটি অস্বচ্ছ (opaque) string দেয়, যার মানে "এই row-র পর থেকে চালিয়ে যাও"। এটি শেষ row-র `created_at` ও `id`-র JSON, URL-safe base64-এ padding ছাড়া encode করা, যাতে query string-এ escape ছাড়াই বসানো যায়। হাইলাইট করা লাইনগুলো আমাদের দেওয়া cursor নয় এমন যেকোনো কিছুকে `400` বানায়।
 
-```rust title="src/cursor.rs" {20-25}
+```rust title="src/cursor.rs" {20-30}
 //! Opaque keyset cursors: base64url (no padding) JSON of the last row's sort key.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, Datelike, FixedOffset};
 use recipes_core::AppError;
 use serde::{Deserialize, Serialize};
 
@@ -351,7 +355,12 @@ impl Cursor {
     pub fn decode(raw: &str) -> Result<Self, AppError> {
         let bad = || AppError::BadRequest("invalid cursor".into());
         let bytes = URL_SAFE_NO_PAD.decode(raw).map_err(|_| bad())?;
-        serde_json::from_slice(&bytes).map_err(|_| bad())
+        let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+        // A forged timestamp far outside any real row is a bad cursor, not a query.
+        if !(1..=9999).contains(&cursor.created_at.year()) {
+            return Err(bad());
+        }
+        Ok(cursor)
     }
 }
 ```
@@ -359,9 +368,9 @@ impl Cursor {
 </Step>
 <Step title="Handler লিখুন ও route বসান">
 
-`list_posts` ঐচ্ছিক filter সহ একটি `select` বানায়, তা গোনে, order করে এবং পেজটি কেটে নেয়। `feed` cursor দিয়ে filter করে, `(created_at, id)` অনুযায়ী descending order করে এবং একটি batch কেটে নেয়। হাইলাইট করা লাইনগুলো নিচে ব্যাখ্যা করা hardening। State রেসিপির প্যাটার্ন মেনে চলে: `AppState`-কে মুড়ে রাখা একটি ছোট struct, আর `FromRef`, যাতে core-এর extractor কাজ করতে থাকে।
+`list_posts` ঐচ্ছিক filter সহ একটি `select` বানায়, তা গোনে, order করে এবং পেজটি কেটে নেয়। `feed` cursor দিয়ে filter করে, `(created_at, id)` অনুযায়ী descending order করে এবং একটি batch কেটে নেয়। হাইলাইট করা লাইনগুলো [Production-ready করুন](#production-ready) অংশে বিস্তারিত ব্যাখ্যা করা হয়েছে। বাকিটাও পড়ুন, আর `feed`-এর keyset filter ও next-cursor অংশও: এগুলো feed-এর মূল যুক্তি, ঐচ্ছিক কিছু নয়। State রেসিপির প্যাটার্ন মেনে চলে: `AppState`-কে মুড়ে রাখা একটি ছোট struct, আর `FromRef`, যাতে core-এর extractor কাজ করতে থাকে।
 
-```rust title="src/lib.rs" {62,76-80,82,105-115,118,122,126-139}
+```rust title="src/lib.rs" {62,75-81,83,106-116,119,123,127-140}
 //! Pagination, filtering and sorting: offset pages for tables, keyset cursors for feeds.
 
 mod cursor;
@@ -436,11 +445,12 @@ async fn list_posts(
     let total = select.clone().count(db).await?;
 
     let (column, order) = params.order();
-    let mut select = select.order_by(column, order);
+    let mut select = select.order_by(column, order.clone());
     if !matches!(column, post::Column::Id) {
         // Without a unique tie-breaker, rows with equal sort values can swap
-        // places between pages.
-        select = select.order_by_asc(post::Column::Id);
+        // places between pages. It follows the main direction so the order
+        // matches an index (or its backward scan).
+        select = select.order_by(post::Column::Id, order);
     }
     let data = select
         .offset(params.offset())
@@ -520,7 +530,7 @@ pub fn router(state: PaginationState) -> Router {
 
 ধাপগুলোতে হাইলাইট করা লাইনগুলোই hardening। প্রথম পড়ায় এই অংশ এড়িয়ে যেতে পারেন; ship করার আগে ফিরে আসুন। প্রতিটি আইটেম বলে লাইনটি কেন আছে এবং তা না থাকলে কী ভাঙে।
 
-**Column-এর নাম interpolate না করে allowlist দিয়ে sort করুন।** একটি bind parameter শুধু মান বহন করে, কখনো column বা table-এর নাম নয়; তাই `WHERE author_id = $1`-এ যে সুরক্ষা পান, `ORDER BY <কিছু>`-তে তা নেই। ক্লায়েন্টের `sort` string সরাসরি SQL-এ বসালে `sort=id; DROP TABLE posts` হলো SQL injection। Allowlist থাকলে ক্লায়েন্টের লেখা শুধু তিনটি literal-এর সঙ্গে মেলানো হয়; query-তে যা পৌঁছায় তা হলো `match`-এ আপনার লেখা একটি `Column`। এতে ক্লায়েন্ট এমন column দিয়েও sort করতে পারে না যা আপনি প্রকাশ করতে চাননি (users টেবিলে `password_hash`), বা যে column-এ index নেই, যা একটি list request-কে পুরো টেবিলের sort বানিয়ে ফেলে। তালিকার বাইরের যেকোনো কিছু handler চলার আগেই `422`।
+**Column-এর নাম interpolate না করে allowlist দিয়ে sort করুন।** একটি bind parameter শুধু মান বহন করে, কখনো column বা table-এর নাম নয়; তাই `WHERE author_id = $1`-এ যে সুরক্ষা পান, `ORDER BY <কিছু>`-তে তা নেই। ক্লায়েন্টের `sort` string সরাসরি SQL-এ বসালে `sort=id; DROP TABLE posts` হলো SQL injection। Allowlist থাকলে ক্লায়েন্টের লেখা শুধু তিনটি literal-এর সঙ্গে মেলানো হয়; query-তে যা পৌঁছায় তা হলো `match`-এ আপনার লেখা একটি `Column`। এতে ক্লায়েন্ট এমন column দিয়েও sort করতে পারে না যা আপনি প্রকাশ করতে চাননি (users টেবিলে `password_hash`), বা যে column-এর সঙ্গে মেলানো index নেই, যা একটি list request-কে পুরো টেবিলের sort বানিয়ে ফেলে। তালিকার বাইরের যেকোনো কিছু handler চলার আগেই `422`।
 
 ```rust title="src/params.rs"
 /// Sortable columns. Anything not listed here is rejected, never interpolated.
@@ -549,7 +559,7 @@ fn allowed_sort(sort: &str) -> Result<(), ValidationError> {
 }
 ```
 
-**ক্লায়েন্টের পাঠানো প্রতিটি সংখ্যার সীমা দিন।** `per_page`-এর সর্বোচ্চ 100; সীমা না থাকলে `per_page=1000000` সার্ভারকে পুরো টেবিল মেমরিতে এনে serialize করতে বলে। `q`-র সর্বোচ্চ 100 অক্ষর। `page`-এর ওপরের সীমা ইচ্ছে করেই নেই, তাই `offset` গুণফলটি clamp করে: নইলে `page=18446744073709551615` `u64` overflow করবে, আর `i64::MAX`-এর বড় offset Postgres-এ `bigint` হিসেবে পাঠানো যায় না।
+**ক্লায়েন্টের পাঠানো প্রতিটি সংখ্যার সীমা দিন।** `per_page`-এর সর্বোচ্চ 100; সীমা না থাকলে `per_page=1000000` সার্ভারকে পুরো টেবিল মেমরিতে এনে serialize করতে বলে। `q`-র সর্বোচ্চ 100 অক্ষর। `page`-এর ওপরের সীমা ইচ্ছে করেই নেই, তাই `offset` গুণফলটি clamp করে: নইলে `page=18446744073709551615` `u64` overflow করবে, আর `i64::MAX`-এর বড় offset Postgres-এ `bigint` হিসেবে পাঠানো যায় না। বিশাল `page`-এর উত্তর হয় খালি `data` তালিকা, আর খরচ ফলাফলের একটি স্ক্যান, শেষ পেজের সমান; টেবিল বড় হলে `page`-এর সীমা দিন।
 
 ```rust title="src/params.rs"
     /// `OFFSET` for the requested page, clamped so a huge `page` cannot overflow.
@@ -561,15 +571,16 @@ fn allowed_sort(sort: &str) -> Result<(), ValidationError> {
     }
 ```
 
-**Order-এ সবসময় একটি unique tie-breaker যোগ করুন।** অনেক row-র `created_at` (বা `title`) একই হয়। শুধু সেই column দিয়ে order করলে Postgres পেজ 1 ও পেজ 2-এ সমান মানের row-গুলো আলাদা ক্রমে ফেরত দিতে পারে, ফলে একটি row দুবার আসে বা একবারও আসে না। Unique `id` যোগ করলে ক্রম সম্পূর্ণ (total) হয়, তাই প্রতিটি row-র ঠিক একটি অবস্থান থাকে। ক্লায়েন্ট আগেই `id` দিয়ে sort করলে handler বাড়তি অংশটি বাদ দেয়।
+**Order-এ সবসময় একটি unique tie-breaker যোগ করুন।** অনেক row-র `created_at` (বা `title`) একই হয়। শুধু সেই column দিয়ে order করলে Postgres পেজ 1 ও পেজ 2-এ সমান মানের row-গুলো আলাদা ক্রমে ফেরত দিতে পারে, ফলে একটি row দুবার আসে বা একবারও আসে না। Unique `id` যোগ করলে ক্রম সম্পূর্ণ (total) হয়, তাই প্রতিটি row-র ঠিক একটি অবস্থান থাকে। Tie-breaker মূল দিক অনুসরণ করে (`-created_at`-এ `id DESC` যোগ হয়), ফলে order `(created_at DESC, id DESC)` index-এর সঙ্গে মেলে, আর সাধারণ `created_at` একই index উল্টো দিকে পড়ে। `sort=title` ও `sort=-title` একইভাবে `(title, id)` ব্যবহার করে। ক্লায়েন্ট আগেই `id` দিয়ে sort করলে handler বাড়তি অংশটি বাদ দেয়। এই দুটি index-ই allowlist-এ তিনটি entry থাকার কারণ: মেলানো index ছাড়া sort column Postgres-কে প্রতি request-এ পুরো টেবিল sort করায়।
 
 ```rust title="src/lib.rs"
     let (column, order) = params.order();
-    let mut select = select.order_by(column, order);
+    let mut select = select.order_by(column, order.clone());
     if !matches!(column, post::Column::Id) {
         // Without a unique tie-breaker, rows with equal sort values can swap
-        // places between pages.
-        select = select.order_by_asc(post::Column::Id);
+        // places between pages. It follows the main direction so the order
+        // matches an index (or its backward scan).
+        select = select.order_by(post::Column::Id, order);
     }
     let data = select
         .offset(params.offset())
@@ -594,7 +605,7 @@ pub fn contains_pattern(q: &str) -> String {
 }
 ```
 
-**`COUNT(*)`-এর খরচ জানুন।** Total থেকে "12-এর মধ্যে 3 নম্বর পেজ" দেখানো হয়, কিন্তু Postgres-এ পড়ার মতো কোনো সংরক্ষিত row সংখ্যা নেই (সমান্তরাল transaction-গুলো প্রত্যেকে নিজের row দেখে), তাই filter সহ `COUNT(*)` প্রতিটি request-এ মিলে যাওয়া প্রতিটি row ছুঁয়ে যায়। কয়েক হাজার row-তে কেউ টের পায় না; কয়েক মিলিয়নে এটি পেজ query-র চেয়েও বেশি খরচ করতে পারে। বিকল্প, সবচেয়ে সহজ পরিবর্তন থেকে শুরু করে: কয়েক সেকেন্ড total cache করা, filter না থাকলে টেবিলের statistics থেকে আনুমানিক total ফেরত দেওয়া, অথবা total বাদ দিয়ে শুধু `has_next` ফেরত দেওয়া (feed-এর মতো একটি বাড়তি row এনে)।
+**`COUNT(*)`-এর খরচ জানুন।** Total থেকে "12-এর মধ্যে 3 নম্বর পেজ" দেখানো হয়, কিন্তু Postgres-এ পড়ার মতো কোনো সংরক্ষিত row সংখ্যা নেই (সমান্তরাল transaction-গুলো প্রত্যেকে নিজের row দেখে), তাই filter সহ `COUNT(*)` প্রতিটি request-এ মিলে যাওয়া প্রতিটি row ছুঁয়ে যায়। কয়েক হাজার row-তে কেউ টের পায় না; কয়েক মিলিয়নে এটি পেজ query-র চেয়েও বেশি খরচ করতে পারে। খালি ফলাফলে `total: 0` ও `total_pages: 0` আসে, তাই UI-কে "কোনো পেজ নেই" সামলাতে হবে, পেজ 1 আছে ধরে নিলে চলবে না। বিকল্প, সবচেয়ে সহজ পরিবর্তন থেকে শুরু করে: কয়েক সেকেন্ড total cache করা, filter না থাকলে টেবিলের statistics থেকে আনুমানিক total ফেরত দেওয়া, অথবা total বাদ দিয়ে শুধু `has_next` ফেরত দেওয়া (feed-এর মতো একটি বাড়তি row এনে)।
 
 ```rust title="src/lib.rs"
     // One extra query on every page: the total powers "page 3 of 12".
@@ -606,6 +617,7 @@ pub fn contains_pattern(q: &str) -> String {
 **পুরো sort key তুলনা করুন, আর তাতে index দিন।** `WHERE created_at < $1` cursor row-র সঙ্গে একই `created_at` থাকা row-গুলো বাদ দিয়ে দিত। Row-value তুলনা `(created_at, id) < ($1, $2)` দুটি column একসঙ্গে তুলনা করে, তাই সমান মানের row `id` দিয়ে আলাদা হয় এবং কিছু বাদ পড়ে না বা পুনরাবৃত্তি হয় না। এটি কাজ করে কেবল যখন order সম্পূর্ণ, আর সেজন্যই feed `created_at DESC, id DESC` দিয়ে order করে। ধাপ 1-এর index-এ একই column একই দিকে আছে, তাই Postgres টেবিল sort না করে cursor row থেকে শুরু করে index-এর ক্রমে পরের `limit`টি entry পড়তে পারে।
 
 ```rust title="src/lib.rs"
+) -> Result<Json<Feed>, AppError> {
     let mut select = post::Entity::find();
     if let Some(raw) = &params.after {
         let after = Cursor::decode(raw)?;
@@ -661,7 +673,12 @@ Feed `limit + 1` row চায়। বাড়তি row-টি কখনো 
     pub fn decode(raw: &str) -> Result<Self, AppError> {
         let bad = || AppError::BadRequest("invalid cursor".into());
         let bytes = URL_SAFE_NO_PAD.decode(raw).map_err(|_| bad())?;
-        serde_json::from_slice(&bytes).map_err(|_| bad())
+        let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+        // A forged timestamp far outside any real row is a bad cursor, not a query.
+        if !(1..=9999).contains(&cursor.created_at.year()) {
+            return Err(bad());
+        }
+        Ok(cursor)
     }
 ```
 
@@ -673,6 +690,7 @@ Feed `limit + 1` row চায়। বাড়তি row-টি কখনো 
 use std::collections::HashSet;
 
 use axum::Router;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, FixedOffset, TimeZone, Utc};
 use recipe_pagination::{PaginationState, migration::Migrator, post, router};
 use recipes_core::testing::{TestDb, json_request, send, test_state};
@@ -694,6 +712,7 @@ async fn app() -> (Router, TestDb) {
         let title = match i {
             7 => "100% real".to_string(),
             12 => "snake_case title".to_string(),
+            18 => r"Post 18 back\slash".to_string(),
             _ => format!("Post {i:02}"),
         };
         post::ActiveModel {
@@ -780,8 +799,13 @@ async fn ties_are_broken_by_id() {
     let res = get(&app, "/posts?sort=created_at&per_page=100").await;
     assert_eq!(res.status, 200);
     let seen = ids(&res.json);
-    // Equal `created_at` values keep a stable order: ascending id.
+    // Equal `created_at` values keep a stable order: the id follows the direction.
     assert_eq!(&seen[..5], &[1, 2, 3, 4, 5]);
+
+    let res = get(&app, "/posts?per_page=100").await;
+    let seen = ids(&res.json);
+    // The default `-created_at` is newest first, ties by descending id.
+    assert_eq!(&seen[..5], &[25, 24, 23, 22, 21]);
     db.teardown().await;
 }
 
@@ -813,6 +837,12 @@ async fn like_wildcards_are_literal() {
     let rows = res.json["data"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["title"], "snake_case title");
+
+    // A literal backslash is escaped too.
+    let res = get(&app, "/posts?q=%5C").await;
+    let rows = res.json["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], r"Post 18 back\slash");
 
     // Case-insensitive substring match.
     let res = get(&app, "/posts?q=SNAKE").await;
@@ -855,6 +885,35 @@ async fn malformed_query_is_400() {
     assert_eq!(res.status, 400);
     db.teardown().await;
 }
+
+#[tokio::test]
+async fn huge_page_is_empty_not_an_error() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?page=18446744073709551615").await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["data"].as_array().unwrap().len(), 0);
+    assert_eq!(res.json["meta"]["total"], 25);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn empty_result_has_zero_pages() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?q=nothing-matches-this").await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.json["meta"]["total"], 0);
+    assert_eq!(res.json["meta"]["total_pages"], 0);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn forged_out_of_range_cursor_is_400() {
+    let (app, db) = app().await;
+    let forged = URL_SAFE_NO_PAD.encode(r#"{"created_at":"+20000-01-01T00:00:00Z","id":1}"#);
+    let res = get(&app, &format!("/posts/feed?after={forged}")).await;
+    assert_eq!(res.status, 400, "{}", res.json);
+    db.teardown().await;
+}
 ```
 
 Service চালু করে test চালান। এখানে শুধু Postgres লাগে।
@@ -869,7 +928,7 @@ cargo test -p recipe-pagination --all-features
 
 - Default ও সীমা (`per_page` 20, সর্বোচ্চ 100) আপনার API reference-এ লিখে রাখুন। ক্লায়েন্টকে যেন অনুমান করতে না হয়।
 - Filter, sort ও cursor parameter প্রকাশের পর স্থিতিশীল রাখুন। `sort=title`-এর অর্থ বদলালে প্রতিটি সংরক্ষিত লিংক ভাঙে।
-- প্রতিটি sort column-কে order-এর সঙ্গে মেলে এমন index দিন, নইলে allowlist-এ রাখবেন না।
+- Allowlist-এর প্রতিটি column-এর মেলানো index আছে (`created_at` ও `title`, প্রতিটি `id` সহ)। Allowlist-এ column যোগ করার আগে migration-এ index যোগ করুন।
 
 <Callout type="warning" title="Filter মানে access check নয়">
 `author_id=2` ক্লায়েন্টের চাওয়া list সংকুচিত করে; ক্লায়েন্টকে `author_id=3` চাইতে আটকায় না। পোস্ট ব্যক্তিগত হলে ব্যবহারকারীর অধিকারের `WHERE` handler-এ যোগ করুন, query parameter থেকে নয়, authenticate করা ব্যবহারকারী থেকে।
@@ -885,6 +944,6 @@ cargo test -p recipe-pagination --all-features
 ## বিকল্প \{#alternatives}
 
 - **SeaORM-এর নিজস্ব `paginate`**: `PaginatorTrait::paginate(db, per_page)` কম কোডে `num_items_and_pages()` ও `fetch_page(n)` দেয়, তবে এই রেসিপির validation, allowlist ও escaping তখনও আপনার লাগবে।
-- **SeaORM-এর `cursor_by`**: এক বা দুটি column-এর ওপর বিল্ট-ইন cursor query (`CursorTrait`)। SQL নিয়ন্ত্রণ করার দরকার না হলে এটি বেছে নিন; এই রেসিপি তুলনাটি হাতে লিখেছে, যাতে কী চলছে তা দেখা যায়।
+- **SeaORM-এর `cursor_by`**: এক বা একাধিক column-এর ওপর বিল্ট-ইন cursor query (`CursorTrait`)। SQL নিয়ন্ত্রণ করার দরকার না হলে এটি বেছে নিন; এই রেসিপি তুলনাটি হাতে লিখেছে, যাতে কী চলছে তা দেখা যায়।
 - **`pg_trgm` বা full-text search**: বড় টেবিলে title সার্চ দ্রুত হতে হলে, বা ranking ও stemming লাগলে।
 - **সার্চ সার্ভিস (Meilisearch, Elasticsearch)**: সার্চ যখন typo tolerance ও facet সহ প্রোডাক্টের ফিচার, নিছক filter নয়।

@@ -4,6 +4,7 @@ description: List endpoints that stay fast and safe. Offset pages with a total, 
 level: beginner
 prerequisites:
   - Extractors
+  - Extractors
   - Entities
   - CRUD Operations
 ---
@@ -95,10 +96,10 @@ pub struct AppQuery<T>(pub T);
 <Steps>
 <Step title="Create the table and the entity">
 
-Posts have a title, a body, a `published` flag and an author. The highlighted index is there for the feed in the last step: it lists `created_at` and `id` in the same descending order the feed sorts by. You can skip it on a first read and add it when you reach [Make it production-ready](#production-ready).
+Posts have a title, a body, a `published` flag and an author. The two highlighted indexes back the sort orders the endpoints offer: `(created_at DESC, id DESC)` for the default sort and the feed, `(title, id)` for sorting by title. The table works without them; [Make it production-ready](#production-ready) explains what they buy.
 
-```rust title="src/migration.rs" {32-37}
-//! The `posts` table and the index that keeps the feed fast.
+```rust title="src/migration.rs" {32-40}
+//! The `posts` table and the indexes behind its sort orders.
 
 use sea_orm_migration::prelude::*;
 
@@ -135,6 +136,9 @@ impl MigrationTrait for CreatePosts {
             "CREATE INDEX posts_created_at_id_idx ON posts (created_at DESC, id DESC)",
         )
         .await?;
+        // For `sort=title` and `sort=-title`; Postgres reads a B-tree backward too.
+        db.execute_unprepared("CREATE INDEX posts_title_id_idx ON posts (title, id)")
+            .await?;
         Ok(())
     }
 
@@ -328,11 +332,11 @@ where
 
 The feed hands the client an opaque string that says "continue after this row". It is the last row's `created_at` and `id` as JSON, encoded as URL-safe base64 without padding so it can sit in a query string unescaped. The highlighted lines turn anything that is not a cursor we issued into a `400`.
 
-```rust title="src/cursor.rs" {20-25}
+```rust title="src/cursor.rs" {20-30}
 //! Opaque keyset cursors: base64url (no padding) JSON of the last row's sort key.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, Datelike, FixedOffset};
 use recipes_core::AppError;
 use serde::{Deserialize, Serialize};
 
@@ -352,7 +356,12 @@ impl Cursor {
     pub fn decode(raw: &str) -> Result<Self, AppError> {
         let bad = || AppError::BadRequest("invalid cursor".into());
         let bytes = URL_SAFE_NO_PAD.decode(raw).map_err(|_| bad())?;
-        serde_json::from_slice(&bytes).map_err(|_| bad())
+        let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+        // A forged timestamp far outside any real row is a bad cursor, not a query.
+        if !(1..=9999).contains(&cursor.created_at.year()) {
+            return Err(bad());
+        }
+        Ok(cursor)
     }
 }
 ```
@@ -360,9 +369,9 @@ impl Cursor {
 </Step>
 <Step title="Write the handlers and mount the routes">
 
-`list_posts` builds one `select` with the optional filters, counts it, orders it and cuts out the page. `feed` filters with the cursor, orders by `(created_at, id)` descending and cuts out one batch. The highlighted lines are the hardening explained below. The state follows the recipe pattern: a small struct wrapping `AppState`, plus `FromRef` so core extractors keep working.
+`list_posts` builds one `select` with the optional filters, counts it, orders it and cuts out the page. `feed` filters with the cursor, orders by `(created_at, id)` descending and cuts out one batch. The highlighted lines are the ones [Make it production-ready](#production-ready) explains in depth. Read the rest, and the keyset filter and next-cursor logic in `feed` too: they are the core of the feed, not an optional extra. The state follows the recipe pattern: a small struct wrapping `AppState`, plus `FromRef` so core extractors keep working.
 
-```rust title="src/lib.rs" {62,76-80,82,105-115,118,122,126-139}
+```rust title="src/lib.rs" {62,75-81,83,106-116,119,123,127-140}
 //! Pagination, filtering and sorting: offset pages for tables, keyset cursors for feeds.
 
 mod cursor;
@@ -437,11 +446,12 @@ async fn list_posts(
     let total = select.clone().count(db).await?;
 
     let (column, order) = params.order();
-    let mut select = select.order_by(column, order);
+    let mut select = select.order_by(column, order.clone());
     if !matches!(column, post::Column::Id) {
         // Without a unique tie-breaker, rows with equal sort values can swap
-        // places between pages.
-        select = select.order_by_asc(post::Column::Id);
+        // places between pages. It follows the main direction so the order
+        // matches an index (or its backward scan).
+        select = select.order_by(post::Column::Id, order);
     }
     let data = select
         .offset(params.offset())
@@ -521,7 +531,7 @@ pub fn router(state: PaginationState) -> Router {
 
 The highlighted lines in the steps are the hardening. You can skim this section on a first read; come back to it before you ship. Each item says why the line is there and what breaks without it.
 
-**Sort through an allowlist, never by interpolating the column name.** A bind parameter carries a value, never a column or table name, so the protection you get for `WHERE author_id = $1` does not exist for `ORDER BY <something>`. If you paste the client's `sort` string into the SQL, `sort=id; DROP TABLE posts` is SQL injection. With the allowlist, the client's text is only compared against three literals; what reaches the query is a `Column` that you wrote in the `match`. It also keeps clients from sorting by columns you did not choose to expose (`password_hash` on a users table) or by columns without an index, which turns a list request into a full sort of the table. Anything outside the list is a `422` before the handler runs.
+**Sort through an allowlist, never by interpolating the column name.** A bind parameter carries a value, never a column or table name, so the protection you get for `WHERE author_id = $1` does not exist for `ORDER BY <something>`. If you paste the client's `sort` string into the SQL, `sort=id; DROP TABLE posts` is SQL injection. With the allowlist, the client's text is only compared against three literals; what reaches the query is a `Column` that you wrote in the `match`. It also keeps clients from sorting by columns you did not choose to expose (`password_hash` on a users table) or by columns without a matching index, which turns a list request into a full sort of the table. Anything outside the list is a `422` before the handler runs.
 
 ```rust title="src/params.rs"
 /// Sortable columns. Anything not listed here is rejected, never interpolated.
@@ -550,7 +560,7 @@ fn allowed_sort(sort: &str) -> Result<(), ValidationError> {
 }
 ```
 
-**Bound every number the client sends.** `per_page` is capped at 100; without a cap, `per_page=1000000` asks the server to load the whole table into memory and serialize it. `q` is capped at 100 characters. `page` has no upper bound by design, so `offset` clamps the multiplication: `page=18446744073709551615` would otherwise overflow `u64`, and an offset above `i64::MAX` cannot be sent to Postgres as a `bigint`.
+**Bound every number the client sends.** `per_page` is capped at 100; without a cap, `per_page=1000000` asks the server to load the whole table into memory and serialize it. `q` is capped at 100 characters. `page` has no upper bound by design, so `offset` clamps the multiplication: `page=18446744073709551615` would otherwise overflow `u64`, and an offset above `i64::MAX` cannot be sent to Postgres as a `bigint`. A huge `page` is answered with an empty `data` list and costs one scan of the result, the same as the last page; cap `page` if your table is large.
 
 ```rust title="src/params.rs"
     /// `OFFSET` for the requested page, clamped so a huge `page` cannot overflow.
@@ -562,15 +572,16 @@ fn allowed_sort(sort: &str) -> Result<(), ValidationError> {
     }
 ```
 
-**Always add a unique tie-breaker to the order.** Many rows share a `created_at` (or a `title`). If you order only by that column, Postgres may return the tied rows in a different order for page 1 and page 2, so a row appears twice or never. Appending `id`, which is unique, makes the order total, so every row has exactly one position. The handler skips the extra term when the client already sorts by `id`.
+**Always add a unique tie-breaker to the order.** Many rows share a `created_at` (or a `title`). If you order only by that column, Postgres may return the tied rows in a different order for page 1 and page 2, so a row appears twice or never. Appending `id`, which is unique, makes the order total, so every row has exactly one position. The tie-breaker follows the main direction (`-created_at` adds `id DESC`), so the order matches the `(created_at DESC, id DESC)` index, and a plain `created_at` reads the same index backward. `sort=title` and `sort=-title` use `(title, id)` the same way. The handler skips the extra term when the client already sorts by `id`. These two indexes are the reason the allowlist has only three entries: a sort column without a matching index makes Postgres sort the whole table for each request.
 
 ```rust title="src/lib.rs"
     let (column, order) = params.order();
-    let mut select = select.order_by(column, order);
+    let mut select = select.order_by(column, order.clone());
     if !matches!(column, post::Column::Id) {
         // Without a unique tie-breaker, rows with equal sort values can swap
-        // places between pages.
-        select = select.order_by_asc(post::Column::Id);
+        // places between pages. It follows the main direction so the order
+        // matches an index (or its backward scan).
+        select = select.order_by(post::Column::Id, order);
     }
     let data = select
         .offset(params.offset())
@@ -595,7 +606,7 @@ pub fn contains_pattern(q: &str) -> String {
 }
 ```
 
-**Know what `COUNT(*)` costs.** The total powers "page 3 of 12", but Postgres has no stored row count to read (concurrent transactions each see their own rows), so `COUNT(*)` with a filter visits every matching row, on every request. On a few thousand rows nobody notices; on millions it can cost more than the page query. Options, from cheapest change: cache the total for a few seconds, return an approximate total from table statistics when no filter is set, or drop the total and return only `has_next` (fetch one extra row, as the feed does).
+**Know what `COUNT(*)` costs.** The total powers "page 3 of 12", but Postgres has no stored row count to read (concurrent transactions each see their own rows), so `COUNT(*)` with a filter visits every matching row, on every request. On a few thousand rows nobody notices; on millions it can cost more than the page query. An empty result gives `total: 0` and `total_pages: 0`, so a UI must handle "no pages" and not assume page 1 exists. Options, from cheapest change: cache the total for a few seconds, return an approximate total from table statistics when no filter is set, or drop the total and return only `has_next` (fetch one extra row, as the feed does).
 
 ```rust title="src/lib.rs"
     // One extra query on every page: the total powers "page 3 of 12".
@@ -607,6 +618,7 @@ pub fn contains_pattern(q: &str) -> String {
 **Compare the whole sort key, and index it.** `WHERE created_at < $1` would skip rows that share the cursor row's `created_at`. The row-value comparison `(created_at, id) < ($1, $2)` compares both columns together, so ties are split by `id` and nothing is skipped or repeated. It only works if the order is total, which is why the feed orders by `created_at DESC, id DESC`. The index from step 1 has the same columns in the same direction, so Postgres can start at the cursor row and read the next `limit` entries in index order instead of sorting the table.
 
 ```rust title="src/lib.rs"
+) -> Result<Json<Feed>, AppError> {
     let mut select = post::Entity::find();
     if let Some(raw) = &params.after {
         let after = Cursor::decode(raw)?;
@@ -662,7 +674,12 @@ The feed asks for `limit + 1` rows. The extra row is never returned; its existen
     pub fn decode(raw: &str) -> Result<Self, AppError> {
         let bad = || AppError::BadRequest("invalid cursor".into());
         let bytes = URL_SAFE_NO_PAD.decode(raw).map_err(|_| bad())?;
-        serde_json::from_slice(&bytes).map_err(|_| bad())
+        let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+        // A forged timestamp far outside any real row is a bad cursor, not a query.
+        if !(1..=9999).contains(&cursor.created_at.year()) {
+            return Err(bad());
+        }
+        Ok(cursor)
     }
 ```
 
@@ -674,6 +691,7 @@ Each test seeds 25 posts through SeaORM in its own throwaway Postgres database. 
 use std::collections::HashSet;
 
 use axum::Router;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, FixedOffset, TimeZone, Utc};
 use recipe_pagination::{PaginationState, migration::Migrator, post, router};
 use recipes_core::testing::{TestDb, json_request, send, test_state};
@@ -695,6 +713,7 @@ async fn app() -> (Router, TestDb) {
         let title = match i {
             7 => "100% real".to_string(),
             12 => "snake_case title".to_string(),
+            18 => r"Post 18 back\slash".to_string(),
             _ => format!("Post {i:02}"),
         };
         post::ActiveModel {
@@ -781,8 +800,13 @@ async fn ties_are_broken_by_id() {
     let res = get(&app, "/posts?sort=created_at&per_page=100").await;
     assert_eq!(res.status, 200);
     let seen = ids(&res.json);
-    // Equal `created_at` values keep a stable order: ascending id.
+    // Equal `created_at` values keep a stable order: the id follows the direction.
     assert_eq!(&seen[..5], &[1, 2, 3, 4, 5]);
+
+    let res = get(&app, "/posts?per_page=100").await;
+    let seen = ids(&res.json);
+    // The default `-created_at` is newest first, ties by descending id.
+    assert_eq!(&seen[..5], &[25, 24, 23, 22, 21]);
     db.teardown().await;
 }
 
@@ -814,6 +838,12 @@ async fn like_wildcards_are_literal() {
     let rows = res.json["data"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["title"], "snake_case title");
+
+    // A literal backslash is escaped too.
+    let res = get(&app, "/posts?q=%5C").await;
+    let rows = res.json["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], r"Post 18 back\slash");
 
     // Case-insensitive substring match.
     let res = get(&app, "/posts?q=SNAKE").await;
@@ -856,6 +886,35 @@ async fn malformed_query_is_400() {
     assert_eq!(res.status, 400);
     db.teardown().await;
 }
+
+#[tokio::test]
+async fn huge_page_is_empty_not_an_error() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?page=18446744073709551615").await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["data"].as_array().unwrap().len(), 0);
+    assert_eq!(res.json["meta"]["total"], 25);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn empty_result_has_zero_pages() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?q=nothing-matches-this").await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.json["meta"]["total"], 0);
+    assert_eq!(res.json["meta"]["total_pages"], 0);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn forged_out_of_range_cursor_is_400() {
+    let (app, db) = app().await;
+    let forged = URL_SAFE_NO_PAD.encode(r#"{"created_at":"+20000-01-01T00:00:00Z","id":1}"#);
+    let res = get(&app, &format!("/posts/feed?after={forged}")).await;
+    assert_eq!(res.status, 400, "{}", res.json);
+    db.teardown().await;
+}
 ```
 
 Start the services and run the tests. Only Postgres is needed here.
@@ -870,7 +929,7 @@ cargo test -p recipe-pagination --all-features
 
 - Document the defaults and limits (`per_page` 20, max 100) in your API reference. Clients should never have to guess them.
 - Keep the filter, sort and cursor parameters stable once published. Changing the meaning of `sort=title` breaks every saved link.
-- Give every sort column an index that matches the order, or leave it off the allowlist.
+- Every column on the allowlist has a matching index (`created_at` and `title`, each with `id`). Add the index in a migration before you add a column to the allowlist.
 
 <Callout type="warning" title="A filter is not an access check">
 `author_id=2` narrows the list the client asked for; it does not stop a client from asking for `author_id=3`. If posts are private, add the `WHERE` for the caller's rights in the handler, from the authenticated user, not from a query parameter.
@@ -886,6 +945,6 @@ cargo test -p recipe-pagination --all-features
 ## Alternatives \{#alternatives}
 
 - **SeaORM's own `paginate`**: `PaginatorTrait::paginate(db, per_page)` gives `num_items_and_pages()` and `fetch_page(n)` with less code, but you still need the validation, allowlist and escaping from this recipe.
-- **SeaORM's `cursor_by`**: a built-in cursor query over one or two columns (`CursorTrait`). Choose it if you do not need to control the SQL; this recipe writes the comparison by hand so you can see what runs.
+- **SeaORM's `cursor_by`**: a built-in cursor query over one or more columns (`CursorTrait`). Choose it if you do not need to control the SQL; this recipe writes the comparison by hand so you can see what runs.
 - **`pg_trgm` or full-text search**: when title search must be fast on a large table, or needs ranking and stemming.
 - **A search service (Meilisearch, Elasticsearch)**: when search is a product feature with typo tolerance and facets, not a filter.

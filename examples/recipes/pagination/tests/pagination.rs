@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use axum::Router;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, FixedOffset, TimeZone, Utc};
 use recipe_pagination::{PaginationState, migration::Migrator, post, router};
 use recipes_core::testing::{TestDb, json_request, send, test_state};
@@ -22,6 +23,7 @@ async fn app() -> (Router, TestDb) {
         let title = match i {
             7 => "100% real".to_string(),
             12 => "snake_case title".to_string(),
+            18 => r"Post 18 back\slash".to_string(),
             _ => format!("Post {i:02}"),
         };
         post::ActiveModel {
@@ -108,8 +110,13 @@ async fn ties_are_broken_by_id() {
     let res = get(&app, "/posts?sort=created_at&per_page=100").await;
     assert_eq!(res.status, 200);
     let seen = ids(&res.json);
-    // Equal `created_at` values keep a stable order: ascending id.
+    // Equal `created_at` values keep a stable order: the id follows the direction.
     assert_eq!(&seen[..5], &[1, 2, 3, 4, 5]);
+
+    let res = get(&app, "/posts?per_page=100").await;
+    let seen = ids(&res.json);
+    // The default `-created_at` is newest first, ties by descending id.
+    assert_eq!(&seen[..5], &[25, 24, 23, 22, 21]);
     db.teardown().await;
 }
 
@@ -141,6 +148,12 @@ async fn like_wildcards_are_literal() {
     let rows = res.json["data"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["title"], "snake_case title");
+
+    // A literal backslash is escaped too.
+    let res = get(&app, "/posts?q=%5C").await;
+    let rows = res.json["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], r"Post 18 back\slash");
 
     // Case-insensitive substring match.
     let res = get(&app, "/posts?q=SNAKE").await;
@@ -181,5 +194,34 @@ async fn malformed_query_is_400() {
     let (app, db) = app().await;
     let res = get(&app, "/posts?page=abc").await;
     assert_eq!(res.status, 400);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn huge_page_is_empty_not_an_error() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?page=18446744073709551615").await;
+    assert_eq!(res.status, 200, "{}", res.json);
+    assert_eq!(res.json["data"].as_array().unwrap().len(), 0);
+    assert_eq!(res.json["meta"]["total"], 25);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn empty_result_has_zero_pages() {
+    let (app, db) = app().await;
+    let res = get(&app, "/posts?q=nothing-matches-this").await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.json["meta"]["total"], 0);
+    assert_eq!(res.json["meta"]["total_pages"], 0);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn forged_out_of_range_cursor_is_400() {
+    let (app, db) = app().await;
+    let forged = URL_SAFE_NO_PAD.encode(r#"{"created_at":"+20000-01-01T00:00:00Z","id":1}"#);
+    let res = get(&app, &format!("/posts/feed?after={forged}")).await;
+    assert_eq!(res.status, 400, "{}", res.json);
     db.teardown().await;
 }

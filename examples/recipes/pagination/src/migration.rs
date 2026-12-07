@@ -1,4 +1,4 @@
-//! The `posts` table and the index that keeps the feed fast.
+//! The `posts` table and the indexes behind its sort orders.
 
 use sea_orm_migration::prelude::*;
 
@@ -35,6 +35,9 @@ impl MigrationTrait for CreatePosts {
             "CREATE INDEX posts_created_at_id_idx ON posts (created_at DESC, id DESC)",
         )
         .await?;
+        // For `sort=title` and `sort=-title`; Postgres reads a B-tree backward too.
+        db.execute_unprepared("CREATE INDEX posts_title_id_idx ON posts (title, id)")
+            .await?;
         Ok(())
     }
 

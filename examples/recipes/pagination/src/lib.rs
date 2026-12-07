@@ -72,11 +72,12 @@ async fn list_posts(
     let total = select.clone().count(db).await?;
 
     let (column, order) = params.order();
-    let mut select = select.order_by(column, order);
+    let mut select = select.order_by(column, order.clone());
     if !matches!(column, post::Column::Id) {
         // Without a unique tie-breaker, rows with equal sort values can swap
-        // places between pages.
-        select = select.order_by_asc(post::Column::Id);
+        // places between pages. It follows the main direction so the order
+        // matches an index (or its backward scan).
+        select = select.order_by(post::Column::Id, order);
     }
     let data = select
         .offset(params.offset())
