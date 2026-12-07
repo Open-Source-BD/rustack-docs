@@ -51,16 +51,46 @@ validator = { version = "0.21", features = ["derive"] }
 regex = "1"
 ```
 
-`AppError`, `AppJson` and `AppQuery` come from the shared `recipes-core` crate in `examples/recipes/core`. They are the error type and the extractors from [Error Handling](/docs/axum/error-handling), packaged so every recipe uses the same envelope. In your own project, depend on your equivalent.
+`AppError` and the `AppJson`/`AppQuery` extractors come from the shared `recipes-core` crate in `examples/recipes/core`. `AppError` is the kind of error type described in [Error Handling](/docs/axum/error-handling): an enum that implements `IntoResponse` and renders the JSON envelope. `AppJson` and `AppQuery` are the extractors you build the rest on, and they are short enough to copy:
+
+```rust title="core/src/extract.rs"
+//! Extractors whose rejections are `AppError`, so bad input always gets the JSON envelope.
+
+use axum::{
+    extract::{FromRequest, FromRequestParts},
+    response::{IntoResponse, Response},
+};
+use serde::Serialize;
+
+use crate::error::AppError;
+
+/// Like `axum::Json`, but rejections become `AppError`.
+#[derive(FromRequest)]
+#[from_request(via(axum::Json), rejection(AppError))]
+pub struct AppJson<T>(pub T);
+
+impl<T: Serialize> IntoResponse for AppJson<T> {
+    fn into_response(self) -> Response {
+        axum::Json(self.0).into_response()
+    }
+}
+
+/// Like `axum::extract::Query`, but rejections become `AppError`.
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Query), rejection(AppError))]
+pub struct AppQuery<T>(pub T);
+```
+
+They wrap `axum::Json` and `axum::extract::Query`, but any rejection is converted into `AppError` instead of axum's plain-text reply. The `FromRequest` derive is why axum needs its `macros` feature above.
 
 ## Steps \{#steps}
 
 <Steps>
 <Step title="Describe the rules on the struct">
 
-Put the rules next to the fields they guard. `#[validate(...)]` attributes come from the `validator` crate; `nested` makes it descend into `Address`, and the `regex` rule needs a compiled `Regex` that you build once.
+Put the rules next to the fields they guard. The highlighted lines are the hardening covered in [Make it production-ready](#production-ready); read past them for now. `#[validate(...)]` attributes come from the `validator` crate; `nested` makes it descend into `Address`, and the `regex` rule needs a compiled `Regex` that you build once.
 
-```rust title="src/models.rs"
+```rust title="src/models.rs" {25-29,32,34,38,60}
 //! The request and response bodies, with their validation rules.
 
 use std::sync::LazyLock;
@@ -195,9 +225,9 @@ where
 </Step>
 <Step title="Use it in a handler and mount the route">
 
-Swap `Json<T>` for `ValidatedJson<T>` and the handler body can trust its input.
+Swap `Json<T>` for `ValidatedJson<T>` and the handler body can trust its input. The highlighted line caps the request body.
 
-```rust title="src/lib.rs"
+```rust title="src/lib.rs" {27}
 //! Request validation: one extractor, one error envelope for every bad request.
 
 mod extract;
@@ -235,9 +265,9 @@ pub fn router(state: AppState) -> Router {
 
 ## Make it production-ready \{#production-ready}
 
-You can stop after the steps. These four changes are already in the code above; this section explains why each one is there.
+The highlighted lines in the steps are the hardening. You can skim this section on a first read; come back to it before you ship. Each item says why the line is there and what breaks without it.
 
-**Reject fields you did not ask for.** `#[serde(deny_unknown_fields)]` turns an extra key such as `"is_admin": true` into a `400`. Without it serde silently drops the key, and the day this struct gains an `is_admin` field, any client can set it. This class of bug is called mass assignment.
+**Accept only the fields a client may set.** The real defense against mass assignment is a dedicated input type that holds only client-settable fields, which is what `CreateAccount` is. Never deserialize a request straight into a database entity: if that entity has `is_admin` or `balance`, a client can set them. `#[serde(deny_unknown_fields)]` adds a second benefit: an extra key such as `"is_admin": true`, or a typo such as `"emial"`, fails loudly with a `400` instead of being silently ignored. Without it, a client that mistypes an optional field gets a `201` and wonders why the value was dropped.
 
 ```rust title="src/models.rs" {2}
 #[derive(Debug, Deserialize, Validate)]
@@ -245,7 +275,7 @@ You can stop after the steps. These four changes are already in the code above; 
 pub struct CreateAccount {
 ```
 
-**Normalize before you validate.** `" Ann@X.io "` should be the same account as `ann@x.io`, and the length rule should not count padding spaces. The cleanup runs inside deserialization with `deserialize_with`, so by the time `validate()` runs the value is already trimmed and lowercased, and the handler stores what was checked.
+**Normalize before you validate.** `" Ann@X.io "` should be the same account as `ann@x.io`, and the length rule should not count padding spaces. Without this, the two spellings become two accounts, and a username of `"  ab"` passes the length rule. The cleanup runs inside deserialization with `deserialize_with`, so by the time `validate()` runs the value is already trimmed and lowercased, and the handler stores what was checked.
 
 ```rust title="src/models.rs"
 /// Runs while the body is deserialized, so validation sees the cleaned value.
@@ -253,13 +283,15 @@ fn trim_lowercase<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, 
     let raw = String::deserialize(deserializer)?;
     Ok(raw.trim().to_lowercase())
 }
+```
 
+```rust title="src/models.rs"
     #[serde(deserialize_with = "trim_lowercase")]
     #[validate(email)]
     pub email: String,
 ```
 
-**Cap the body size.** Axum's default limit is 2 MiB, far more than a sign-up form. The limit is set on the route, not globally, so other routes (an upload, say) can choose their own. A body over the limit fails the extractor with `413`, still in the envelope.
+**Cap the body size.** Axum's default limit is 2 MiB, far more than a sign-up form. The limit is set on the route, not globally, so other routes (an upload, say) can choose their own. A body over the limit fails the extractor with `413`, still in the envelope. Without a limit, a client can make the server buffer 2 MiB per request before any rule runs.
 
 ```rust title="src/lib.rs" {3-6}
 pub fn router(state: AppState) -> Router {
@@ -280,6 +312,8 @@ pub fn router(state: AppState) -> Router {
 | Missing `content-type: application/json` | `415` |
 | Body over 64 KiB | `413` |
 | A rule failed | `422`, with `fields` |
+
+Plain `axum::Json` answers a well-formed body with the wrong shape (a wrong type, a missing field) with `422`. The `400` for those cases here comes from core's `AppJson` mapping, so the only `422` a client sees is a failed rule.
 
 ## Test it \{#test-it}
 
@@ -430,7 +464,8 @@ async fn validated_query_uses_the_same_envelope() {
 }
 ```
 
-Start the Postgres service, then run:
+The first command starts all the services in the compose file. Only Postgres is needed here: the harness builds an `AppState`, which holds a database connection, even though this recipe writes no rows.
+
 
 ```bash
 cd examples/recipes
@@ -457,7 +492,7 @@ A valid body can still be a forbidden request. Check who is asking in the handle
 
 ## Alternatives \{#alternatives}
 
-- **`garde`**: validation derive with context support, handy when a rule needs access to app state (for example a config value).
+- **`garde`**: a newer derive-based crate with typed context passed to rules, and rules that do not use string paths. Choose it if you prefer that API; `validator` is the more widely used.
 - **`axum-valid`**: ready-made `Valid<Json<T>>` wrappers for `validator`, `garde` and others, if you would rather not maintain your own extractor.
 - **Hand-written `TryFrom<Raw> for Valid` types**: the "parse, don't validate" style. More code, but an invalid value cannot exist at all.
 - **`schemars` + JSON Schema**: when the same rules must also be published as an OpenAPI document.

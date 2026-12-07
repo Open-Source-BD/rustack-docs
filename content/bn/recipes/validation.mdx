@@ -51,16 +51,46 @@ validator = { version = "0.21", features = ["derive"] }
 regex = "1"
 ```
 
-`AppError`, `AppJson` ও `AppQuery` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে। এগুলো [এরর হ্যান্ডলিং](/docs/axum/error-handling)-এর error type ও extractor, প্যাকেজ করা যাতে প্রতিটি রেসিপি একই envelope ব্যবহার করে। নিজের প্রজেক্টে সমতুল্য নিজস্ব type ব্যবহার করুন।
+`AppError` এবং `AppJson`/`AppQuery` extractor আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে। `AppError` হলো [এরর হ্যান্ডলিং](/docs/axum/error-handling)-এ বর্ণিত ধরনের error type: একটি enum, যা `IntoResponse` implement করে এবং JSON envelope রেন্ডার করে। `AppJson` ও `AppQuery` হলো সেই extractor, যার ওপর বাকিটা দাঁড়িয়ে আছে; এগুলো এত ছোট যে সরাসরি কপি করা যায়:
+
+```rust title="core/src/extract.rs"
+//! Extractors whose rejections are `AppError`, so bad input always gets the JSON envelope.
+
+use axum::{
+    extract::{FromRequest, FromRequestParts},
+    response::{IntoResponse, Response},
+};
+use serde::Serialize;
+
+use crate::error::AppError;
+
+/// Like `axum::Json`, but rejections become `AppError`.
+#[derive(FromRequest)]
+#[from_request(via(axum::Json), rejection(AppError))]
+pub struct AppJson<T>(pub T);
+
+impl<T: Serialize> IntoResponse for AppJson<T> {
+    fn into_response(self) -> Response {
+        axum::Json(self.0).into_response()
+    }
+}
+
+/// Like `axum::extract::Query`, but rejections become `AppError`.
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Query), rejection(AppError))]
+pub struct AppQuery<T>(pub T);
+```
+
+এগুলো `axum::Json` ও `axum::extract::Query`-কে মুড়ে রাখে, কিন্তু কোনো rejection হলে axum-এর সাধারণ টেক্সট উত্তরের বদলে সেটাকে `AppError`-এ রূপান্তর করে। `FromRequest` derive-এর কারণেই উপরে axum-এর `macros` feature লাগে।
 
 ## ধাপগুলো \{#steps}
 
 <Steps>
 <Step title="Struct-এ নিয়মগুলো লিখুন">
 
-নিয়মগুলো রাখুন যে field-কে পাহারা দেয় তার ঠিক পাশে। `#[validate(...)]` attribute আসে `validator` crate থেকে; `nested` দিলে সেটা `Address`-এর ভেতরেও নামে, আর `regex` নিয়মের জন্য দরকার একটি compiled `Regex`, যেটা একবারই বানাতে হয়।
+নিয়মগুলো রাখুন যে field-কে পাহারা দেয় তার ঠিক পাশে। হাইলাইট করা লাইনগুলো [Production-ready করুন](#production-ready) অংশে বর্ণিত শক্তিশালী করার পরিবর্তন; এখন সেগুলো পেরিয়ে পড়ুন। `#[validate(...)]` attribute আসে `validator` crate থেকে; `nested` দিলে সেটা `Address`-এর ভেতরেও নামে, আর `regex` নিয়মের জন্য দরকার একটি compiled `Regex`, যেটা একবারই বানাতে হয়।
 
-```rust title="src/models.rs"
+```rust title="src/models.rs" {25-29,32,34,38,60}
 //! The request and response bodies, with their validation rules.
 
 use std::sync::LazyLock;
@@ -195,9 +225,9 @@ where
 </Step>
 <Step title="Handler-এ ব্যবহার করুন ও route বসান">
 
-`Json<T>`-এর জায়গায় `ValidatedJson<T>` দিন, তাহলে handler-এর ভেতরে input নিশ্চিন্তে বিশ্বাস করা যায়।
+`Json<T>`-এর জায়গায় `ValidatedJson<T>` দিন, তাহলে handler-এর ভেতরে input নিশ্চিন্তে বিশ্বাস করা যায়। হাইলাইট করা লাইনটি request body-র আকারে সীমা বেঁধে দেয়।
 
-```rust title="src/lib.rs"
+```rust title="src/lib.rs" {27}
 //! Request validation: one extractor, one error envelope for every bad request.
 
 mod extract;
@@ -235,9 +265,9 @@ pub fn router(state: AppState) -> Router {
 
 ## Production-ready করুন \{#production-ready}
 
-ধাপগুলোর পর এখানেই থামতে পারেন। নিচের চারটি পরিবর্তন উপরের কোডে আগে থেকেই আছে; এই অংশে ব্যাখ্যা করা হয়েছে প্রতিটি কেন আছে।
+ধাপগুলোতে হাইলাইট করা লাইনগুলোই এই শক্তিশালী করার অংশ। প্রথমবার পড়ার সময় এই অংশ চোখ বুলিয়ে যেতে পারেন; deploy করার আগে ফিরে আসবেন। প্রতিটি পয়েন্টে বলা আছে লাইনটা কেন আছে আর সেটা না থাকলে কী ভাঙে।
 
-**অনুরোধ-না-করা field আটকান।** `#[serde(deny_unknown_fields)]` থাকলে `"is_admin": true`-এর মতো বাড়তি key পেলে `400` আসে। এটা না থাকলে serde key-টা চুপচাপ ফেলে দেয়, আর যেদিন এই struct-এ `is_admin` field যোগ হবে, সেদিন যেকোনো ক্লায়েন্ট সেটা সেট করতে পারবে। এই ধরনের বাগকে বলে mass assignment।
+**যে field চাননি, সেগুলো আটকান।** Mass assignment ঠেকানোর আসল উপায় হলো এমন একটি আলাদা input type, যাতে শুধু ক্লায়েন্টের সেট করার মতো field আছে; `CreateAccount` ঠিক সেটাই। Request কখনো সরাসরি ডাটাবেস entity-তে deserialize করবেন না: সেই entity-তে `is_admin` বা `balance` থাকলে ক্লায়েন্ট সেগুলো সেট করতে পারবে। `#[serde(deny_unknown_fields)]` যোগ করে আরেকটি সুবিধা: `"is_admin": true`-এর মতো বাড়তি key বা `"emial"`-এর মতো বানান ভুল চুপচাপ উপেক্ষা না হয়ে `400` দিয়ে স্পষ্টভাবে ব্যর্থ হয়। এটা না থাকলে যে ক্লায়েন্ট কোনো ঐচ্ছিক field-এর নাম ভুল লেখে, সে `201` পায় আর বোঝে না মানটা কেন বাদ গেল।
 
 ```rust title="src/models.rs" {2}
 #[derive(Debug, Deserialize, Validate)]
@@ -245,7 +275,7 @@ pub fn router(state: AppState) -> Router {
 pub struct CreateAccount {
 ```
 
-**Validate করার আগে normalize করুন।** `" Ann@X.io "` আর `ann@x.io` একই অ্যাকাউন্ট হওয়া উচিত, আর দৈর্ঘ্যের নিয়মে বাড়তি স্পেস গোনা উচিত নয়। পরিষ্কার করার কাজটা `deserialize_with` দিয়ে deserialization-এর ভেতরেই হয়, তাই `validate()` চলার সময় মান ইতিমধ্যে trim ও lowercase করা, আর handler সেটাই সংরক্ষণ করে যেটা যাচাই হয়েছে।
+**Validate করার আগে normalize করুন।** `" Ann@X.io "` আর `ann@x.io` একই অ্যাকাউন্ট হওয়া উচিত, আর দৈর্ঘ্যের নিয়মে বাড়তি স্পেস গোনা উচিত নয়। এটা না থাকলে দুই বানান দুটি আলাদা অ্যাকাউন্ট হয়ে যায়, আর `"  ab"` username দৈর্ঘ্যের নিয়ম পেরিয়ে যায়। পরিষ্কার করার কাজটা `deserialize_with` দিয়ে deserialization-এর ভেতরেই হয়, তাই `validate()` চলার সময় মান ইতিমধ্যে trim ও lowercase করা, আর handler সেটাই সংরক্ষণ করে যেটা যাচাই হয়েছে।
 
 ```rust title="src/models.rs"
 /// Runs while the body is deserialized, so validation sees the cleaned value.
@@ -253,13 +283,15 @@ fn trim_lowercase<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, 
     let raw = String::deserialize(deserializer)?;
     Ok(raw.trim().to_lowercase())
 }
+```
 
+```rust title="src/models.rs"
     #[serde(deserialize_with = "trim_lowercase")]
     #[validate(email)]
     pub email: String,
 ```
 
-**Body-র আকারে সীমা দিন।** Axum-এর ডিফল্ট সীমা 2 MiB, যা একটি সাইন-আপ ফর্মের জন্য অনেক বেশি। সীমাটা সেট করা হয় route-এ, গ্লোবালি নয়, তাই অন্য route (যেমন আপলোড) নিজের সীমা বেছে নিতে পারে। সীমা পেরোলে extractor `413` দিয়ে ব্যর্থ হয়, তখনও envelope-এর ভেতরেই।
+**Body-র আকারে সীমা দিন।** Axum-এর ডিফল্ট সীমা 2 MiB, যা একটি সাইন-আপ ফর্মের জন্য অনেক বেশি। সীমাটা সেট করা হয় route-এ, গ্লোবালি নয়, তাই অন্য route (যেমন আপলোড) নিজের সীমা বেছে নিতে পারে। সীমা পেরোলে extractor `413` দিয়ে ব্যর্থ হয়, তখনও envelope-এর ভেতরেই। সীমা না থাকলে কোনো নিয়ম চলার আগেই ক্লায়েন্ট সার্ভারকে প্রতি request-এ 2 MiB পর্যন্ত buffer করাতে পারে।
 
 ```rust title="src/lib.rs" {3-6}
 pub fn router(state: AppState) -> Router {
@@ -280,6 +312,8 @@ pub fn router(state: AppState) -> Router {
 | `content-type: application/json` নেই | `415` |
 | Body 64 KiB-এর বেশি | `413` |
 | কোনো নিয়ম ভেঙেছে | `422`, সঙ্গে `fields` |
+
+সাধারণ `axum::Json` সঠিক JSON কিন্তু ভুল আকারের body-তে (ভুল type, অনুপস্থিত field) `422` দেয়। এখানে সেসব ক্ষেত্রে `400` আসে core-এর `AppJson`-এর mapping থেকে, ফলে ক্লায়েন্ট `422` দেখে শুধু তখনই, যখন কোনো নিয়ম ভাঙে।
 
 ## টেস্ট করুন \{#test-it}
 
@@ -430,7 +464,7 @@ async fn validated_query_uses_the_same_envelope() {
 }
 ```
 
-Postgres service চালু করে এই কমান্ড দিন:
+প্রথম কমান্ডটি compose ফাইলের সব service চালু করে। এখানে শুধু Postgres লাগে: এই রেসিপি কোনো row না লিখলেও harness একটি `AppState` বানায়, আর তাতে ডাটাবেস কানেকশন থাকে।
 
 ```bash
 cd examples/recipes
@@ -457,7 +491,7 @@ cargo test -p recipe-validation --all-features
 
 ## বিকল্প \{#alternatives}
 
-- **`garde`**: context সাপোর্ট সহ validation derive; কোনো নিয়মের জন্য অ্যাপ state (যেমন config মান) লাগলে কাজের।
+- **`garde`**: নতুনতর derive-ভিত্তিক crate, যেখানে নিয়মে typed context পাঠানো যায় এবং string path লাগে না। সেই API পছন্দ হলে এটা বেছে নিন; `validator` বেশি প্রচলিত।
 - **`axum-valid`**: `validator`, `garde` ইত্যাদির জন্য তৈরি `Valid<Json<T>>` wrapper; নিজের extractor রক্ষণাবেক্ষণ করতে না চাইলে।
 - **হাতে লেখা `TryFrom<Raw> for Valid` type**: "parse, don't validate" ধরন। কোড বেশি, কিন্তু অবৈধ মানের অস্তিত্বই থাকে না।
 - **`schemars` + JSON Schema**: একই নিয়ম যখন OpenAPI ডকুমেন্ট হিসেবেও প্রকাশ করতে হয়।
