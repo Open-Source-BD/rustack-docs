@@ -1,14 +1,15 @@
 use axum::{
     Json, Router,
-    extract::rejection::JsonRejection,
+    extract::DefaultBodyLimit,
     routing::{get, post},
 };
 use chrono::Duration;
 use recipes_core::{
-    AppError, AppState, AuthUser, auth,
+    AppError, AppJson, AppQuery, AppState, AuthUser, auth,
     testing::{TestDb, json_request, send, test_state, token_for},
 };
 use sea_orm::{ConnectionTrait, DbErr, Statement};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use validator::Validate;
 
@@ -87,10 +88,17 @@ async fn validate_handler() -> Result<(), AppError> {
     Ok(())
 }
 
-async fn json_handler(payload: Result<Json<Value>, JsonRejection>) -> Result<(), AppError> {
-    let Json(_) = payload?;
-    Ok(())
+async fn json_handler(AppJson(_): AppJson<Value>) -> AppJson<Value> {
+    AppJson(json!({ "ok": true }))
 }
+
+#[derive(Deserialize)]
+struct Page {
+    #[allow(dead_code)]
+    page: u32,
+}
+
+async fn query_handler(AppQuery(_): AppQuery<Page>) {}
 
 async fn db_handler() -> Result<(), AppError> {
     Err(DbErr::Custom("secret sql".into()).into())
@@ -107,6 +115,8 @@ async fn app() -> (Router, TestDb, AppState) {
         .route("/validate", get(validate_handler))
         .route("/json", post(json_handler))
         .route("/db", get(db_handler))
+        .route("/query", get(query_handler))
+        .layer(DefaultBodyLimit::max(64))
         .route("/me", get(me))
         .with_state(state.clone());
     (router, db, state)
@@ -205,5 +215,37 @@ async fn auth_user_rejects_missing_expired_and_tampered_tokens() {
     let res = send(&app, json_request("GET", "/me", None, Some(&ok))).await;
     assert_eq!(res.status, 200);
     assert_eq!(res.json["id"], 7);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn bad_query_type_is_400_envelope() {
+    let (app, db, _) = app().await;
+    let res = send(&app, json_request("GET", "/query?page=abc", None, None)).await;
+    assert_eq!(res.status, 400);
+    assert!(res.json["error"].is_string());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn oversized_body_is_413_envelope() {
+    let (app, db, _) = app().await;
+    let big = json!({ "pad": "x".repeat(200) });
+    let res = send(&app, json_request("POST", "/json", Some(big), None)).await;
+    assert_eq!(res.status, 413);
+    assert!(res.json["error"].is_string());
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn app_json_success_passes_through() {
+    let (app, db, _) = app().await;
+    let res = send(
+        &app,
+        json_request("POST", "/json", Some(json!({"a": 1})), None),
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.json["ok"], true);
     db.teardown().await;
 }

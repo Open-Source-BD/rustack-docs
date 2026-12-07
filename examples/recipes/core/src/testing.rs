@@ -34,6 +34,10 @@ fn with_database(url: &str, name: &str) -> String {
 }
 
 /// A throwaway database, unique to one test.
+///
+/// Call `teardown` at the end of the test. If the test panics first, the
+/// `recipes_test_*` database is leaked (`new` never drops other tests' databases,
+/// as they run in parallel); `docker compose down -v` wipes them.
 pub struct TestDb {
     pub db: DatabaseConnection,
     pub url: String,

@@ -9,7 +9,7 @@ publish = false
 rust-version = "1.85"
 
 [workspace.dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["full"] }
 sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-uuid", "with-json"] }
 sea-orm-migration = { version = "2", features = ["runtime-tokio-rustls", "sqlx-postgres"] }

@@ -26,10 +26,7 @@ http-body-util = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
+recipes-core = { path = ".", features = ["testing"] }
 tokio.workspace = true
 tower.workspace = true
 http-body-util.workspace = true
-
-[[test]]
-name = "harness"
-required-features = ["testing"]

@@ -19,9 +19,12 @@ pub struct Claims {
 }
 
 pub fn issue(user_id: i32, secret: &str, ttl: Duration) -> anyhow::Result<String> {
+    let expires = Utc::now()
+        .checked_add_signed(ttl)
+        .ok_or_else(|| anyhow::anyhow!("token ttl overflows"))?;
     let claims = Claims {
         sub: user_id,
-        exp: (Utc::now() + ttl).timestamp().max(0) as usize,
+        exp: expires.timestamp().max(0) as usize,
     };
     let key = EncodingKey::from_secret(secret.as_bytes())?;
     Ok(encode(&Header::default(), &claims, &key)?)
@@ -29,6 +32,7 @@ pub fn issue(user_id: i32, secret: &str, ttl: Duration) -> anyhow::Result<String
 
 pub fn validate(token: &str, secret: &str) -> Option<Claims> {
     let key = DecodingKey::from_secret(secret.as_bytes()).ok()?;
+    // Zero leeway: expiry is deterministic, since the same process issues and validates.
     let validation = Validation {
         leeway: 0,
         ..Validation::default()
