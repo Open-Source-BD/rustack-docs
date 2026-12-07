@@ -4,7 +4,7 @@
 
 **Goal:** Ship the Recipes docs section with its tested example workspace and the ten Tier 1 recipes, each in `en` and `bn`.
 
-**Architecture:** A new Cargo workspace `examples/recipes/` with a shared `recipes-core` crate (config, errors, state, telemetry, JWT auth, test harness) and one crate per recipe. Each recipe crate exposes a router and is the only source of the code on its docs page. Integration tests call the router in-process and use real Postgres, MinIO and Mailpit from one `docker-compose.yml`. GitHub CI runs those tests. Docs pages are MDX under `content/<locale>/recipes/` and are registered in `lib/nav.ts`.
+**Architecture:** A new Cargo workspace `examples/recipes/` with a shared `recipes-core` crate (config, errors, state, telemetry, JWT auth, test harness) and one crate per recipe. Each recipe crate exposes a router and is the only source of the code on its docs page. Integration tests call the router in-process and use real Postgres, SeaweedFS (S3 API) and Mailpit from one `docker-compose.yml`. GitHub CI runs those tests. Docs pages are MDX under `content/<locale>/recipes/` and are registered in `lib/nav.ts`.
 
 **Tech Stack:** Rust 2024, Axum 0.8, SeaORM 2, PostgreSQL 18, tower-http 0.7, validator 0.21, object_store 0.14, lettre 0.11, minijinja 3, apalis 1.x + apalis-postgres, tokio-cron-scheduler 0.15, tower_governor 0.8; Next.js MDX site (existing).
 
@@ -16,7 +16,7 @@
 - Recipe crates depend only on `recipes-core`, never on each other.
 - No `unwrap()`/`expect()` outside tests and `main`. Every handler returns `Result<_, AppError>`.
 - The error body is always JSON `{ "error": string }`, plus `"fields"` for validation errors. SQL and internal details are never sent to clients.
-- Tests use real services (Postgres, MinIO, Mailpit). Mocks for those services are not allowed.
+- Tests use real services (Postgres, SeaweedFS S3, Mailpit). Mocks for those services are not allowed.
 - Each test gets its own Postgres database (harness), so the suite runs in parallel. No `--test-threads=1`.
 - `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
 - Page code blocks are copied verbatim from the recipe crate. `title=` shows the reader-facing path (`src/...`).
@@ -25,7 +25,7 @@
 - Frontmatter: `title`, `description`, `level`, `prerequisites` (the same shape as existing pages). `level` matches `lib/nav.ts`.
 - Internal links are written as `/docs/<slug>`.
 - Nav section title: `{ en: "Recipes", bn: "রেসিপি" }`, placed after "Tutorial: Blog API". It is a flat list in tier order.
-- Phase 1 compose services: `postgres:18` on host port **5433**, MinIO (S3 API **9000**, console 9001), Mailpit (SMTP **1025**, HTTP **8025**). Redis and mock-oauth2-server are Phase 2.
+- Phase 1 compose services: `postgres:18` on host port **55433** (override `POSTGRES_PORT`), SeaweedFS S3 API on **8333** (credentials `recipes` / `recipes-secret`, bucket `recipes-test`), Mailpit (SMTP **1025**, HTTP **8025**). Redis and mock-oauth2-server are Phase 2. *(Ruling R7/R8, Task 1: the official MinIO image is no longer published, and 5433 collides with common local Postgres installs.)*
 
 ## Review Focus
 
@@ -44,7 +44,7 @@ examples/recipes/
   Cargo.toml                 workspace + [workspace.dependencies]
   Cargo.lock
   rust-toolchain.toml        channel = "stable"
-  docker-compose.yml         postgres, minio, minio-init (creates bucket), mailpit, all with healthchecks
+  docker-compose.yml         postgres, s3 (SeaweedFS), s3-init (creates bucket), mailpit, all with healthchecks
   .env.example
   README.md
   core/                      package recipes-core (lib recipes_core)
@@ -83,10 +83,10 @@ Jenkinsfile                                 recipes stage
 - Create: `examples/recipes/spike/` (temporary, deleted in Step 6)
 
 **Interfaces:**
-- Produces: workspace members list (grows per task); `[workspace.dependencies]` keys used by every later task; compose service names `postgres`, `minio`, `minio-init`, `mailpit`; S3 bucket `recipes-test`; MinIO credentials `minioadmin`/`minioadmin`.
+- Produces: workspace members list (grows per task); `[workspace.dependencies]` keys used by every later task; compose service names `postgres`, `s3`, `s3-init`, `mailpit`; S3 endpoint `http://localhost:8333`, bucket `recipes-test`, credentials `recipes`/`recipes-secret`.
 
-- [ ] **Step 1: Write `docker-compose.yml`.** Include postgres:18 (`5433:5432`, user/password `postgres`), MinIO (fixed release tag, `server /data --console-address :9001`), `minio-init` (`minio/mc`, waits for MinIO and runs `mc mb --ignore-existing local/recipes-test`), and Mailpit (fixed tag, `1025`, `8025`). Every long-running service has a healthcheck, so `docker compose up -d --wait` blocks until all are ready.
-- [ ] **Step 2: Run** `cd examples/recipes && docker compose up -d --wait && docker compose ps`. Expected: postgres, minio and mailpit are `healthy`, and minio-init `exited (0)`.
+- [ ] **Step 1: Write `docker-compose.yml`.** Include postgres:18 (`${POSTGRES_PORT:-55433}:5432`, user/password `postgres`), SeaweedFS (official `chrislusf/seaweedfs`, fixed tag, `server -s3` with an S3 identity config for `recipes`/`recipes-secret`, port 8333), `s3-init` (official `amazon/aws-cli`, fixed tag, creates bucket `recipes-test` idempotently), and Mailpit (fixed tag, `1025`, `8025`). Every long-running service has a healthcheck, so `docker compose up -d --wait` blocks until all are ready.
+- [ ] **Step 2: Run** `cd examples/recipes && docker compose up -d --wait && docker compose ps`. Expected: postgres, s3 and mailpit are `healthy`, and s3-init `exited (0)`.
 - [ ] **Step 3: Write the workspace `Cargo.toml`** with `resolver = "3"` and `[workspace.dependencies]` pinning: axum 0.8, tokio 1 (full), sea-orm 2, sea-orm-migration 2, serde, serde_json, thiserror 2, anyhow, tracing, tracing-subscriber (env-filter, json), tower 0.5, tower-http 0.7, validator 0.21 (derive), jsonwebtoken 12 (rust_crypto), chrono (serde), uuid (v4, serde), http-body-util 0.1, object_store 0.14 (aws), infer, lettre 0.11 (tokio1-rustls, builder, smtp-transport, pool, no default features), minijinja 3, apalis 1, apalis-postgres 1, tokio-cron-scheduler 0.15, tower_governor 0.8, reqwest (rustls, json, no default features), tempfile, futures-util, base64.
 - [ ] **Step 4: Compile spike.** Create `spike/` (a member) that depends on axum, sea-orm, apalis-postgres, tower_governor, object_store and tokio-cron-scheduler, with a `main` that does the following:
   - builds `tower_governor::GovernorLayer` on an `axum::Router` and compiles it;
@@ -112,7 +112,7 @@ Jenkinsfile                                 recipes stage
   - `pub fn init_tracing()`: JSON output when `LOG_FORMAT=json`, pretty otherwise, filtered by `RUST_LOG` with default `info`.
   - `auth::{Claims { sub: i32, exp: usize }, issue(user_id: i32, secret: &str, ttl: chrono::Duration) -> anyhow::Result<String>, validate(token: &str, secret: &str) -> Option<Claims>}`; `pub struct AuthUser { pub id: i32 }`, `impl<S> FromRequestParts<S> for AuthUser where AppState: FromRef<S>, S: Send + Sync` (rejection `AppError::Unauthorized`).
   - `testing` (feature `testing`): `TestDb::new() -> anyhow::Result<TestDb>` (`.db: DatabaseConnection`, `.url: String`), `TestDb::teardown(self)`, `test_config(url: &str) -> Config`, `test_state(db: &TestDb) -> AppState`, `json_request(method: &str, uri: &str, body: Option<Value>, token: Option<&str>) -> Request<Body>`, `send(app: &Router, req: Request<Body>) -> TestResponse { status: StatusCode, headers: HeaderMap, json: Value, bytes: Bytes }`, `token_for(user_id: i32, cfg: &Config) -> String`.
-  - Harness admin URL: env `RECIPES_ADMIN_DATABASE_URL`, default `postgres://postgres:postgres@localhost:5433/postgres`. Database name: `recipes_test_<uuid simple>`. Teardown: `DROP DATABASE … WITH (FORCE)`.
+  - Harness admin URL: env `RECIPES_ADMIN_DATABASE_URL`, default `postgres://postgres:postgres@localhost:55433/postgres`. Database name: `recipes_test_<uuid simple>`. Teardown: `DROP DATABASE … WITH (FORCE)`.
 
 - [ ] **Step 1: Write failing tests in `core/tests/harness.rs`:**
   - `test_dbs_are_isolated`: two `TestDb`s; create a table in one; assert it is absent from the other via `information_schema.tables`.
@@ -294,7 +294,7 @@ Every recipe task has these steps. Only what differs is listed per task:
 - Consumes: `AuthUser`.
 - Produces:
   - `UploadsState { app: AppState, store: Arc<dyn ObjectStore>, max_bytes: u64 }` with `FromRef` for `AppState`.
-  - `StorageConfig::from_env()` reads `STORAGE=local|s3`, `LOCAL_STORAGE_DIR`, `S3_BUCKET`, `S3_ENDPOINT` (optional, for MinIO), `S3_REGION`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. `build_store(&StorageConfig) -> anyhow::Result<Arc<dyn ObjectStore>>` uses `LocalFileSystem` or `AmazonS3Builder` (with `with_allow_http(true)` only when the endpoint is `http://`).
+  - `StorageConfig::from_env()` reads `STORAGE=local|s3`, `LOCAL_STORAGE_DIR`, `S3_BUCKET`, `S3_ENDPOINT` (optional, for self-hosted S3), `S3_REGION`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. `build_store(&StorageConfig) -> anyhow::Result<Arc<dyn ObjectStore>>` uses `LocalFileSystem` or `AmazonS3Builder` (with `with_allow_http(true)` only when the endpoint is `http://`; `S3_ENDPOINT` serves MinIO, SeaweedFS, R2 etc.).
   - Migration `uploads(id uuid pk, owner_id int not null, key text not null, original_name text not null, content_type text not null, size bigint not null, created_at timestamptz default now())`.
   - `POST /uploads` takes multipart field `file`:
     - it is streamed with `put_multipart`, counting bytes; past `max_bytes` it aborts the upload and returns 413;
@@ -306,7 +306,7 @@ Every recipe task has these steps. Only what differs is listed per task:
   - `GET /uploads/{id}/url` (S3 only, owner only) returns `{ url, expires_in: 300 }` via `object_store::signer::Signer`. With local storage it returns 404.
   - The route body limit is `max_bytes + 64 KiB`.
 
-**Tests** run against MinIO, each with a unique key prefix via `PrefixStore` on `recipes-test`, plus one local `TempDir` test:
+**Tests** run against the S3 service (SeaweedFS), each with a unique key prefix via `PrefixStore` on `recipes-test`, plus one local `TempDir` test:
 - `png_upload_roundtrip_s3`: 201, then GET returns identical bytes and `content-type: image/png`.
 - `png_upload_roundtrip_local`.
 - `oversized_upload_is_413_and_nothing_stored`: `max_bytes` is 1 MiB and the upload is 1.5 MiB. Listing the prefix is empty.

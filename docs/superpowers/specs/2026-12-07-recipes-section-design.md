@@ -146,7 +146,7 @@ Every recipe page uses these H2s, in this order (with `\{#anchor}` English ancho
 examples/recipes/
   Cargo.toml              workspace; shared [workspace.dependencies] pins every version once
   Cargo.lock              committed
-  docker-compose.yml      postgres:18, minio, mailpit, redis (fixed image tags)
+  docker-compose.yml      postgres:18, SeaweedFS (S3 API), mailpit, redis (fixed image tags)
   .env.example
   README.md               how to run everything
   core/                   recipes-core crate
@@ -179,7 +179,7 @@ examples/recipes/
 ### 5. Testing standard
 
 - Integration tests call the real router in-process (`oneshot`, as in blog-api) and talk to **real**
-  services from `docker-compose.yml`: Postgres, MinIO (S3 API), Mailpit (SMTP + HTTP API to read the
+  services from `docker-compose.yml`: Postgres, SeaweedFS (S3 API; the official MinIO image is no longer published), Mailpit (SMTP + HTTP API to read the
   sent mail), Redis. No mocking of those services.
 - **Isolation:** the harness creates a fresh, uniquely named Postgres database per test (and drops it
   after), so tests run in parallel. S3 tests use a unique bucket/prefix per test; Mailpit tests match
@@ -197,7 +197,7 @@ examples/recipes/
 
 ### 6. CI
 
-- New `recipes` job in `.github/workflows/ci.yml`: service containers for Postgres, MinIO, Mailpit,
+- New `recipes` job in `.github/workflows/ci.yml`: service containers for Postgres, SeaweedFS, Mailpit,
   Redis and mock-oauth2-server; `cargo fmt --check`, `cargo clippy`,
   `cargo test --workspace --locked` in `examples/recipes`; `rust-cache` keyed on that workspace.
 - `Jenkinsfile` *(builder-check call)*: adds `cargo fmt --check`, `cargo clippy` and
@@ -238,4 +238,4 @@ Each recipe is one task: crate + tests + `en` page + `bn` page + nav entry.
 - Exact mechanism for recipe-specific state on top of `AppState`.
 - Test-harness API shape, as long as it provides per-test database isolation.
 - Migration layout per recipe crate.
-- Fixed image tags for MinIO, Mailpit and Redis.
+- Fixed image tags for SeaweedFS, Mailpit and Redis.
