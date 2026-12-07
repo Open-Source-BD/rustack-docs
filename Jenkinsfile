@@ -21,6 +21,15 @@ pipeline {
       when { expression { sh(script: 'command -v cargo', returnStatus: true) == 0 } }
       steps { dir('examples/blog-api') { sh 'cargo build --locked --all-targets --examples' } }
     }
+    stage('Verify recipes') {
+      // Integration tests need Docker services, so they run in GitHub CI only.
+      when { expression { sh(script: 'command -v cargo', returnStatus: true) == 0 } }
+      steps {
+        dir('examples/recipes') {
+          sh 'cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo build --workspace --all-targets --locked'
+        }
+      }
+    }
     stage('Build site') {
       steps {
         sh 'npm run build && npm run verify:seo'

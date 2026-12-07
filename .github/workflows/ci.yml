@@ -40,3 +40,30 @@ jobs:
       - name: Build the tutorial project and doc snippets
         working-directory: examples/blog-api
         run: cargo build --locked --all-targets --examples
+
+  recipes:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/recipes
+      - name: Start Postgres, SeaweedFS S3 and Mailpit
+        working-directory: examples/recipes
+        run: docker compose up -d --wait && docker compose wait s3-init
+      - name: Format
+        working-directory: examples/recipes
+        run: cargo fmt --all --check
+      - name: Clippy
+        working-directory: examples/recipes
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Test against real services
+        working-directory: examples/recipes
+        run: cargo test --workspace --all-features --locked
+      - name: Service logs
+        if: failure()
+        working-directory: examples/recipes
+        run: docker compose logs
