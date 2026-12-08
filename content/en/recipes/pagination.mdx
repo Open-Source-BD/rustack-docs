@@ -100,9 +100,9 @@ pub struct AppPath<T>(pub T);
 <Steps>
 <Step title="Create the table and the entity">
 
-Posts have a title, a body, a `published` flag and an author. The two highlighted indexes back the sort orders the endpoints offer: `(created_at DESC, id DESC)` for the default sort and the feed, `(title, id)` for sorting by title. The table works without them; [Make it production-ready](#production-ready) explains what they buy.
+Posts have a title, a body, a `published` flag and an author. The two highlighted indexes back the sort orders the endpoints offer: `(created_at DESC, id DESC)` for the default sort and the feed, `(title, id)` for sorting by title. The table works without them; [Make it production-ready](#production-ready) explains what they buy. The migration has an explicit, dated name: `DeriveMigrationName` would name it after the file (`migration`), and two crates migrating one database would then have two different migrations with the same name. Each recipe creates its own tables; they are not shared between recipes.
 
-```rust title="src/migration.rs" {32-40}
+```rust title="src/migration.rs" {37-45}
 //! The `posts` table and the indexes behind its sort orders.
 
 use sea_orm_migration::prelude::*;
@@ -116,8 +116,13 @@ impl MigratorTrait for Migrator {
     }
 }
 
-#[derive(DeriveMigrationName)]
 struct CreatePosts;
+
+impl MigrationName for CreatePosts {
+    fn name(&self) -> &str {
+        "m20261207_000001_create_posts"
+    }
+}
 
 #[async_trait::async_trait]
 impl MigrationTrait for CreatePosts {

@@ -62,9 +62,9 @@ async-trait = "0.1"
 <Steps>
 <Step title="Create the tables">
 
-`users` holds the role as text. `posts` has an `author_id` that references `users`, and a `published` flag. The highlighted lines are the hardening: the `CHECK` constraint means a typo or a manual `UPDATE` cannot store a role the code does not know.
+`users` holds the role as text. `posts` has an `author_id` that references `users`, and a `published` flag. The highlighted lines are the hardening: the `CHECK` constraint means a typo or a manual `UPDATE` cannot store a role the code does not know. The migration has an explicit, dated name: `DeriveMigrationName` would name it after the file (`migration`), and two crates migrating one database would then have two different migrations with the same name. Each recipe creates its own tables; they are not shared between recipes.
 
-```rust title="src/migration.rs" {21,26}
+```rust title="src/migration.rs" {26,31}
 //! The `users` and `posts` tables.
 
 use sea_orm_migration::prelude::*;
@@ -78,8 +78,13 @@ impl MigratorTrait for Migrator {
     }
 }
 
-#[derive(DeriveMigrationName)]
 struct CreateUsersAndPosts;
+
+impl MigrationName for CreateUsersAndPosts {
+    fn name(&self) -> &str {
+        "m20261207_000002_create_users_and_posts"
+    }
+}
 
 #[async_trait::async_trait]
 impl MigrationTrait for CreateUsersAndPosts {
@@ -214,7 +219,7 @@ pub fn can_delete(user: &CurrentUser, post: &post::Model) -> bool {
 </Step>
 <Step title="Resolve the caller and their role">
 
-Core's `AuthUser` is the authentication half: it reads the `Authorization: Bearer ...` header, validates the JWT and gives you the user id, or a `401`. The token holds the user id and the expiry (`sub` and `exp`), not the role. [Authentication](/docs/tutorial/auth) shows how tokens are issued.
+Core's `AuthUser` is the authentication half: it reads the `Authorization: Bearer ...` header, validates the JWT and gives you the user id, or a `401`. The token holds the user id and the expiry (`sub` and `exp`), not the role. [Authentication](/docs/tutorial/auth) shows how tokens are issued. Here is the end of `core/src/auth.rs` (the token helpers above it are left out):
 
 ```rust title="core/src/auth.rs"
 /// The authenticated caller; missing or invalid tokens yield a 401.

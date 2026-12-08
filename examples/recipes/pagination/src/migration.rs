@@ -11,8 +11,13 @@ impl MigratorTrait for Migrator {
     }
 }
 
-#[derive(DeriveMigrationName)]
 struct CreatePosts;
+
+impl MigrationName for CreatePosts {
+    fn name(&self) -> &str {
+        "m20261207_000001_create_posts"
+    }
+}
 
 #[async_trait::async_trait]
 impl MigrationTrait for CreatePosts {

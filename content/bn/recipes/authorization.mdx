@@ -62,9 +62,9 @@ async-trait = "0.1"
 <Steps>
 <Step title="table তৈরি করুন">
 
-`users` role-কে text হিসেবে রাখে। `posts`-এ আছে `users`-কে reference করা `author_id` ও একটি `published` flag। highlight করা লাইনগুলো hardening: `CHECK` constraint থাকায় ভুল বানান বা হাতে করা `UPDATE` এমন role store করতে পারে না যা কোড চেনে না।
+`users` role-কে text হিসেবে রাখে। `posts`-এ আছে `users`-কে reference করা `author_id` ও একটি `published` flag। highlight করা লাইনগুলো hardening: `CHECK` constraint থাকায় ভুল বানান বা হাতে করা `UPDATE` এমন role store করতে পারে না যা কোড চেনে না। migration-এর একটি স্পষ্ট, তারিখসহ নাম আছে: `DeriveMigrationName` নাম দিত file-এর নামে (`migration`), আর একই database-এ migrate করা দুটি crate-এর তখন একই নামের দুটি আলাদা migration থাকত। প্রতিটি রেসিপি নিজের table বানায়; রেসিপিগুলোর মধ্যে table ভাগ করা হয় না।
 
-```rust title="src/migration.rs" {21,26}
+```rust title="src/migration.rs" {26,31}
 //! The `users` and `posts` tables.
 
 use sea_orm_migration::prelude::*;
@@ -78,8 +78,13 @@ impl MigratorTrait for Migrator {
     }
 }
 
-#[derive(DeriveMigrationName)]
 struct CreateUsersAndPosts;
+
+impl MigrationName for CreateUsersAndPosts {
+    fn name(&self) -> &str {
+        "m20261207_000002_create_users_and_posts"
+    }
+}
 
 #[async_trait::async_trait]
 impl MigrationTrait for CreateUsersAndPosts {
@@ -214,7 +219,7 @@ pub fn can_delete(user: &CurrentUser, post: &post::Model) -> bool {
 </Step>
 <Step title="caller ও তার role বের করুন">
 
-core-এর `AuthUser` হলো authentication-এর অংশ: সে `Authorization: Bearer ...` header পড়ে, JWT যাচাই করে এবং আপনাকে user id দেয়, নয়তো `401`। token-এ থাকে user id ও expiry (`sub` ও `exp`), role নয়। token কীভাবে issue হয় তা [অথেনটিকেশন](/docs/tutorial/auth)-এ দেখানো আছে।
+core-এর `AuthUser` হলো authentication-এর অংশ: সে `Authorization: Bearer ...` header পড়ে, JWT যাচাই করে এবং আপনাকে user id দেয়, নয়তো `401`। token-এ থাকে user id ও expiry (`sub` ও `exp`), role নয়। token কীভাবে issue হয় তা [অথেনটিকেশন](/docs/tutorial/auth)-এ দেখানো আছে। নিচে `core/src/auth.rs`-এর শেষ অংশ (এর উপরের token helper-গুলো বাদ দেওয়া হয়েছে):
 
 ```rust title="core/src/auth.rs"
 /// The authenticated caller; missing or invalid tokens yield a 401.

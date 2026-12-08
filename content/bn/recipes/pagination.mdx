@@ -100,9 +100,9 @@ pub struct AppPath<T>(pub T);
 <Steps>
 <Step title="টেবিল ও entity তৈরি করুন">
 
-পোস্টের আছে title, body, একটি `published` flag ও একজন author। হাইলাইট করা দুটি index endpoint-গুলোর sort ক্রমকে সমর্থন করে: ডিফল্ট sort ও feed-এর জন্য `(created_at DESC, id DESC)`, title দিয়ে sort-এর জন্য `(title, id)`। এগুলো ছাড়াও টেবিল কাজ করে; এগুলো কী লাভ দেয় তা [Production-ready করুন](#production-ready) অংশে ব্যাখ্যা করা আছে।
+পোস্টের আছে title, body, একটি `published` flag ও একজন author। হাইলাইট করা দুটি index endpoint-গুলোর sort ক্রমকে সমর্থন করে: ডিফল্ট sort ও feed-এর জন্য `(created_at DESC, id DESC)`, title দিয়ে sort-এর জন্য `(title, id)`। এগুলো ছাড়াও টেবিল কাজ করে; এগুলো কী লাভ দেয় তা [Production-ready করুন](#production-ready) অংশে ব্যাখ্যা করা আছে। migration-এর একটি স্পষ্ট, তারিখসহ নাম আছে: `DeriveMigrationName` নাম দিত file-এর নামে (`migration`), আর একই database-এ migrate করা দুটি crate-এর তখন একই নামের দুটি আলাদা migration থাকত। প্রতিটি রেসিপি নিজের table বানায়; রেসিপিগুলোর মধ্যে table ভাগ করা হয় না।
 
-```rust title="src/migration.rs" {32-40}
+```rust title="src/migration.rs" {37-45}
 //! The `posts` table and the indexes behind its sort orders.
 
 use sea_orm_migration::prelude::*;
@@ -116,8 +116,13 @@ impl MigratorTrait for Migrator {
     }
 }
 
-#[derive(DeriveMigrationName)]
 struct CreatePosts;
+
+impl MigrationName for CreatePosts {
+    fn name(&self) -> &str {
+        "m20261207_000001_create_posts"
+    }
+}
 
 #[async_trait::async_trait]
 impl MigrationTrait for CreatePosts {
