@@ -471,7 +471,6 @@ async fn validated_query_uses_the_same_envelope() {
 
 The first command starts all the services in the compose file. Only Postgres is needed here: the harness builds an `AppState`, which holds a database connection, even though this recipe writes no rows.
 
-
 ```bash
 cd examples/recipes
 docker compose up -d --wait
