@@ -823,6 +823,7 @@ cargo test -p recipe-email --all-features
 ## Production notes \{#production-notes}
 
 - Set a timeout on the SMTP transport and on the whole send; test it against a server that accepts and never answers, not only against a closed port.
+- Keep `SMTP_TIMEOUT_SECS` below the request timeout from [HTTP Hardening](/docs/recipes/http-hardening), so `/welcome/inline` returns the mail error rather than a `408`.
 - Do not make a request wait for SMTP unless the answer depends on it; send from a background task, and remember that `tokio::spawn` is lost on a crash or deploy.
 - Send what must arrive through a queue with retries (the [Background Jobs](/docs/recipes/background-jobs) recipe), and treat `Timeout` as "outcome unknown": retries can duplicate a mail, so make them idempotent or accept rare duplicates.
 - Reject line breaks in every value that reaches a header, and parse recipients as addresses.

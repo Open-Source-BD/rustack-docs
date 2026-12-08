@@ -213,7 +213,7 @@ pub async fn enqueue(conn: &mut PgConnection, job: &WelcomeJob) -> anyhow::Resul
 
 The handler validates the email, then opens a transaction on the pool that SeaORM uses, inserts the user, writes the job through the same transaction and commits. If anything fails before the commit, the transaction is dropped and rolled back: there is no user without a job and no job without a user.
 
-The `INSERT` is written with `sqlx` because SeaORM's `DatabaseTransaction` does not give out its inner `sqlx` connection, and apalis's `push_tasks` needs one. So any business write that must be atomic with the enqueue has to be written with `sqlx` inside that transaction; a SeaORM `ActiveModel` cannot join it. For everything outside this transaction SeaORM stays as it is.
+The `INSERT` is written with `sqlx` because SeaORM's `DatabaseTransaction` does not give out its inner `sqlx` connection, and apalis's `push_tasks` needs one. So any business write that must be atomic with the enqueue has to be written with `sqlx` inside that transaction; a SeaORM `ActiveModel` cannot join it. For everything outside this transaction SeaORM stays as it is. Errors from that `sqlx` insert go through `anyhow` and become a `500`: if you add a `UNIQUE` constraint (on `email`, say), a duplicate is a `500` too, not core's `409`, unless you map the `sqlx` error yourself.
 
 ```rust title="src/handlers.rs" {16-17,23-28,35,37}
 use axum::{extract::State, http::StatusCode};

@@ -823,6 +823,7 @@ cargo test -p recipe-email --all-features
 ## Production নোট \{#production-notes}
 
 - SMTP transport-এ এবং পুরো send-এর ওপর timeout বসান; শুধু বন্ধ port-এর বিরুদ্ধে নয়, accept করে কখনও উত্তর না দেওয়া server-এর বিরুদ্ধেও টেস্ট করুন।
+- `SMTP_TIMEOUT_SECS` রাখুন [HTTP হার্ডেনিং](/docs/recipes/http-hardening)-এর request timeout-এর নিচে, যাতে `/welcome/inline` `408`-এর বদলে মেইলের error ফেরত দেয়।
 - উত্তর SMTP-র ওপর নির্ভর না করলে request-কে SMTP-র জন্য অপেক্ষা করাবেন না; background task থেকে পাঠান, আর মনে রাখবেন crash বা deploy-এ `tokio::spawn` হারিয়ে যায়।
 - যা অবশ্যই পৌঁছাতে হবে তা retry সহ queue দিয়ে পাঠান ([ব্যাকগ্রাউন্ড জব](/docs/recipes/background-jobs) recipe), আর `Timeout`-কে "ফলাফল অজানা" ধরুন: retry-তে মেইল দুবার যেতে পারে, তাই তা idempotent করুন বা বিরল duplicate মেনে নিন।
 - header-এ পৌঁছানো প্রতিটি মানে line break প্রত্যাখ্যান করুন, এবং প্রাপককে ঠিকানা হিসেবে parse করুন।
