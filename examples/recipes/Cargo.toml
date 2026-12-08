@@ -6,7 +6,7 @@ members = ["core", "validation", "pagination", "http-hardening", "health-shutdow
 edition = "2024"
 version = "0.1.0"
 publish = false
-rust-version = "1.85"
+rust-version = "1.94"
 
 [workspace.dependencies]
 axum = { version = "0.8", features = ["macros"] }
