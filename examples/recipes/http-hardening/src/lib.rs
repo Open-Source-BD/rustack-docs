@@ -168,6 +168,9 @@ fn cors(cfg: &HttpConfig) -> CorsLayer {
             Method::DELETE,
         ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        // Browser JS can read only a few response headers unless they are listed here:
+        // the request id (for bug reports) and how long to wait after a 429.
+        .expose_headers([REQUEST_ID, header::RETRY_AFTER])
         .max_age(Duration::from_secs(3600))
 }
 

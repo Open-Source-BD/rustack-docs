@@ -46,6 +46,7 @@ HTTP/1.1 429 Too Many Requests
 content-type: application/json
 retry-after: 12
 content-length: 29
+date: Tue, 08 Dec 2026 17:16:38 GMT
 
 {"error":"too many requests"}
 ```
@@ -168,11 +169,11 @@ mod tests {
 
 একটি key extractor একটি request-কে সেই key-তে পরিণত করে, যার bucket থেকে request-টি নেয়। tower_governor-এর trait-এ একটিই method, `extract`, আর সেটি synchronous, তাই এটি header ও extension পড়তে পারে কিন্তু database query-র জন্য await করতে পারে না। তাতে সমস্যা নেই: এখানকার দুটি extractor-ই শুধু request পড়ে।
 
-`TrustedProxyIpKey` সেই address ফেরায় যেখান থেকে TCP connection এসেছে (axum-এর `ConnectInfo`), যদি না সেই address আপনার কোনো proxy হয়। শুধু তখনই এটি `X-Forwarded-For` পড়ে, ডান দিক থেকে হেঁটে আর আপনার নিজের proxy-গুলো বাদ দিয়ে; প্রথম যে address আপনার নয়, সেটিই ক্লায়েন্ট। header পড়ার অন্য প্রতিটি উপায় কেন এড়িয়ে যাওয়া যায়, তা [Production-ready করুন](#production-ready) ব্যাখ্যা করে। হাইলাইট করা লাইনগুলো রক্ষণাত্মক কিনারা: dual-stack socket-এ একটি IPv4 ক্লায়েন্ট `::ffff:a.b.c.d` হিসেবে দেখা দেয় এবং আবার সাধারণ IPv4-এ ফেরানো হয়, আর যে header লাইন সাধারণ text নয় বা যে hop IP address হিসেবে parse হয় না, তাতে key হয় proxy নিজেই, অনুমান নয়।
+`TrustedProxyIpKey` সেই address ফেরায় যেখান থেকে TCP connection এসেছে (axum-এর `ConnectInfo`), যদি না সেই address আপনার কোনো proxy হয়। শুধু তখনই এটি `X-Forwarded-For` পড়ে, ডান দিক থেকে হেঁটে আর আপনার নিজের proxy-গুলো বাদ দিয়ে; প্রথম যে address আপনার নয়, সেটিই ক্লায়েন্ট। header পড়ার অন্য প্রতিটি উপায় কেন এড়িয়ে যাওয়া যায়, তা [Production-ready করুন](#production-ready) ব্যাখ্যা করে। হাইলাইট করা লাইনগুলো রক্ষণাত্মক কিনারা: dual-stack socket-এ একটি IPv4 ক্লায়েন্ট `::ffff:a.b.c.d` হিসেবে দেখা দেয় এবং আবার সাধারণ IPv4-এ ফেরানো হয়, header ভাগ করা হয় raw byte হিসেবে, তাই ক্লায়েন্ট বাঁ প্রান্তে কোনো non-UTF-8 byte রাখলে তা কখনো পড়া হয় না, আর যে hop IP address হিসেবে parse হয় না, তাতে key হয় proxy নিজেই, অনুমান নয়। `debug!` লাইনটি log করে প্রতিটি request কোন address হিসেবে গোনা হলো।
 
 `UserOrIpKey` প্রতিটি সাইন-ইন করা user-কে নিজের bucket দেয়। এটি core-এর `auth::validate` দিয়ে bearer token-এর signature ও মেয়াদ যাচাই করে (database ছাড়া), আর token ছাড়া বা অবৈধ token-সহ request IP-র bucket-এ ফিরে যায়। key পড়ে শুধু এই file; handler-এর `AuthUser` extractor নিজে আবার token যাচাই করে।
 
-```rust title="src/keys.rs" {31-32,44-46,48-51}
+```rust title="src/keys.rs" {31-32,44-53,72-73}
 //! Who is a request from? The answer is the bucket it draws from.
 
 use std::{
@@ -216,11 +217,13 @@ impl TrustedProxyIpKey {
         let mut client = peer;
         let header_lines = req.headers().get_all("x-forwarded-for").iter().rev();
         for line in header_lines {
-            let Ok(line) = line.to_str() else {
-                return Some(peer);
-            };
-            for entry in line.rsplit(',') {
-                let Ok(ip) = entry.trim().parse::<IpAddr>() else {
+            // Split the raw bytes, so a non-UTF-8 byte the client put at the left end
+            // does not spoil the entries our proxies appended.
+            for entry in line.as_bytes().rsplit(|b| *b == b',') {
+                let parsed = std::str::from_utf8(entry)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<IpAddr>().ok());
+                let Some(ip) = parsed else {
                     // A hop we cannot read: do not guess, use the proxy itself.
                     return Some(peer);
                 };
@@ -239,7 +242,12 @@ impl KeyExtractor for TrustedProxyIpKey {
     type Key = IpAddr;
 
     fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, GovernorError> {
-        self.client_ip(req).ok_or(GovernorError::UnableToExtractKey)
+        let ip = self
+            .client_ip(req)
+            .ok_or(GovernorError::UnableToExtractKey)?;
+        // RUST_LOG=recipe_rate_limiting=debug shows which address each request counts as.
+        tracing::debug!(client_ip = %ip, "rate limit key");
+        Ok(ip)
     }
 }
 
@@ -571,12 +579,12 @@ request
 handler   (AppJson reads the body here)
 ```
 
-- **`429` বাইরের সবকিছু পায়**: একটি `x-request-id`, log-এ একটি span, security header, আর CORS header, তাই তালিকাভুক্ত origin-এর JavaScript CORS error-এর বদলে JSON আর `retry-after`-এর মান পড়তে পারে। একটি টেস্ট router-কে একটি `CorsLayer`-এ মুড়ে `429`-এ header-টি যাচাই করে।
+- **`429` বাইরের সবকিছু পায়**: একটি `x-request-id`, log-এ একটি span, security header, আর CORS header, তাই তালিকাভুক্ত origin-এর JavaScript CORS error-এর বদলে JSON পড়তে পারে। `retry-after`-এর মান এটি পড়তে পারে শুধু এই কারণে যে HTTP হার্ডেনিং-এর `cors()` সেটিকে `expose_headers`-এ তালিকাভুক্ত করে: safelisted বা exposed নয় এমন প্রতিটি response header ব্রাউজার লুকিয়ে রাখে। একটি টেস্ট router-কে সেই setting সহ একটি `CorsLayer`-এ মুড়ে `429`-এ দুটি header-ই যাচাই করে।
 - **preflight গোনা হয় না।** `CorsLayer` প্রতিটি `OPTIONS` request নিজেই উত্তর দেয়, তাই প্রতিটি `POST /login`-এর আগে ব্রাউজারের preflight কোনো চেষ্টা খরচ করে না। একই টেস্ট দশটি preflight পাঠায়, তারপরও পাঁচটি চেষ্টা পায়।
-- **প্রত্যাখ্যাত request সস্তা।** limiter-এর ওপরে কিছুই body পড়ে না (`RequestBodyLimit` `Content-Length` দেখে আর body শুধু মোড়ে), তাই একটি flood-এর খরচ request প্রতি header parse, একটি span আর একটি map lookup; JSON body কখনো পড়া বা parse করা হয় না।
+- **প্রত্যাখ্যাত request সস্তা।** limiter-এর ওপরে কিছুই body পড়ে না (`RequestBodyLimit` `Content-Length` দেখে আর body শুধু মোড়ে), তাই একটি প্রত্যাখ্যাত request-এর খরচ তার ওপরের layer-গুলোর প্রস্তুতি (একটি request-id UUID, একটি span, timeout timer, compression wrapper, security header আর CORS যাচাই) আর একটি map lookup; JSON body কখনো পড়া বা parse করা হয় না।
 - **সবচেয়ে বাইরে কেন নয়?** সবচেয়ে বাইরের limiter id, log আর CORS-এর আগেই request প্রত্যাখ্যান করত, আর তার `429`-এ এগুলোর কিছুই থাকত না। সব route-এর জন্য IP প্রতি একটি সাধারণ limit চাইলে সেটি `harden`-এর আগে router-এ বসান (`harden(router.layer(ip_limit.layer), &cfg)`), যাতে সেটিও ভেতরে থাকে।
 
-**login আর password reset পায় সবচেয়ে কঠোর limit।** অনুমান করে লাভ এখানেই। একসাথে 5টি, তারপর প্রতি 12 সেকেন্ডে 1টি একজন মানুষকে কয়েকবার ভুল টাইপ করতে দেয়, আর তবুও IP প্রতি ঘণ্টায় সর্বোচ্চ 305টি অনুমান হতে দেয়। password-reset route-এ একই layer বসান: clone করা layer login-এর bucket ভাগ করে, তাই দুটি route একসাথে গোনা হয়। IP প্রতি limit অনেক address থেকে ধীরে একটি account-এ আক্রমণ থামায় না; তার জন্য login handler-এ account প্রতি ব্যর্থ চেষ্টা গুনুন, যেখানে email জানা থাকে (key extractor body পড়তে পারে না)।
+**login আর password reset পায় সবচেয়ে কঠোর limit।** অনুমান করে লাভ এখানেই। login IP প্রতি key করা, তাই একটি অফিসের NAT বা মোবাইল carrier-এর NAT-এর পেছনের সবাই একটি bucket ভাগ করে, আর একজনের ভুল টাইপ তার সহকর্মীদের চেষ্টা খরচ করে ফেলে। একসাথে 5টি, তারপর প্রতি 12 সেকেন্ডে 1টি একজন মানুষকে কয়েকবার ভুল টাইপ করতে দেয়, আর তবুও IP প্রতি ঘণ্টায় সর্বোচ্চ 305টি অনুমান হতে দেয়। password-reset route-এ একই layer বসান: clone করা layer login-এর bucket ভাগ করে, তাই দুটি route একসাথে গোনা হয়। IP প্রতি limit অনেক address থেকে ধীরে একটি account-এ আক্রমণ থামায় না; তার জন্য login handler-এ account প্রতি ব্যর্থ চেষ্টা গুনুন, যেখানে email জানা থাকে (key extractor body পড়তে পারে না)।
 
 **Memory: bucket নিজে থেকে কখনো সরে না।** প্রতিটি আলাদা key একটি entry পায়, আর ক্লায়েন্ট চলে গেলেও limiter সেটি রেখে দেয়, তাই দীর্ঘ সময় চলা process এ পর্যন্ত দেখা প্রতিটি address-এর জন্য একটি করে entry জমায়। অনেক address থাকা একজন আক্রমণকারী (একটি IPv6 block-এ শত কোটি address) ইচ্ছা করে এটি বাড়াতে পারে। `retain_recent()` প্রতিটি সম্পূর্ণ ভরে যাওয়া bucket সরায়; এমন bucket নতুন একটির থেকে আলাদা করা যায় না, তাই সরালে কেউ বাড়তি request পায় না। যে bucket এখনো সীমিত করছে তা রাখা হয় (একটি টেস্ট দুটোই যাচাই করে)। `spawn_cleanup` একটি নির্দিষ্ট বিরতিতে `retain_recent` ও `shrink_to_fit` চালায় এবং limiter drop হলে থেমে যায়। সেকেন্ডে ভরে ওঠা limit-এর জন্য মিনিটে একবারই যথেষ্ট।
 
@@ -586,7 +594,7 @@ handler   (AppJson reads the body here)
 
 ## টেস্ট করুন \{#test-it}
 
-টেস্টগুলো router সরাসরি ডাকে আর প্রতিটি request-এ `ConnectInfo<SocketAddr>` বসায়, আসল connection-এর জন্য `into_make_service_with_connect_info` যা করে, তাই প্রতিটি টেস্ট নিজের ক্লায়েন্ট address বেছে নেয়। বেশিরভাগ টেস্ট 12 বা 60 সেকেন্ডের refill ব্যবহার করে, যাতে টেস্ট চলার মাঝে কিছু ফিরে না আসে; refill টেস্ট 300 ms আর `retry-after` টেস্ট 1.5 s ও 0.3 s ব্যবহার করে, তাই পুরো suite প্রায় এক সেকেন্ডে শেষ হয়। router বানানো প্রতিটি টেস্ট নিজের Postgres database পায়, কারণ `AppState` একটি connection রাখে; key extractor আর cleanup টেস্টের কোনো database লাগে না। এই পাতা যে bug-গুলো নিয়ে সতর্ক করে, টেস্টগুলো সেগুলো ধরে কি না আমরা যাচাই করেছি: যে কোনো peer-এর `X-Forwarded-For` বিশ্বাস করা, বাঁ দিক থেকে পড়া, অপাঠযোগ্য hop এড়িয়ে যাওয়া, IPv4-mapped রূপান্তর বাদ দেওয়া, আর tower_governor-এর নিচের দিকে round করা `retry-after` পাঠানো, প্রতিটিতে অন্তত একটি টেস্ট ব্যর্থ হয়।
+টেস্টগুলো router সরাসরি ডাকে আর প্রতিটি request-এ `ConnectInfo<SocketAddr>` বসায়, আসল connection-এর জন্য `into_make_service_with_connect_info` যা করে, তাই প্রতিটি টেস্ট নিজের ক্লায়েন্ট address বেছে নেয়। বেশিরভাগ টেস্ট 12 বা 60 সেকেন্ডের refill ব্যবহার করে, যাতে টেস্ট চলার মাঝে কিছু ফিরে না আসে; refill টেস্ট 500 ms আর `retry-after` টেস্ট 1.8 s ও 0.9 s ব্যবহার করে, তাই পুরো suite এক থেকে দুই সেকেন্ডে শেষ হয়। router বানানো প্রতিটি টেস্ট নিজের Postgres database পায়, কারণ `AppState` একটি connection রাখে; key extractor আর cleanup টেস্টের কোনো database লাগে না। এই পাতা যে bug-গুলো নিয়ে সতর্ক করে, টেস্টগুলো সেগুলো ধরে কি না আমরা যাচাই করেছি: যে কোনো peer-এর `X-Forwarded-For` বিশ্বাস করা, বাঁ দিক থেকে পড়া, অপাঠযোগ্য hop এড়িয়ে যাওয়া, IPv4-mapped রূপান্তর বাদ দেওয়া, আর tower_governor-এর নিচের দিকে round করা `retry-after` পাঠানো, প্রতিটিতে অন্তত একটি টেস্ট ব্যর্থ হয়।
 
 ```rust title="tests/rate_limiting.rs"
 use std::{
@@ -796,6 +804,28 @@ fn client_ip_walks_forwarded_for_from_the_right() {
 }
 
 #[test]
+fn non_utf8_bytes_left_of_the_client_are_never_read() {
+    let key = TrustedProxyIpKey {
+        trusted: vec!["10.0.0.0/8".parse().unwrap()],
+    };
+    let with_raw = |raw: &[u8]| {
+        let mut req = request("10.0.0.1", &[]);
+        req.headers_mut().insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(raw).unwrap(),
+        );
+        key.client_ip(&req)
+    };
+    // A client can send obs-text bytes (0x80-0xFF); left of the client they do not matter.
+    assert_eq!(
+        with_raw(b"\xff\xfe, 198.51.100.1"),
+        Some(ip("198.51.100.1"))
+    );
+    // Where a hop should be, they make the key the proxy.
+    assert_eq!(with_raw(b"198.51.100.1, \xff"), Some(ip("10.0.0.1")));
+}
+
+#[test]
 fn no_trusted_proxies_means_peer_only() {
     let key = TrustedProxyIpKey::default();
     let req = request("10.0.0.1", &["198.51.100.1"]);
@@ -878,11 +908,11 @@ async fn bad_tokens_count_against_the_ip() {
 async fn retry_after_is_rounded_up_never_zero() {
     let ctx = setup(RateLimitConfig {
         api: Rate {
-            every: Duration::from_millis(1500),
+            every: Duration::from_millis(1800),
             burst: 1,
         },
         login: Rate {
-            every: Duration::from_millis(300),
+            every: Duration::from_millis(900),
             burst: 1,
         },
         ..RateLimitConfig::default()
@@ -892,12 +922,12 @@ async fn retry_after_is_rounded_up_never_zero() {
     send(&ctx.app, me("203.0.113.7", Some(&alice))).await;
     let res = send(&ctx.app, me("203.0.113.7", Some(&alice))).await;
     assert_429(&res);
-    assert_eq!(retry_after(&res), 2, "1.5 s rounds up to 2");
+    assert_eq!(retry_after(&res), 2, "just under 1.8 s rounds up to 2");
 
     send(&ctx.app, login("203.0.113.7", None)).await;
     let res = send(&ctx.app, login("203.0.113.7", None)).await;
     assert_429(&res);
-    assert_eq!(retry_after(&res), 1, "0.3 s rounds up to 1");
+    assert_eq!(retry_after(&res), 1, "just under 0.9 s rounds up to 1");
     ctx.db.teardown().await;
 }
 
@@ -905,7 +935,7 @@ async fn retry_after_is_rounded_up_never_zero() {
 async fn bucket_refills_after_the_period() {
     let ctx = setup(RateLimitConfig {
         login: Rate {
-            every: Duration::from_millis(300),
+            every: Duration::from_millis(500),
             burst: 2,
         },
         ..RateLimitConfig::default()
@@ -916,7 +946,7 @@ async fn bucket_refills_after_the_period() {
         assert_eq!(res.status, StatusCode::UNAUTHORIZED);
     }
     assert_429(&send(&ctx.app, login("203.0.113.7", None)).await);
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     // One request came back, not the whole burst.
     let res = send(&ctx.app, login("203.0.113.7", None)).await;
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
@@ -997,7 +1027,8 @@ async fn limited_responses_keep_cors_and_preflights_are_not_counted() {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list([origin.clone()]))
         .allow_methods([Method::POST])
-        .allow_headers([header::CONTENT_TYPE]);
+        .allow_headers([header::CONTENT_TYPE])
+        .expose_headers([header::RETRY_AFTER]);
     let app = ctx.app.clone().layer(cors);
     let with_origin = |mut req: Request<Body>| {
         req.headers_mut().insert(header::ORIGIN, origin.clone());
@@ -1027,6 +1058,8 @@ async fn limited_responses_keep_cors_and_preflights_are_not_counted() {
         res.headers["access-control-allow-origin"],
         "https://app.example.com"
     );
+    // Without `expose_headers`, a browser hides `retry-after` from JavaScript.
+    assert_eq!(res.headers["access-control-expose-headers"], "retry-after");
     ctx.db.teardown().await;
 }
 ```
@@ -1040,7 +1073,7 @@ cargo test -p recipe-rate-limiting
 ## Production নোট \{#production-notes}
 
 - `into_make_service_with_connect_info::<SocketAddr>()` দিয়ে serve করুন। এটি ছাড়া প্রতিটি সীমিত route `500` উত্তর দেয়।
-- `TRUSTED_PROXIES`-এ ঠিক সেই address-গুলো দিন, যেখান থেকে আপনার app connection পায়, আর নিশ্চিত করুন যে সেই proxy-গুলো `X-Forwarded-For`-এ শেষে যোগ করে। production-এ একবার যাচাই করুন: নিজের request-এর key log করে আপনার আসল address-এর সাথে মেলান।
+- `TRUSTED_PROXIES`-এ ঠিক সেই address-গুলো দিন, যেখান থেকে আপনার app connection পায়, আর নিশ্চিত করুন যে সেই proxy-গুলো `X-Forwarded-For`-এ শেষে যোগ করে। production-এ একবার যাচাই করুন: `RUST_LOG=recipe_rate_limiting=debug` দিয়ে চালান, token ছাড়া একটি request পাঠান, আর log করা `client_ip` আপনার আসল address-এর সাথে মেলান। কিছু proxy `ip:port` বা bracket-সহ IPv6 address যোগ করে (Azure Application Gateway করে); সেটি parse হয় না, তাই প্রতিটি user proxy-র bucket-এ পড়ে। port-টি proxy-তে বাদ দিন, অথবা parser বাড়ান।
 - দীর্ঘ সময় চলা process-এ প্রতিটি limiter-এর জন্য `spawn_cleanup` চালু করুন।
 - সংখ্যাগুলো replica প্রতি ধরুন। মোট বাজেট replica-র সংখ্যা দিয়ে ভাগ করুন, অথবা ঠিক ঠিক হতে হলে শেয়ার্ড store ব্যবহার করুন।
 - ক্লায়েন্টদের `retry-after` মানা উচিত। কয়েক সেকেন্ড অপেক্ষার একটি `429` স্বাভাবিক কাজের অংশ, alert করার মতো error নয়; অনেক address থেকে হঠাৎ `429` বেড়ে যাওয়া দেখার মতো।

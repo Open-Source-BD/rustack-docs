@@ -41,11 +41,13 @@ impl TrustedProxyIpKey {
         let mut client = peer;
         let header_lines = req.headers().get_all("x-forwarded-for").iter().rev();
         for line in header_lines {
-            let Ok(line) = line.to_str() else {
-                return Some(peer);
-            };
-            for entry in line.rsplit(',') {
-                let Ok(ip) = entry.trim().parse::<IpAddr>() else {
+            // Split the raw bytes, so a non-UTF-8 byte the client put at the left end
+            // does not spoil the entries our proxies appended.
+            for entry in line.as_bytes().rsplit(|b| *b == b',') {
+                let parsed = std::str::from_utf8(entry)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<IpAddr>().ok());
+                let Some(ip) = parsed else {
                     // A hop we cannot read: do not guess, use the proxy itself.
                     return Some(peer);
                 };
@@ -64,7 +66,12 @@ impl KeyExtractor for TrustedProxyIpKey {
     type Key = IpAddr;
 
     fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, GovernorError> {
-        self.client_ip(req).ok_or(GovernorError::UnableToExtractKey)
+        let ip = self
+            .client_ip(req)
+            .ok_or(GovernorError::UnableToExtractKey)?;
+        // RUST_LOG=recipe_rate_limiting=debug shows which address each request counts as.
+        tracing::debug!(client_ip = %ip, "rate limit key");
+        Ok(ip)
     }
 }
 

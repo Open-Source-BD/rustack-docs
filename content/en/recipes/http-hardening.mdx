@@ -272,7 +272,7 @@ Every line in this function is hardening, so none is highlighted. The next step 
 
 `cors` builds the allowlist. `panic_response` logs the panic and sends none of it. `json_for_bare_errors` is a small response mapper: the timeout layer answers `408` with an empty body and the limit layer answers `413` with plain text, so any `408` or `413` that is not already JSON is rewritten into the envelope. The highlighted lines are the ones that keep detail away from the client or away from other origins. The mapper keeps the status and every header of the original response (the request id, for one), swaps only the body, and leaves a body alone when its type is already `application/json` or any `+json` type such as `application/problem+json`.
 
-```rust title="src/lib.rs" {3,11,22-23,37-46}
+```rust title="src/lib.rs" {3,11,14,25-26,40-49}
 fn cors(cfg: &HttpConfig) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(cfg.cors_origins.clone()))
@@ -284,6 +284,9 @@ fn cors(cfg: &HttpConfig) -> CorsLayer {
             Method::DELETE,
         ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        // Browser JS can read only a few response headers unless they are listed here:
+        // the request id (for bug reports) and how long to wait after a 429.
+        .expose_headers([REQUEST_ID, header::RETRY_AFTER])
         .max_age(Duration::from_secs(3600))
 }
 
@@ -404,7 +407,7 @@ What the order buys:
 
 - `CorsLayer::permissive()` answers `Access-Control-Allow-Origin: *` and allows any method and header, so a script on any site can read responses to requests that carry no credentials. Browsers refuse to combine `*` with credentialed requests, and tower-http panics when it builds a layer that sets `allow_credentials(true)` together with a wildcard origin, methods or headers.
 - `CorsLayer::very_permissive()` is the dangerous one. It copies the request's `Origin` back and sets `Access-Control-Allow-Credentials: true`, which sidesteps that check. Any website a logged-in user visits can then send requests with the user's cookies and read the answers, which hands that user's data to the site.
-- This recipe lists exact origins. An origin is scheme, host and port: `https://app.example.com` does not match `http://app.example.com` or `https://app.example.com:8443`, and there are no wildcard subdomains. A listed origin gets its own value in `Access-Control-Allow-Origin` (and `Vary: origin`); an unlisted origin gets no `Access-Control-Allow-Origin` header, so the browser blocks the read. The server still runs a simple cross-origin request such as a `GET`; the allowlist controls what the page may see. The preflight answer lists the methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) and the request headers (`authorization`, `content-type`) and may be cached for an hour.
+- This recipe lists exact origins. An origin is scheme, host and port: `https://app.example.com` does not match `http://app.example.com` or `https://app.example.com:8443`, and there are no wildcard subdomains. A listed origin gets its own value in `Access-Control-Allow-Origin` (and `Vary: origin`); an unlisted origin gets no `Access-Control-Allow-Origin` header, so the browser blocks the read. The server still runs a simple cross-origin request such as a `GET`; the allowlist controls what the page may see. The preflight answer lists the methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) and the request headers (`authorization`, `content-type`) and may be cached for an hour. Every response except the `OPTIONS` answer carries `Access-Control-Expose-Headers: x-request-id, retry-after`: a browser lets JavaScript read only a few safelisted response headers (such as `content-type`) unless they are listed there, and these two are the ones a front end needs, the id for a bug report and the wait after a `429` from [Rate Limiting](/docs/recipes/rate-limiting).
 - If you use cookies, add `.allow_credentials(true)` to this layer. It is accepted because the origins are an explicit list; it is the explicit list that makes it safe, so never replace the list with a mirrored origin.
 
 **Put the request id in the logs.** The span in layer 3 carries `request_id`, `method` and `path`, and every event logged while the request runs, in your handler or in a library, is recorded inside it. With `LOG_FORMAT=json` the id is a field you can filter on. The span records the path only, never the query string, which can hold tokens or personal data. This is the real log line for a request to `/boom`:
@@ -527,6 +530,8 @@ async fn cors_allows_listed_origin_only() {
         header_str(&res, "access-control-allow-origin"),
         Some(ORIGIN)
     );
+    let exposed = header_str(&res, "access-control-expose-headers").unwrap();
+    assert!(exposed.contains("x-request-id") && exposed.contains("retry-after"));
     db.teardown().await;
 }
 

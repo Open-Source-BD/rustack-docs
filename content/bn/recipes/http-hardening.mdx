@@ -272,7 +272,7 @@ pub fn harden(router: Router, cfg: &HttpConfig) -> Router {
 
 `cors` allowlist বানায়। `panic_response` panic log করে এবং তার কিছুই পাঠায় না। `json_for_bare_errors` একটি ছোট response mapper: timeout layer খালি body দিয়ে `408` দেয় আর limit layer plain text দিয়ে `413` দেয়, তাই JSON নয় এমন যেকোনো `408` বা `413` envelope-এ বদলে দেওয়া হয়। হাইলাইট করা লাইনগুলো ক্লায়েন্টের কাছ থেকে, বা অন্য origin-এর কাছ থেকে, তথ্য দূরে রাখে। mapper মূল response-এর status ও সব header (যেমন request id) রেখে দেয়, শুধু body বদলায়, আর body-র type আগে থেকেই `application/json` বা `application/problem+json`-এর মতো কোনো `+json` type হলে তা ছোঁয় না।
 
-```rust title="src/lib.rs" {3,11,22-23,37-46}
+```rust title="src/lib.rs" {3,11,14,25-26,40-49}
 fn cors(cfg: &HttpConfig) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(cfg.cors_origins.clone()))
@@ -284,6 +284,9 @@ fn cors(cfg: &HttpConfig) -> CorsLayer {
             Method::DELETE,
         ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        // Browser JS can read only a few response headers unless they are listed here:
+        // the request id (for bug reports) and how long to wait after a 429.
+        .expose_headers([REQUEST_ID, header::RETRY_AFTER])
         .max_age(Duration::from_secs(3600))
 }
 
@@ -404,7 +407,7 @@ response goes back up through 10, 9, 8 ... 1
 
 - `CorsLayer::permissive()` উত্তর দেয় `Access-Control-Allow-Origin: *` এবং যেকোনো method ও header অনুমোদন করে, তাই যেকোনো সাইটের script credential ছাড়া পাঠানো request-এর response পড়তে পারে। ব্রাউজার `*`-কে credentialed request-এর সঙ্গে মেলাতে অস্বীকার করে, আর wildcard origin, method বা header-এর সঙ্গে `allow_credentials(true)` দিয়ে layer বানালে tower-http panic করে।
 - `CorsLayer::very_permissive()`-ই বিপজ্জনক। সে request-এর `Origin` হুবহু ফেরত দেয় এবং `Access-Control-Allow-Credentials: true` বসায়, ফলে ওই যাচাই এড়িয়ে যায়। তখন লগইন করা ব্যবহারকারী যে কোনো ওয়েবসাইটে ঢুকলে সেই সাইট ব্যবহারকারীর cookie সহ request পাঠিয়ে উত্তর পড়তে পারে, যার মানে ওই ব্যবহারকারীর ডেটা সাইটটির হাতে চলে যায়।
-- এই রেসিপি সুনির্দিষ্ট origin তালিকাভুক্ত করে। origin মানে scheme, host ও port: `https://app.example.com` মেলে না `http://app.example.com` বা `https://app.example.com:8443`-এর সঙ্গে, আর wildcard subdomain নেই। তালিকার origin নিজের মান পায় `Access-Control-Allow-Origin`-এ (সঙ্গে `Vary: origin`); তালিকার বাইরের origin কোনো `Access-Control-Allow-Origin` header পায় না, তাই ব্রাউজার পড়া আটকে দেয়। `GET`-এর মতো সাধারণ cross-origin request সার্ভার তবুও চালায়; allowlist নিয়ন্ত্রণ করে পাতা কী দেখতে পাবে। preflight-এর উত্তরে method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) ও request header (`authorization`, `content-type`) তালিকাভুক্ত থাকে, এবং তা এক ঘণ্টা cache হতে পারে।
+- এই রেসিপি সুনির্দিষ্ট origin তালিকাভুক্ত করে। origin মানে scheme, host ও port: `https://app.example.com` মেলে না `http://app.example.com` বা `https://app.example.com:8443`-এর সঙ্গে, আর wildcard subdomain নেই। তালিকার origin নিজের মান পায় `Access-Control-Allow-Origin`-এ (সঙ্গে `Vary: origin`); তালিকার বাইরের origin কোনো `Access-Control-Allow-Origin` header পায় না, তাই ব্রাউজার পড়া আটকে দেয়। `GET`-এর মতো সাধারণ cross-origin request সার্ভার তবুও চালায়; allowlist নিয়ন্ত্রণ করে পাতা কী দেখতে পাবে। preflight-এর উত্তরে method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) ও request header (`authorization`, `content-type`) তালিকাভুক্ত থাকে, এবং তা এক ঘণ্টা cache হতে পারে। `OPTIONS`-এর উত্তর ছাড়া প্রতিটি response-এ থাকে `Access-Control-Expose-Headers: x-request-id, retry-after`: সেখানে তালিকাভুক্ত না থাকলে ব্রাউজার JavaScript-কে শুধু কয়েকটি safelisted response header (যেমন `content-type`) পড়তে দেয়, আর front end-এর দরকার ঠিক এই দুটি: bug report-এর জন্য id, আর [রেট লিমিটিং](/docs/recipes/rate-limiting)-এর `429`-এর পরে অপেক্ষার সময়।
 - cookie ব্যবহার করলে এই layer-এ `.allow_credentials(true)` যোগ করুন। এটি গ্রহণযোগ্য কারণ origin-গুলো সুনির্দিষ্ট তালিকা; তালিকাই এটিকে নিরাপদ করে, তাই তালিকার বদলে কখনো mirror করা origin বসাবেন না।
 
 **request id লগে রাখুন।** layer 3-এর span বহন করে `request_id`, `method` ও `path`, এবং request চলার সময় আপনার handler বা কোনো library-তে log হওয়া প্রতিটি event এর ভেতরে রেকর্ড হয়। `LOG_FORMAT=json` দিলে id এমন একটি field, যার ওপর filter করা যায়। span শুধু path রেকর্ড করে, query string কখনো নয়, কারণ তাতে token বা ব্যক্তিগত তথ্য থাকতে পারে। `/boom`-এ একটি request-এর আসল log লাইন:
@@ -527,6 +530,8 @@ async fn cors_allows_listed_origin_only() {
         header_str(&res, "access-control-allow-origin"),
         Some(ORIGIN)
     );
+    let exposed = header_str(&res, "access-control-expose-headers").unwrap();
+    assert!(exposed.contains("x-request-id") && exposed.contains("retry-after"));
     db.teardown().await;
 }
 

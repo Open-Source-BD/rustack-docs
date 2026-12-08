@@ -103,6 +103,8 @@ async fn cors_allows_listed_origin_only() {
         header_str(&res, "access-control-allow-origin"),
         Some(ORIGIN)
     );
+    let exposed = header_str(&res, "access-control-expose-headers").unwrap();
+    assert!(exposed.contains("x-request-id") && exposed.contains("retry-after"));
     db.teardown().await;
 }
 

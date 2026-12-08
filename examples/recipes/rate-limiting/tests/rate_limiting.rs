@@ -205,6 +205,28 @@ fn client_ip_walks_forwarded_for_from_the_right() {
 }
 
 #[test]
+fn non_utf8_bytes_left_of_the_client_are_never_read() {
+    let key = TrustedProxyIpKey {
+        trusted: vec!["10.0.0.0/8".parse().unwrap()],
+    };
+    let with_raw = |raw: &[u8]| {
+        let mut req = request("10.0.0.1", &[]);
+        req.headers_mut().insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(raw).unwrap(),
+        );
+        key.client_ip(&req)
+    };
+    // A client can send obs-text bytes (0x80-0xFF); left of the client they do not matter.
+    assert_eq!(
+        with_raw(b"\xff\xfe, 198.51.100.1"),
+        Some(ip("198.51.100.1"))
+    );
+    // Where a hop should be, they make the key the proxy.
+    assert_eq!(with_raw(b"198.51.100.1, \xff"), Some(ip("10.0.0.1")));
+}
+
+#[test]
 fn no_trusted_proxies_means_peer_only() {
     let key = TrustedProxyIpKey::default();
     let req = request("10.0.0.1", &["198.51.100.1"]);
@@ -287,11 +309,11 @@ async fn bad_tokens_count_against_the_ip() {
 async fn retry_after_is_rounded_up_never_zero() {
     let ctx = setup(RateLimitConfig {
         api: Rate {
-            every: Duration::from_millis(1500),
+            every: Duration::from_millis(1800),
             burst: 1,
         },
         login: Rate {
-            every: Duration::from_millis(300),
+            every: Duration::from_millis(900),
             burst: 1,
         },
         ..RateLimitConfig::default()
@@ -301,12 +323,12 @@ async fn retry_after_is_rounded_up_never_zero() {
     send(&ctx.app, me("203.0.113.7", Some(&alice))).await;
     let res = send(&ctx.app, me("203.0.113.7", Some(&alice))).await;
     assert_429(&res);
-    assert_eq!(retry_after(&res), 2, "1.5 s rounds up to 2");
+    assert_eq!(retry_after(&res), 2, "just under 1.8 s rounds up to 2");
 
     send(&ctx.app, login("203.0.113.7", None)).await;
     let res = send(&ctx.app, login("203.0.113.7", None)).await;
     assert_429(&res);
-    assert_eq!(retry_after(&res), 1, "0.3 s rounds up to 1");
+    assert_eq!(retry_after(&res), 1, "just under 0.9 s rounds up to 1");
     ctx.db.teardown().await;
 }
 
@@ -314,7 +336,7 @@ async fn retry_after_is_rounded_up_never_zero() {
 async fn bucket_refills_after_the_period() {
     let ctx = setup(RateLimitConfig {
         login: Rate {
-            every: Duration::from_millis(300),
+            every: Duration::from_millis(500),
             burst: 2,
         },
         ..RateLimitConfig::default()
@@ -325,7 +347,7 @@ async fn bucket_refills_after_the_period() {
         assert_eq!(res.status, StatusCode::UNAUTHORIZED);
     }
     assert_429(&send(&ctx.app, login("203.0.113.7", None)).await);
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     // One request came back, not the whole burst.
     let res = send(&ctx.app, login("203.0.113.7", None)).await;
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
@@ -406,7 +428,8 @@ async fn limited_responses_keep_cors_and_preflights_are_not_counted() {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list([origin.clone()]))
         .allow_methods([Method::POST])
-        .allow_headers([header::CONTENT_TYPE]);
+        .allow_headers([header::CONTENT_TYPE])
+        .expose_headers([header::RETRY_AFTER]);
     let app = ctx.app.clone().layer(cors);
     let with_origin = |mut req: Request<Body>| {
         req.headers_mut().insert(header::ORIGIN, origin.clone());
@@ -436,5 +459,7 @@ async fn limited_responses_keep_cors_and_preflights_are_not_counted() {
         res.headers["access-control-allow-origin"],
         "https://app.example.com"
     );
+    // Without `expose_headers`, a browser hides `retry-after` from JavaScript.
+    assert_eq!(res.headers["access-control-expose-headers"], "retry-after");
     ctx.db.teardown().await;
 }
