@@ -2,7 +2,7 @@
 
 use std::{fmt, time::Duration};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 
 #[derive(Clone)]
 pub struct MailConfig {
@@ -10,7 +10,8 @@ pub struct MailConfig {
     pub smtp_url: String,
     /// The sender, as `Name <address>` or a bare address.
     pub from: String,
-    /// Covers connecting and every wait for the server's reply.
+    /// The limit for one whole delivery. `Mailer::deliver` enforces it around the send;
+    /// lettre's own timeout covers only the TCP connect.
     pub timeout: Duration,
 }
 
@@ -28,6 +29,9 @@ impl MailConfig {
                 .context("SMTP_TIMEOUT_SECS must be a whole number of seconds")?,
             None => 10,
         };
+        if timeout_secs == 0 {
+            bail!("SMTP_TIMEOUT_SECS must be at least 1");
+        }
         Ok(Self {
             smtp_url: var("SMTP_URL").context("SMTP_URL must be set")?,
             from: var("MAIL_FROM").context("MAIL_FROM must be set")?,

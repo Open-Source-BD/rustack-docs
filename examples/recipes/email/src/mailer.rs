@@ -89,8 +89,8 @@ impl Mailer {
         template: &str,
         ctx: impl Serialize,
     ) -> Result<Message, MailError> {
-        // `Address` accepts only a plain `local@domain`: CR, LF, spaces and `<>` are rejected,
-        // so nothing in `to` can add a header.
+        // `Address` rejects CR, LF and other control characters (it does allow RFC 5322
+        // quoted local parts such as `"a b"@example.test`), so nothing in `to` can add a header.
         let to: Address = to.parse().map_err(|_| MailError::InvalidAddress)?;
 
         let ctx = Value::from(Serde(&ctx));
@@ -117,9 +117,10 @@ impl Mailer {
 
     /// Hand a built message to the SMTP server. Fails within the configured timeout.
     ///
-    /// The transport's own timeout covers connecting and each read once a connection is
-    /// up, but a server that accepts the connection and then never answers can still hold
-    /// a send open. This outer timeout bounds the whole delivery.
+    /// The transport's timeout covers only the TCP connect; the TLS handshake and every
+    /// reply wait have no limit in lettre's async client, so this outer timeout bounds
+    /// the whole delivery. `Timeout` means the outcome is unknown: the message may still
+    /// have been accepted.
     pub async fn deliver(&self, message: Message) -> Result<(), MailError> {
         tokio::time::timeout(self.timeout, self.transport.send(message))
             .await

@@ -115,7 +115,8 @@ async fn inline_route_delivers_before_it_answers() {
     .await;
     assert_eq!(res.status, StatusCode::NO_CONTENT);
 
-    // No polling: the mail is already in Mailpit when the response arrives.
+    // The mail was accepted before the response, but Mailpit may index it a moment later.
+    wait_for_message(&to).await;
     let found = search(&reqwest::Client::new(), &to).await;
     assert_eq!(found.len(), 1);
     ctx.db.teardown().await;
@@ -238,9 +239,9 @@ async fn silent_smtp_server_times_out() {
 
 #[tokio::test]
 async fn smtps_starts_a_tls_handshake() {
-    // The crypto provider and root certificates are compile-time choices; a missing one
-    // panics when the first TLS connection is configured. The silent server never
-    // finishes the handshake, so this ends in the timeout, not in a panic.
+    // With `smtps://` the client opens a TLS connection with the provider and roots chosen
+    // in Cargo.toml. The silent server never answers the handshake, so this ends in the
+    // timeout: it shows a handshake was attempted.
     let (url, _server) = blackhole().await;
     let mailer = Mailer::new(&config(&url.replace("smtp://", "smtps://"), 1)).unwrap();
     let err = mailer
@@ -295,6 +296,15 @@ fn config_reads_the_environment_with_a_default_timeout() {
     .unwrap();
     assert_eq!(cfg.timeout, Duration::from_secs(10));
     assert!(!format!("{cfg:?}").contains("secret"));
+
+    let zero = MailConfig::from_lookup(|k| match k {
+        "SMTP_URL" => Some("smtp://localhost:1025".into()),
+        "MAIL_FROM" => Some("app@example.com".into()),
+        "SMTP_TIMEOUT_SECS" => Some("0".into()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert!(zero.to_string().contains("at least 1"));
 
     let err = MailConfig::from_lookup(|_| None).unwrap_err();
     assert!(err.to_string().contains("SMTP_URL"));

@@ -27,7 +27,7 @@ welcome মেইল, password reset, রসিদ: আগে বা পরে �
 | `POST /welcome/inline` | request-এর ভেতরেই মেইল পাঠায়; SMTP server নিলে `204`, না পারলে `500` |
 | `POST /welcome` | মেইল যাচাই ও render করে, background task থেকে পাঠায়; সঙ্গে সঙ্গে `202` |
 
-যে ঠিকানা সাধারণ `local@domain` নয়, এবং যে নাম খালি, বেশি লম্বা বা control character সহ, দুটোর জন্যই `422`।
+যে ঠিকানা `lettre::Address` প্রত্যাখ্যান করে (এটি CR, LF ও অন্য control character প্রত্যাখ্যান করে, কিন্তু `"a b"@example.test`-এর মতো RFC 5322 quoted local part মেনে নেয়), এবং যে নাম খালি, বেশি লম্বা বা control character সহ, দুটোর জন্যই `422`।
 
 ```bash
 curl -s localhost:3000/welcome -H 'content-type: application/json' \
@@ -55,9 +55,10 @@ thiserror = "2"
 validator = { version = "0.21", features = ["derive"] }
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "aws-lc-rs", "webpki-roots", "builder", "smtp-transport", "pool"] }
 minijinja = { version = "3", features = ["serde"] }
+sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros"] }
 ```
 
-`lettre` message বানায় এবং SMTP বলে। `default-features = false` দিয়ে আপনি যা লাগে তা বেছে নেন: `tokio1-rustls` হলো rustls-এর TLS সহ async transport, `aws-lc-rs` হলো rustls-এর প্রয়োজনীয় cryptography provider, `webpki-roots` হলো যে certificate authority-দের সে বিশ্বাস করে (এই দুটির একটি করে না থাকলে lettre-এর TLS compile-ই হয় না), `builder` হলো `Message` builder, `smtp-transport` হলো SMTP client, আর `pool` পাঠানোর মাঝে connection খোলা রাখে। `minijinja` template render করে; এর `serde` feature যেকোনো `Serialize` মানকে template context হিসেবে দেওয়া যায়। `AppError` ও `AppJson` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে। টেস্টে dev-dependency হিসেবে আছে `reqwest` (Mailpit-এর HTTP API-কে জিজ্ঞেস করতে), `uuid`, এবং `testing` feature সহ `recipes-core`।
+`lettre` message বানায় এবং SMTP বলে। `default-features = false` দিয়ে আপনি যা লাগে তা বেছে নেন: `tokio1-rustls` হলো rustls-এর TLS সহ async transport, `aws-lc-rs` হলো rustls-এর প্রয়োজনীয় cryptography provider, `webpki-roots` হলো যে certificate authority-দের সে বিশ্বাস করে (এই দুটির একটি করে না থাকলে lettre-এর TLS compile-ই হয় না)। `webpki-roots` Mozilla-র CA তালিকা binary-তে বসিয়ে দেয়: OS-এর certificate store পড়া হয় না, private বা corporate CA বিশ্বাস করা হয় না, আর তালিকা বদলায় শুধু rebuild করলে (`rustls-native-certs` বা `rustls-platform-verifier` তার বদলে OS store ব্যবহার করে)। `aws-lc-rs` rustls-এর default provider; বিকল্প `ring`, আর কিছু target-এ `aws-lc-rs`-এর cmake বা C toolchain লাগতে পারে, `builder` হলো `Message` builder, `smtp-transport` হলো SMTP client, আর `pool` পাঠানোর মাঝে connection খোলা রাখে। `minijinja` template render করে; এর `serde` feature যেকোনো `Serialize` মানকে template context হিসেবে দিতে দেয়। `AppError` ও `AppJson` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে। টেস্টে dev-dependency হিসেবে আছে `reqwest` (Mailpit-এর HTTP API-কে জিজ্ঞেস করতে), `uuid`, এবং `testing` feature সহ `recipes-core`।
 
 ## ধাপগুলো \{#steps}
 
@@ -70,12 +71,12 @@ minijinja = { version = "3", features = ["serde"] }
 
 URL-এ SMTP password থাকতে পারে, তাই `Debug` implementation তার জায়গায় `[redacted]` ছাপে; log-এর কোনো `{config:?}` এটি ফাঁস করতে পারে না।
 
-```rust title="src/config.rs" {39-47}
+```rust title="src/config.rs" {32-34,43-51}
 //! Mail settings, read from the environment.
 
 use std::{fmt, time::Duration};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 
 #[derive(Clone)]
 pub struct MailConfig {
@@ -83,7 +84,8 @@ pub struct MailConfig {
     pub smtp_url: String,
     /// The sender, as `Name <address>` or a bare address.
     pub from: String,
-    /// Covers connecting and every wait for the server's reply.
+    /// The limit for one whole delivery. `Mailer::deliver` enforces it around the send;
+    /// lettre's own timeout covers only the TCP connect.
     pub timeout: Duration,
 }
 
@@ -101,6 +103,9 @@ impl MailConfig {
                 .context("SMTP_TIMEOUT_SECS must be a whole number of seconds")?,
             None => 10,
         };
+        if timeout_secs == 0 {
+            bail!("SMTP_TIMEOUT_SECS must be at least 1");
+        }
         Ok(Self {
             smtp_url: var("SMTP_URL").context("SMTP_URL must be set")?,
             from: var("MAIL_FROM").context("MAIL_FROM must be set")?,
@@ -115,10 +120,6 @@ impl fmt::Debug for MailConfig {
         f.debug_struct("MailConfig")
             .field("smtp_url", &"[redacted]")
             .field("from", &self.from)
-            .field("timeout", &self.timeout)
-            .finish()
-    }
-}
 ```
 
 </Step>
@@ -156,7 +157,7 @@ If you did not sign up, you can ignore this email.
 
 `build` তিনটি template render করে একটি `multipart/alternative` message বানায়: mail client HTML অংশ দেখায়, আর যে client তা পারে না (বা যিনি HTML বন্ধ করে রেখেছেন) সে text অংশ দেখায়। `deliver` message-টি SMTP server-কে দেয়, আর `send` হলো দুটো একসঙ্গে। `MailError`-এ প্রতিটি ব্যর্থতার জন্য একটি variant আছে, আর `From<MailError> for AppError` ঠিক করে client কী দেখবে: খারাপ ঠিকানা caller-এর ভুল, তাই তা `422` envelope (`fields.email`, code `invalid_address`) হয়; বাকি সবকিছু আমাদের দায়, তাই তা generic `500` হয় আর আসল error log হয়।
 
-```rust title="src/mailer.rs" {30-31,60,92-94,101-106,118-128}
+```rust title="src/mailer.rs" {30-31,60,92-94,101-106,118-129}
 //! Render a template set into a multipart message and hand it to an SMTP server.
 
 use std::time::Duration;
@@ -248,8 +249,8 @@ impl Mailer {
         template: &str,
         ctx: impl Serialize,
     ) -> Result<Message, MailError> {
-        // `Address` accepts only a plain `local@domain`: CR, LF, spaces and `<>` are rejected,
-        // so nothing in `to` can add a header.
+        // `Address` rejects CR, LF and other control characters (it does allow RFC 5322
+        // quoted local parts such as `"a b"@example.test`), so nothing in `to` can add a header.
         let to: Address = to.parse().map_err(|_| MailError::InvalidAddress)?;
 
         let ctx = Value::from(Serde(&ctx));
@@ -276,9 +277,10 @@ impl Mailer {
 
     /// Hand a built message to the SMTP server. Fails within the configured timeout.
     ///
-    /// The transport's own timeout covers connecting and each read once a connection is
-    /// up, but a server that accepts the connection and then never answers can still hold
-    /// a send open. This outer timeout bounds the whole delivery.
+    /// The transport's timeout covers only the TCP connect; the TLS handshake and every
+    /// reply wait have no limit in lettre's async client, so this outer timeout bounds
+    /// the whole delivery. `Timeout` means the outcome is unknown: the message may still
+    /// have been accepted.
     pub async fn deliver(&self, message: Message) -> Result<(), MailError> {
         tokio::time::timeout(self.timeout, self.transport.send(message))
             .await
@@ -295,7 +297,6 @@ impl Mailer {
     ) -> Result<(), MailError> {
         self.deliver(self.build(to, template, ctx)?).await
     }
-}
 ```
 
 </Step>
@@ -462,11 +463,11 @@ async fn main() -> anyhow::Result<()> {
 
 উপরের কোড ইতিমধ্যেই hardened ভার্সন। প্রথমবার পড়ার সময় এই অংশ এড়িয়ে যেতে পারেন, আর ship করার আগে ফিরে আসুন। প্রতিটি পয়েন্ট বলে কেন এই সিদ্ধান্ত, আর এটি না থাকলে কী ভাঙে।
 
-**প্রতিটি অপেক্ষায় timeout, যেগুলো কখনও শেষ হয় না সেগুলোতেও।** সীমা না থাকলে ধীর SMTP server মেইল পাঠানো প্রতিটি request আটকে রাখে, আর যথেষ্ট সংখ্যক request আপনার connection বা worker task ফুরিয়ে দেয়। transport-এর `.timeout(Some(..))` connection-এর জন্য lettre-এর নিজস্ব সীমা বসায়। `127.0.0.1`-এর port 1 সঙ্গে সঙ্গে "connection refused" দিয়ে ব্যর্থ হয়, তাই তার বিরুদ্ধে টেস্ট (`unreachable_smtp_fails_fast`) খুব কম প্রমাণ করে। যে ব্যর্থতা request আটকে দেয় তা হলো এমন server যা TCP connection নেয় তারপর কিছুই বলে না, যেমন packet চুপচাপ ফেলে দেওয়া firewall বা আটকে যাওয়া relay। `silent_smtp_server_times_out` টেস্ট এমন একটি `TcpListener` চালায় যা accept করে কিন্তু কিছুই লেখে না, এবং শুধু transport-এর timeout থাকলে সেই send শেষ হয়নি: টেস্ট চালানোই আটকে গিয়েছিল। তাই `deliver` পুরো send-কে `tokio::time::timeout`-এ মুড়ে `MailError::Timeout` ফেরত দেয়। timeout কয়েক সেকেন্ডের মধ্যে রাখুন (default 10); যে mail provider-এর বেশি সময় লাগে, সতর্কতা দিতে হবে তার ওপরই।
+**প্রতিটি অপেক্ষায় timeout, যেগুলো কখনও শেষ হয় না সেগুলোতেও।** সীমা না থাকলে ধীর SMTP server মেইল পাঠানো প্রতিটি request আটকে রাখে, আর যথেষ্ট সংখ্যক request আপনার connection বা worker task ফুরিয়ে দেয়। transport-এর `.timeout(Some(..))` শুধু TCP connection খোলার জন্য lettre-এর নিজস্ব সীমা বসায়; TLS handshake ও উত্তরের জন্য প্রতিটি অপেক্ষার ওপর lettre-এর async client-এ কোনো সীমা নেই। `127.0.0.1`-এর port 1 সঙ্গে সঙ্গে "connection refused" দিয়ে ব্যর্থ হয়, তাই তার বিরুদ্ধে টেস্ট (`unreachable_smtp_fails_fast`) খুব কম প্রমাণ করে। যে ব্যর্থতা request আটকে দেয় তা হলো এমন server যা TCP connection নেয় তারপর কিছুই বলে না, যেমন packet চুপচাপ ফেলে দেওয়া firewall বা আটকে যাওয়া relay। `silent_smtp_server_times_out` টেস্ট এমন একটি `TcpListener` চালায় যা accept করে কিন্তু কিছুই লেখে না, এবং শুধু transport-এর timeout থাকলে সেই send শেষ হয়নি: টেস্ট চালানোই আটকে গিয়েছিল। তাই `deliver` পুরো send-কে `tokio::time::timeout`-এ মুড়ে `MailError::Timeout` ফেরত দেয়। `Timeout` মানে ফলাফল অজানা: message-এর body লেখার পরেও timer শেষ হতে পারে, আর server হয়তো তা নিয়ে পৌঁছে দিয়েছে। তাই `Timeout`-এর পর retry করলে একই মেইল দুবার যেতে পারে; retry করা মেইলকে idempotent করুন (যেমন প্রতি মেইলে একটি send-once key) অথবা বিরল duplicate মেনে নিন। আরও: বাদ পড়া send তার connection-কে pool-এ সুস্থ অবস্থায় রেখে যায়, তাই pool সেটি বাদ দেওয়ার সময় পরের send একবার ব্যর্থ হতে পারে। timeout কয়েক সেকেন্ডের মধ্যে রাখুন (default 10); যে mail provider-এর বেশি সময় লাগে, সতর্কতা দিতে হবে তার ওপরই।
 
 **উত্তর SMTP-র ওপর নির্ভর না করলে request-কে SMTP-র জন্য অপেক্ষা করাবেন না।** `POST /welcome` background task থেকে পাঠায়, আর `spawned_send_does_not_wait_for_smtp` টেস্ট দেখায় SMTP server নীরব থাকা অবস্থায়ও সেটি এক সেকেন্ডের কম সময়ে উত্তর দিচ্ছে। দাম হলো `202`-এর অর্থ নিয়ে সততা: মেইল এখনও পাঠানো হয়নি। `tokio::spawn`-এর কোনো স্মৃতি নেই: task চলার সময় deploy, crash বা `SIGTERM` হলে মেইল হারায়, ব্যর্থ send log হয়ে ভুলে যাওয়া হয়, আর কেউ তা আবার চেষ্টা করে না। যে মেইল user আবার চাইতে পারে (resend বোতাম) তার জন্য এটি ঠিক আছে। যা অবশ্যই পৌঁছাতে হবে (একটি রসিদ, user যে password reset-এর অপেক্ষায় আছে) তার জন্য queue-তে একটি row রাখুন এবং retry সহ একটি worker দিয়ে পাঠান; এটি background jobs recipe-এর বিষয়, যা এই section-এ আসবে বলে পরিকল্পিত।
 
-**Header injection।** ইমেইলে line break একটি header শেষ করে দেয়। header-এ বসানো `\r\n` সহ একটি মান প্রেরককে নতুন header শুরু করতে দেয়: `Bcc: someone@else.test` একটি welcome মেইলকে spam relay বানিয়ে দেয়। দুটি স্তর এটি ঠেকায়। প্রাপককে `lettre::Address`-এ parse করা হয়, যা শুধু সাধারণ `local@domain` নেয় (line break নয়, space নয়, `<>` নয়), আর `build` অন্য কিছু ঘটার আগেই `InvalidAddress` দিয়ে ব্যর্থ হয়। নামটি subject-এ যায়, তাই handler তাতে control character প্রত্যাখ্যান করে, আর দ্বিতীয় প্রতিরক্ষা হিসেবে `build` render করা subject-এর প্রতিটি control character-কে space দিয়ে বদলে দেয়। `header_injection_is_rejected` handler যাচাই করে (`422`, আর ঠিকানার জন্য বা `Bcc` লক্ষ্যের জন্য Mailpit-এ কিছুই নেই), এবং `mailer_neutralises_crlf_in_the_subject` খারাপ নাম দিয়ে সরাসরি mailer-কে ডাকে।
+**Header injection।** ইমেইলে line break একটি header শেষ করে দেয়। header-এ বসানো `\r\n` সহ একটি মান প্রেরককে নতুন header শুরু করতে দেয়: `Bcc: someone@else.test` একটি welcome মেইলকে spam relay বানিয়ে দেয়। দুটি স্তর এটি ঠেকায়। প্রাপককে `lettre::Address`-এ parse করা হয়, যা CR, LF ও অন্য control character প্রত্যাখ্যান করে (কিন্তু `"a b"@example.test`-এর মতো RFC 5322 quoted local part মেনে নেয়), ফলে ঠিকানার ভেতর দিয়ে কোনো header যোগ হতে পারে না, আর `build` অন্য কিছু ঘটার আগেই `InvalidAddress` দিয়ে ব্যর্থ হয়। নামটি subject-এ যায়, তাই handler তাতে control character প্রত্যাখ্যান করে, আর দ্বিতীয় প্রতিরক্ষা হিসেবে `build` render করা subject-এর প্রতিটি control character-কে space দিয়ে বদলে দেয়। `header_injection_is_rejected` handler যাচাই করে (`422`, আর ঠিকানার জন্য বা `Bcc` লক্ষ্যের জন্য Mailpit-এ কিছুই নেই), এবং `mailer_neutralises_crlf_in_the_subject` খারাপ নাম দিয়ে সরাসরি mailer-কে ডাকে।
 
 **HTML escape হোক template-এর নামে, স্মৃতির ভরসায় নয়।** environment `.html` template-এ render হওয়া প্রতিটি মান escape করে। এটি না থাকলে `<script>x</script>`-এর মতো একটি নাম আপনার user-এর mail client-এ, বা যে admin tool-এ support কর্মীরা মেইল পড়েন সেখানে markup হয়ে যায়। text অংশ HTML নয়, তাই তা যেমন লেখা তেমনই render হয়। user-এর দেওয়া লেখাকে `|safe` বা `Markup` দিয়ে নিরাপদ চিহ্নিত করবেন না।
 
@@ -490,7 +491,7 @@ async fn main() -> anyhow::Result<()> {
 
 টেস্ট চলে `docker-compose.yml`-এর Mailpit service-এর বিরুদ্ধে। প্রতিটি টেস্ট নিজের প্রাপকের (`<uuid>@example.test`) কাছে পাঠায় এবং Mailpit-এর HTTP API-কে ওই ঠিকানার মেইল জিজ্ঞেস করে (`GET /api/v1/search?query=to:"..."`), পাঁচ সেকেন্ড পর্যন্ত poll করে, তাই সবাই একটি Mailpit ভাগ করে সমান্তরালে চলে। `TestDb` প্রতিটি টেস্টকে `AppState`-এর জন্য নিজের Postgres database দেয়। timeout টেস্টগুলো Mailpit ব্যবহার করে না: একটি এমন port-এ connect করে যা প্রত্যাখ্যান করে, আরেকটি একটি local `TcpListener` চালায় যা accept করে কিন্তু কখনও উত্তর দেয় না।
 
-`tests/email.rs`-এ আছে welcome মেইল (subject `Welcome, Ann!`, Text ও HTML দুটি body-ই), inline route (response আসার সময় মেইল ইতিমধ্যেই Mailpit-এ), HTML অংশে escaping ও text অংশে না হওয়া, ঠিকানা ও নাম দিয়ে header injection (`422`, আর `Bcc` লক্ষ্যে কোনো message নেই), mailer-এর নিজস্ব subject check, কোনো network I/O-র আগেই ব্যর্থ হওয়া অবৈধ ঠিকানা, `Transport` error সহ ৩ সেকেন্ডের মধ্যে ব্যর্থ হওয়া অগম্য server, ৩ সেকেন্ডের মধ্যে `Timeout` দেওয়া নীরব server, TLS handshake শুরু করা একটি `smtps://` URL (crypto provider না থাকলে এখানে panic হয়), নীরব server-এর বিরুদ্ধে এক সেকেন্ডের কমে উত্তর দেওয়া background route, মৃত server-এর জন্য generic body সহ `500` দেওয়া inline route, এবং configuration reader।
+`tests/email.rs`-এ আছে welcome মেইল (subject `Welcome, Ann!`, Text ও HTML দুটি body-ই), inline route (response আসার আগেই মেইল গৃহীত হয়েছে; Mailpit একটু পরে index করে, তাই টেস্ট অল্প poll করে), HTML অংশে escaping ও text অংশে না হওয়া, ঠিকানা ও নাম দিয়ে header injection (`422`, আর `Bcc` লক্ষ্যে কোনো message নেই), mailer-এর নিজস্ব subject check, কোনো network I/O-র আগেই ব্যর্থ হওয়া অবৈধ ঠিকানা, `Transport` error সহ ৩ সেকেন্ডের মধ্যে ব্যর্থ হওয়া অগম্য server, ৩ সেকেন্ডের মধ্যে `Timeout` দেওয়া নীরব server, TLS handshake শুরু করা একটি `smtps://` URL (বেছে নেওয়া crypto provider ও roots দিয়ে handshake শুরু হয়; provider না থাকলে lettre runtime panic নয়, compile error দেয়), নীরব server-এর বিরুদ্ধে এক সেকেন্ডের কমে উত্তর দেওয়া background route, মৃত server-এর জন্য generic body সহ `500` দেওয়া inline route, এবং configuration reader।
 
 ```rust title="tests/email.rs"
 use std::time::{Duration, Instant};
@@ -610,7 +611,8 @@ async fn inline_route_delivers_before_it_answers() {
     .await;
     assert_eq!(res.status, StatusCode::NO_CONTENT);
 
-    // No polling: the mail is already in Mailpit when the response arrives.
+    // The mail was accepted before the response, but Mailpit may index it a moment later.
+    wait_for_message(&to).await;
     let found = search(&reqwest::Client::new(), &to).await;
     assert_eq!(found.len(), 1);
     ctx.db.teardown().await;
@@ -733,9 +735,9 @@ async fn silent_smtp_server_times_out() {
 
 #[tokio::test]
 async fn smtps_starts_a_tls_handshake() {
-    // The crypto provider and root certificates are compile-time choices; a missing one
-    // panics when the first TLS connection is configured. The silent server never
-    // finishes the handshake, so this ends in the timeout, not in a panic.
+    // With `smtps://` the client opens a TLS connection with the provider and roots chosen
+    // in Cargo.toml. The silent server never answers the handshake, so this ends in the
+    // timeout: it shows a handshake was attempted.
     let (url, _server) = blackhole().await;
     let mailer = Mailer::new(&config(&url.replace("smtp://", "smtps://"), 1)).unwrap();
     let err = mailer
@@ -791,6 +793,15 @@ fn config_reads_the_environment_with_a_default_timeout() {
     assert_eq!(cfg.timeout, Duration::from_secs(10));
     assert!(!format!("{cfg:?}").contains("secret"));
 
+    let zero = MailConfig::from_lookup(|k| match k {
+        "SMTP_URL" => Some("smtp://localhost:1025".into()),
+        "MAIL_FROM" => Some("app@example.com".into()),
+        "SMTP_TIMEOUT_SECS" => Some("0".into()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert!(zero.to_string().contains("at least 1"));
+
     let err = MailConfig::from_lookup(|_| None).unwrap_err();
     assert!(err.to_string().contains("SMTP_URL"));
 }
@@ -808,7 +819,7 @@ cargo test -p recipe-email --all-features
 
 - SMTP transport-এ এবং পুরো send-এর ওপর timeout বসান; শুধু বন্ধ port-এর বিরুদ্ধে নয়, accept করে কখনও উত্তর না দেওয়া server-এর বিরুদ্ধেও টেস্ট করুন।
 - উত্তর SMTP-র ওপর নির্ভর না করলে request-কে SMTP-র জন্য অপেক্ষা করাবেন না; background task থেকে পাঠান, আর মনে রাখবেন crash বা deploy-এ `tokio::spawn` হারিয়ে যায়।
-- যা অবশ্যই পৌঁছাতে হবে তা retry সহ queue দিয়ে পাঠান (background jobs recipe)।
+- যা অবশ্যই পৌঁছাতে হবে তা retry সহ queue দিয়ে পাঠান (background jobs recipe), আর `Timeout`-কে "ফলাফল অজানা" ধরুন: retry-তে মেইল দুবার যেতে পারে, তাই তা idempotent করুন বা বিরল duplicate মেনে নিন।
 - header-এ পৌঁছানো প্রতিটি মানে line break প্রত্যাখ্যান করুন, এবং প্রাপককে ঠিকানা হিসেবে parse করুন।
 - স্বয়ংক্রিয় escaping সহ template থেকে HTML render করুন, এবং সবসময় text অংশ রাখুন।
 - `smtps://` (port 465) বা `smtp://host:587?tls=required` ব্যবহার করুন; development ছাড়া কখনও সাধারণ `smtp://` নয়।

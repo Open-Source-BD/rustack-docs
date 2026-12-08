@@ -27,7 +27,7 @@ Two routes with the same input, `{ "email", "name" }`:
 | `POST /welcome/inline` | sends the mail during the request; `204` once the SMTP server has accepted it, `500` if it could not |
 | `POST /welcome` | checks and renders the mail, sends it from a background task; `202` right away |
 
-Both answer `422` for an address that is not a plain `local@domain` and for a name that is empty, too long or contains a control character.
+Both answer `422` for an address `lettre::Address` rejects (it rejects CR, LF and other control characters, but does allow RFC 5322 quoted local parts such as `"a b"@example.test`) and for a name that is empty, too long or contains a control character.
 
 ```bash
 curl -s localhost:3000/welcome -H 'content-type: application/json' \
@@ -55,9 +55,10 @@ thiserror = "2"
 validator = { version = "0.21", features = ["derive"] }
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "aws-lc-rs", "webpki-roots", "builder", "smtp-transport", "pool"] }
 minijinja = { version = "3", features = ["serde"] }
+sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros"] }
 ```
 
-`lettre` builds the message and talks SMTP. With `default-features = false` you pick what you need: `tokio1-rustls` is the async transport with TLS from rustls, `aws-lc-rs` is the cryptography provider rustls requires, `webpki-roots` the certificate authorities it trusts (lettre refuses to compile TLS without one of each), `builder` the `Message` builder, `smtp-transport` the SMTP client and `pool` keeps connections open between sends. `minijinja` renders the templates; its `serde` feature lets you pass any `Serialize` value as the template context. `AppError` and `AppJson` come from the shared `recipes-core` crate in `examples/recipes/core`. The tests add `reqwest` (to ask Mailpit's HTTP API what arrived), `uuid`, and `recipes-core` with its `testing` feature as dev-dependencies.
+`lettre` builds the message and talks SMTP. With `default-features = false` you pick what you need: `tokio1-rustls` is the async transport with TLS from rustls, `aws-lc-rs` is the cryptography provider rustls requires, `webpki-roots` the certificate authorities it trusts (lettre refuses to compile TLS without one of each). `webpki-roots` bakes Mozilla's CA list into the binary: no OS certificate store is read, a private or corporate CA is not trusted, and the list only updates when you rebuild (`rustls-native-certs` or `rustls-platform-verifier` use the OS store instead). `aws-lc-rs` is the default provider of rustls; `ring` is the alternative, and `aws-lc-rs` may need cmake or a C toolchain on some targets, `builder` the `Message` builder, `smtp-transport` the SMTP client and `pool` keeps connections open between sends. `minijinja` renders the templates; its `serde` feature lets you pass any `Serialize` value as the template context. `AppError` and `AppJson` come from the shared `recipes-core` crate in `examples/recipes/core`. The tests add `reqwest` (to ask Mailpit's HTTP API what arrived), `uuid`, and `recipes-core` with its `testing` feature as dev-dependencies.
 
 ## Steps \{#steps}
 
@@ -70,12 +71,12 @@ The code in these steps is the finished, tested crate. Highlighted lines are the
 
 The URL may contain the SMTP password, so the `Debug` implementation prints `[redacted]` in its place; a `{config:?}` in a log line cannot leak it.
 
-```rust title="src/config.rs" {39-47}
+```rust title="src/config.rs" {32-34,43-51}
 //! Mail settings, read from the environment.
 
 use std::{fmt, time::Duration};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 
 #[derive(Clone)]
 pub struct MailConfig {
@@ -83,7 +84,8 @@ pub struct MailConfig {
     pub smtp_url: String,
     /// The sender, as `Name <address>` or a bare address.
     pub from: String,
-    /// Covers connecting and every wait for the server's reply.
+    /// The limit for one whole delivery. `Mailer::deliver` enforces it around the send;
+    /// lettre's own timeout covers only the TCP connect.
     pub timeout: Duration,
 }
 
@@ -101,6 +103,9 @@ impl MailConfig {
                 .context("SMTP_TIMEOUT_SECS must be a whole number of seconds")?,
             None => 10,
         };
+        if timeout_secs == 0 {
+            bail!("SMTP_TIMEOUT_SECS must be at least 1");
+        }
         Ok(Self {
             smtp_url: var("SMTP_URL").context("SMTP_URL must be set")?,
             from: var("MAIL_FROM").context("MAIL_FROM must be set")?,
@@ -115,10 +120,6 @@ impl fmt::Debug for MailConfig {
         f.debug_struct("MailConfig")
             .field("smtp_url", &"[redacted]")
             .field("from", &self.from)
-            .field("timeout", &self.timeout)
-            .finish()
-    }
-}
 ```
 
 </Step>
@@ -156,7 +157,7 @@ If you did not sign up, you can ignore this email.
 
 `build` renders the three templates into a `multipart/alternative` message: a mail client shows the HTML part, and one that cannot (or a person who turned HTML off) shows the text part. `deliver` hands the message to the SMTP server, and `send` is the two together. `MailError` has a variant for each way it can fail, and the `From<MailError> for AppError` implementation decides what the client sees: a bad address is the caller's mistake and becomes the `422` envelope (`fields.email`, code `invalid_address`); everything else is ours and becomes the generic `500`, with the real error logged.
 
-```rust title="src/mailer.rs" {30-31,60,92-94,101-106,118-128}
+```rust title="src/mailer.rs" {30-31,60,92-94,101-106,118-129}
 //! Render a template set into a multipart message and hand it to an SMTP server.
 
 use std::time::Duration;
@@ -248,8 +249,8 @@ impl Mailer {
         template: &str,
         ctx: impl Serialize,
     ) -> Result<Message, MailError> {
-        // `Address` accepts only a plain `local@domain`: CR, LF, spaces and `<>` are rejected,
-        // so nothing in `to` can add a header.
+        // `Address` rejects CR, LF and other control characters (it does allow RFC 5322
+        // quoted local parts such as `"a b"@example.test`), so nothing in `to` can add a header.
         let to: Address = to.parse().map_err(|_| MailError::InvalidAddress)?;
 
         let ctx = Value::from(Serde(&ctx));
@@ -276,9 +277,10 @@ impl Mailer {
 
     /// Hand a built message to the SMTP server. Fails within the configured timeout.
     ///
-    /// The transport's own timeout covers connecting and each read once a connection is
-    /// up, but a server that accepts the connection and then never answers can still hold
-    /// a send open. This outer timeout bounds the whole delivery.
+    /// The transport's timeout covers only the TCP connect; the TLS handshake and every
+    /// reply wait have no limit in lettre's async client, so this outer timeout bounds
+    /// the whole delivery. `Timeout` means the outcome is unknown: the message may still
+    /// have been accepted.
     pub async fn deliver(&self, message: Message) -> Result<(), MailError> {
         tokio::time::timeout(self.timeout, self.transport.send(message))
             .await
@@ -295,7 +297,6 @@ impl Mailer {
     ) -> Result<(), MailError> {
         self.deliver(self.build(to, template, ctx)?).await
     }
-}
 ```
 
 </Step>
@@ -462,11 +463,11 @@ async fn main() -> anyhow::Result<()> {
 
 The code above is already the hardened version. You can skim this section on a first read and come back before you ship. Each item says why the choice was made and what breaks without it.
 
-**A timeout on every wait, including the ones that never end.** Without a limit, a slow SMTP server holds every request that sends mail, and enough of them use up your connections or worker tasks. `.timeout(Some(..))` on the transport sets lettre's own limit for the connection. Port 1 on `127.0.0.1` fails at once with "connection refused", so a test against it (`unreachable_smtp_fails_fast`) proves little. The failure that hangs requests is a server that accepts the TCP connection and then says nothing, such as a firewall that silently drops packets or a hung relay. The test `silent_smtp_server_times_out` starts a `TcpListener` that accepts and never writes, and with only the transport's timeout in place that send did not end: the test run hung. So `deliver` also wraps the whole send in `tokio::time::timeout` and returns `MailError::Timeout`. Keep the timeout in the seconds (the default is 10); a mail provider that needs longer is the one to alert on.
+**A timeout on every wait, including the ones that never end.** Without a limit, a slow SMTP server holds every request that sends mail, and enough of them use up your connections or worker tasks. `.timeout(Some(..))` on the transport sets lettre's own limit for opening the TCP connection only; the TLS handshake and every wait for a reply have no limit in lettre's async client. Port 1 on `127.0.0.1` fails at once with "connection refused", so a test against it (`unreachable_smtp_fails_fast`) proves little. The failure that hangs requests is a server that accepts the TCP connection and then says nothing, such as a firewall that silently drops packets or a hung relay. The test `silent_smtp_server_times_out` starts a `TcpListener` that accepts and never writes, and with only the transport's timeout in place that send did not end: the test run hung. So `deliver` also wraps the whole send in `tokio::time::timeout` and returns `MailError::Timeout`. `Timeout` means the outcome is unknown: the timer can fire after the message body was written, and the server may still have accepted and delivered it. Retrying after a `Timeout` can therefore send a duplicate, so make retried mails idempotent (for example a send-once key per mail) or accept rare duplicates. Also, the dropped send leaves its connection in the pool looking healthy, so the next send may fail once while the pool discards it. Keep the timeout in the seconds (the default is 10); a mail provider that needs longer is the one to alert on.
 
 **Never let a request wait on SMTP if the answer does not depend on it.** `POST /welcome` sends from a background task, and the test `spawned_send_does_not_wait_for_smtp` shows it answering in under a second while the SMTP server is silent. The price is honesty about what `202` means: the mail is not sent yet. `tokio::spawn` has no memory: a deploy, a crash or a `SIGTERM` while the task runs loses the mail, a failed send is logged and forgotten, and nothing retries it. That is fine for a mail the user can ask for again (a resend button). For anything that must arrive (a receipt, a password reset the user is waiting for) put a row in a queue and have a worker send it with retries; that is the subject of the background jobs recipe, planned for this section.
 
-**Header injection.** In an email, a line break ends a header. A value with `\r\n` in it, placed into a header, lets the sender start a new one: `Bcc: someone@else.test` turns a welcome mail into a spam relay. Two layers stop it. The recipient is parsed into `lettre::Address`, which accepts only a plain `local@domain` (no line breaks, no spaces, no `<>`), and `build` fails with `InvalidAddress` before anything else happens. The name goes to the subject, so the handler rejects control characters in it, and `build` replaces any control character in the rendered subject with a space as a second line of defence. `header_injection_is_rejected` checks the handler (`422`, nothing in Mailpit for the address or for the `Bcc` target), and `mailer_neutralises_crlf_in_the_subject` calls the mailer directly with a bad name.
+**Header injection.** In an email, a line break ends a header. A value with `\r\n` in it, placed into a header, lets the sender start a new one: `Bcc: someone@else.test` turns a welcome mail into a spam relay. Two layers stop it. The recipient is parsed into `lettre::Address`, which rejects CR, LF and other control characters (it does allow RFC 5322 quoted local parts such as `"a b"@example.test`), so nothing in the address can add a header, and `build` fails with `InvalidAddress` before anything else happens. The name goes to the subject, so the handler rejects control characters in it, and `build` replaces any control character in the rendered subject with a space as a second line of defence. `header_injection_is_rejected` checks the handler (`422`, nothing in Mailpit for the address or for the `Bcc` target), and `mailer_neutralises_crlf_in_the_subject` calls the mailer directly with a bad name.
 
 **Escape HTML by template name, not by memory.** The environment escapes every value rendered in a `.html` template. Without it a name such as `<script>x</script>` is markup in your user's mail client, or in the admin tool where support staff read the mail. The text part is not HTML, so it is rendered as written. Do not mark user-supplied text as safe with `|safe` or `Markup`.
 
@@ -490,7 +491,7 @@ Sending from your own domain without all three is how welcome mails end up in th
 
 The tests run against the Mailpit service from `docker-compose.yml`. Each one sends to its own recipient (`<uuid>@example.test`) and asks Mailpit's HTTP API for messages to that address (`GET /api/v1/search?query=to:"..."`), polling for up to five seconds, so they share one Mailpit and run in parallel. `TestDb` gives each test its own Postgres database for the `AppState`. The timeout tests use no Mailpit: one connects to a port that refuses, and one starts a local `TcpListener` that accepts and never answers.
 
-`tests/email.rs` covers the welcome mail (subject `Welcome, Ann!`, both a Text and an HTML body), the inline route (the mail is already in Mailpit when the response arrives), HTML escaping in the HTML part and not in the text part, header injection through the address and through the name (`422`, and no message to the `Bcc` target), the mailer's own subject check, an invalid address failing before any network I/O, an unreachable server failing within 3 seconds with a `Transport` error, a silent server giving `Timeout` within 3 seconds, an `smtps://` URL starting a TLS handshake (a missing crypto provider panics here), the background route answering in under a second against a silent server, the inline route answering `500` with the generic body for a dead server, and the configuration reader.
+`tests/email.rs` covers the welcome mail (subject `Welcome, Ann!`, both a Text and an HTML body), the inline route (the mail was accepted before the response arrives; the test polls Mailpit briefly because it indexes a moment later), HTML escaping in the HTML part and not in the text part, header injection through the address and through the name (`422`, and no message to the `Bcc` target), the mailer's own subject check, an invalid address failing before any network I/O, an unreachable server failing within 3 seconds with a `Transport` error, a silent server giving `Timeout` within 3 seconds, an `smtps://` URL starting a TLS handshake (a handshake is attempted with the chosen crypto provider and roots; lettre turns a missing provider into a compile error, not a runtime panic), the background route answering in under a second against a silent server, the inline route answering `500` with the generic body for a dead server, and the configuration reader.
 
 ```rust title="tests/email.rs"
 use std::time::{Duration, Instant};
@@ -610,7 +611,8 @@ async fn inline_route_delivers_before_it_answers() {
     .await;
     assert_eq!(res.status, StatusCode::NO_CONTENT);
 
-    // No polling: the mail is already in Mailpit when the response arrives.
+    // The mail was accepted before the response, but Mailpit may index it a moment later.
+    wait_for_message(&to).await;
     let found = search(&reqwest::Client::new(), &to).await;
     assert_eq!(found.len(), 1);
     ctx.db.teardown().await;
@@ -733,9 +735,9 @@ async fn silent_smtp_server_times_out() {
 
 #[tokio::test]
 async fn smtps_starts_a_tls_handshake() {
-    // The crypto provider and root certificates are compile-time choices; a missing one
-    // panics when the first TLS connection is configured. The silent server never
-    // finishes the handshake, so this ends in the timeout, not in a panic.
+    // With `smtps://` the client opens a TLS connection with the provider and roots chosen
+    // in Cargo.toml. The silent server never answers the handshake, so this ends in the
+    // timeout: it shows a handshake was attempted.
     let (url, _server) = blackhole().await;
     let mailer = Mailer::new(&config(&url.replace("smtp://", "smtps://"), 1)).unwrap();
     let err = mailer
@@ -791,6 +793,15 @@ fn config_reads_the_environment_with_a_default_timeout() {
     assert_eq!(cfg.timeout, Duration::from_secs(10));
     assert!(!format!("{cfg:?}").contains("secret"));
 
+    let zero = MailConfig::from_lookup(|k| match k {
+        "SMTP_URL" => Some("smtp://localhost:1025".into()),
+        "MAIL_FROM" => Some("app@example.com".into()),
+        "SMTP_TIMEOUT_SECS" => Some("0".into()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert!(zero.to_string().contains("at least 1"));
+
     let err = MailConfig::from_lookup(|_| None).unwrap_err();
     assert!(err.to_string().contains("SMTP_URL"));
 }
@@ -808,7 +819,7 @@ cargo test -p recipe-email --all-features
 
 - Set a timeout on the SMTP transport and on the whole send; test it against a server that accepts and never answers, not only against a closed port.
 - Do not make a request wait for SMTP unless the answer depends on it; send from a background task, and remember that `tokio::spawn` is lost on a crash or deploy.
-- Send what must arrive through a queue with retries (the background jobs recipe).
+- Send what must arrive through a queue with retries (the background jobs recipe), and treat `Timeout` as "outcome unknown": retries can duplicate a mail, so make them idempotent or accept rare duplicates.
 - Reject line breaks in every value that reaches a header, and parse recipients as addresses.
 - Render HTML from templates with automatic escaping, and always include a text part.
 - Use `smtps://` (port 465) or `smtp://host:587?tls=required`; never plain `smtp://` outside development.
