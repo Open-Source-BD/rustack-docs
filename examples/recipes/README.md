@@ -23,7 +23,7 @@ Tested Rust examples for the Recipes section of the docs. Each recipe is a crate
 cd examples/recipes
 cp .env.example .env
 docker compose up -d --wait && docker compose wait s3-init   # services healthy, bucket created
-cargo test --workspace
+cargo test --workspace --all-features --locked
 docker compose down -v        # stop and wipe data
 ```
 
@@ -41,12 +41,7 @@ Why SeaweedFS and not MinIO: the official MinIO images are no longer published, 
 
 The default Postgres port is 55433 so it does not collide with a local Postgres on 5433 or 5432. To change it, run `POSTGRES_PORT=5434 docker compose up -d --wait && docker compose wait s3-init` and update `DATABASE_URL`.
 
-## Dependency spike (Task 1)
+## Notes on dependencies
 
-A throwaway crate compiled and ran against the services, then was deleted.
-
-- `sea-orm` 2.0.4, `apalis-postgres` 1.2.0 and `sqlx` 0.9.1 resolve to one `sqlx`. `cargo tree -d` shows no duplicate `sqlx` or `axum`. So the jobs recipe can use SeaORM's pool: `db.get_postgres_connection_pool().clone()` gives the `PgPool` (`apalis_postgres::PgPool` is the same type), then `PostgresStorage::setup(&pool).await?` and `PostgresStorage::<Args>::new(&pool)`.
-- `tower_governor` 0.8.0 works with axum 0.8.9: `GovernorLayer::new(Arc<GovernorConfig>)` compiles on a `Router`.
-- `apalis-postgres` creates its tables in the `apalis` schema (`apalis.jobs`, `apalis.workers`) via `PostgresStorage::setup`.
-
-No fallback is needed (no separate `PgPool` for the jobs recipe).
+- `sea-orm`, `apalis-postgres` and the workspace `sqlx` resolve to a single `sqlx` (`cargo tree -d -i sqlx` shows no duplicate). That is why the background-jobs and scheduled-tasks recipes can run sqlx on SeaORM's own pool: `db.get_postgres_connection_pool()`.
+- `apalis-postgres` keeps its tables in the `apalis` schema (`apalis.jobs`, `apalis.workers`), created by `PostgresStorage::setup`.

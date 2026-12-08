@@ -37,7 +37,7 @@ from a real project in this repository that compiles and passes its tests.
 
 | | |
 | --- | --- |
-| **27 pages, English and Bangla** | Getting started, Rust essentials, Axum, SeaORM, PostgreSQL, production and reference, each tagged beginner, intermediate or advanced. |
+| **38 pages, English and Bangla** | Getting started, Rust essentials, Axum, SeaORM, PostgreSQL, recipes, production and reference, each tagged beginner, intermediate or advanced. |
 | **A step-by-step tutorial** | Build a blog API (users, posts, tags, JWT auth, tests). The finished code is in [`examples/blog-api`](examples/blog-api). |
 | **Recipes** | Ten tested solutions for common backend jobs: validation, pagination, HTTP hardening, health checks, authorization, file uploads, email, scheduled tasks, rate limiting and background jobs. The code is in [`examples/recipes`](examples/recipes). |
 | **Query playground** | Real PostgreSQL running in your browser. 25 examples, each with the SQL and the matching SeaORM code. Nothing to install. |
