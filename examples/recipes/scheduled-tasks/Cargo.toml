@@ -12,6 +12,7 @@ sea-orm.workspace = true
 sea-orm-migration.workspace = true
 tokio-cron-scheduler.workspace = true
 croner.workspace = true
+sqlx = { workspace = true, features = ["chrono"] }
 chrono.workspace = true
 async-trait.workspace = true
 tracing.workspace = true

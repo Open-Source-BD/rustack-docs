@@ -9,6 +9,7 @@ use croner::{
 };
 use recipes_core::AppError;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, Statement};
+use sqlx::PgConnection;
 
 use crate::lock::run_exclusive;
 
@@ -43,9 +44,17 @@ pub fn current_tick(schedule: &Cron, now: DateTime<Utc>) -> anyhow::Result<DateT
     Ok(schedule.find_previous_occurrence(&now.trunc_subsecs(0), true)?)
 }
 
+/// The claim, one statement: it returns a row only if the stored tick was older, so two
+/// replicas claiming at once cannot both win. Shared by both flavours below.
+const CLAIM_SQL: &str = "INSERT INTO scheduled_runs (job, last_tick) VALUES ($1, $2)
+     ON CONFLICT (job) DO UPDATE SET last_tick = excluded.last_tick
+     WHERE scheduled_runs.last_tick < excluded.last_tick
+     RETURNING job";
+
 /// Record `tick` as run for `job`. `false` if this tick (or a later one) is already recorded.
-/// One statement, so two replicas claiming at once cannot both win. Pass a transaction to
-/// make the claim commit (or roll back) together with other writes, such as an enqueue.
+/// SeaORM flavour: on the pool it commits at once; on a SeaORM transaction it commits with
+/// that transaction's other SeaORM writes. It cannot share a transaction with apalis's
+/// `push_tasks`, which needs a sqlx connection: use `claim_tick_in` for that.
 pub async fn claim_tick<C: ConnectionTrait>(
     db: &C,
     job: &str,
@@ -54,12 +63,25 @@ pub async fn claim_tick<C: ConnectionTrait>(
     let claimed = db
         .query_one_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
-            "INSERT INTO scheduled_runs (job, last_tick) VALUES ($1, $2)
-             ON CONFLICT (job) DO UPDATE SET last_tick = excluded.last_tick
-             WHERE scheduled_runs.last_tick < excluded.last_tick
-             RETURNING job",
+            CLAIM_SQL,
             [job.into(), tick.into()],
         ))
+        .await?;
+    Ok(claimed.is_some())
+}
+
+/// The same claim on a sqlx connection, typically a transaction from
+/// `db.get_postgres_connection_pool().begin()`, so it commits or rolls back together with
+/// jobs pushed through that transaction.
+pub async fn claim_tick_in(
+    conn: &mut PgConnection,
+    job: &str,
+    tick: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let claimed = sqlx::query(CLAIM_SQL)
+        .bind(job)
+        .bind(tick)
+        .fetch_optional(conn)
         .await?;
     Ok(claimed.is_some())
 }

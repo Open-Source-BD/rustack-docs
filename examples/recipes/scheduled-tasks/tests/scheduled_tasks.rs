@@ -9,8 +9,8 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use recipe_scheduled_tasks::{
-    TickOutcome, build_scheduler, current_tick, migrate, parse_schedule, purge_expired_sessions,
-    purge_tick, run_exclusive, run_once_per_tick,
+    TickOutcome, build_scheduler, claim_tick, claim_tick_in, current_tick, migrate, parse_schedule,
+    purge_expired_sessions, purge_tick, run_exclusive, run_once_per_tick,
 };
 use recipes_core::{AppError, testing::TestDb};
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement, TransactionTrait};
@@ -401,5 +401,53 @@ async fn startup_run_catches_up_a_missed_tick() {
         .unwrap();
     let caught_up = purge_tick(&db.db, &daily).await.unwrap();
     assert!(matches!(caught_up, TickOutcome::Ran(1)));
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn claim_commits_or_rolls_back_with_the_enqueue() {
+    let db = setup().await;
+    // A stand-in for `apalis.jobs`: any write that must commit together with the claim.
+    db.db
+        .execute_unprepared("CREATE TABLE queued (tick timestamptz NOT NULL)")
+        .await
+        .unwrap();
+    let pool = db.db.get_postgres_connection_pool();
+    let tick = Utc.with_ymd_and_hms(2026, 12, 8, 3, 0, 0).unwrap();
+    let queued = || async {
+        let row: (i64,) = sqlx::query_as("SELECT count(*) FROM queued")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        row.0
+    };
+
+    // Crash before the commit: the claim and the job roll back together.
+    let mut tx = pool.begin().await.unwrap();
+    assert!(claim_tick_in(&mut tx, "digest", tick).await.unwrap());
+    sqlx::query("INSERT INTO queued (tick) VALUES ($1)")
+        .bind(tick)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(queued().await, 0);
+
+    // So the tick can be claimed again, and this time both commit.
+    let mut tx = pool.begin().await.unwrap();
+    assert!(claim_tick_in(&mut tx, "digest", tick).await.unwrap());
+    sqlx::query("INSERT INTO queued (tick) VALUES ($1)")
+        .bind(tick)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(queued().await, 1);
+
+    // Committed: no replica can claim it again, through either flavour.
+    let mut tx = pool.begin().await.unwrap();
+    assert!(!claim_tick_in(&mut tx, "digest", tick).await.unwrap());
+    tx.rollback().await.unwrap();
+    assert!(!claim_tick(&db.db, "digest", tick).await.unwrap());
     db.teardown().await;
 }

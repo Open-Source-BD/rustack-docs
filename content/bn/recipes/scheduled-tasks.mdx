@@ -43,12 +43,13 @@ sea-orm-migration = { version = "2", features = ["runtime-tokio-rustls", "sqlx-p
 tokio-cron-scheduler = "0.15"
 croner = "3"
 chrono = { version = "0.4", features = ["serde"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "chrono"] }
 async-trait = "0.1"
 tracing = "0.1"
 anyhow = "1"
 ```
 
-`tokio-cron-scheduler` (0.15) আপনার Tokio runtime-এর ভেতরে cron schedule ধরে async function চালায়। এটি cron expression parse করে `croner` (3) দিয়ে, যা এই recipe সরাসরিও ব্যবহার করে, কোনো চালানো কোন tick-এর তা বের করতে। `chrono` সময় সামলায়, আর সেগুলো query parameter হিসেবে পাঠাতে SeaORM-এর `with-chrono` feature লাগে। `AppError` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে, আর টেস্টগুলো dev-dependency হিসেবে `testing` feature সহ `recipes-core` যোগ করে।
+`tokio-cron-scheduler` (0.15) আপনার Tokio runtime-এর ভেতরে cron schedule ধরে async function চালায়। এটি cron expression parse করে `croner` (3) দিয়ে, যা এই recipe সরাসরিও ব্যবহার করে, কোনো চালানো কোন tick-এর তা বের করতে। `chrono` সময় সামলায়, আর সেগুলো query parameter হিসেবে পাঠাতে SeaORM-এর `with-chrono` feature লাগে। `sqlx` (0.9, SeaORM 2 যে version ব্যবহার করে, তাই pool type একটিই) শুধু `claim_tick_in`-এর জন্য, সেই claim যাকে একটি apalis enqueue-এর সাথে transaction ভাগ করতে হয় (Production-ready করুন-এর শেষে দেখুন)। `AppError` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে, আর টেস্টগুলো dev-dependency হিসেবে `testing` feature সহ `recipes-core` যোগ করে।
 
 ## ধাপগুলো \{#steps}
 
@@ -246,9 +247,9 @@ where
 
 lock দুটি চালানোকে একসাথে চলতে দেয় না, কিন্তু একটি tick একবার চালাতে সেটা যথেষ্ট নয়। replica-গুলোর scheduler ঠিক একই মুহূর্তে চলে না, আর মোছার কিছু না পাওয়া একটি purge কয়েক millisecond নেয়। replica A, replica B চলার আগেই শেষ করে ফেলতে পারে; তখন B lock খালি পায় এবং একই tick আবার চালায়।
 
-তাই প্রতিটি চালানো তার tick *claim*-ও করে। `current_tick` বের করে একটি চালানো কোন tick-এর: cron expression-এর সাথে মেলা সর্বশেষ সময়, এখন বা তার আগে। `claim_tick` সেই tick `scheduled_runs`-এ রাখে একটি `INSERT ... ON CONFLICT DO UPDATE ... WHERE last_tick < new tick` দিয়ে, যা row ফেরায় শুধু তখন, যখন রাখা tick পুরনো ছিল। একই tick একসাথে claim করা দুটি replica দুজনেই row পেতে পারে না: দ্বিতীয়টি প্রথমটির row lock-এর অপেক্ষা করে, তারপর তার `WHERE` মিথ্যা হয়। `run_once_per_tick` দুটোকে মেলায়: lock নেয়, tick claim করে, আর তারপরই job চালায়। `TickOutcome` বলে কী হলো, যাতে log "অন্য replica এটা চালাচ্ছে" আর "এটা আগেই চলেছে" আলাদা করতে পারে।
+তাই প্রতিটি চালানো তার tick *claim*-ও করে। `current_tick` বের করে একটি চালানো কোন tick-এর: cron expression-এর সাথে মেলা সর্বশেষ সময়, এখন বা তার আগে। `claim_tick` সেই tick `scheduled_runs`-এ রাখে একটি `INSERT ... ON CONFLICT DO UPDATE ... WHERE last_tick < new tick` দিয়ে, যা row ফেরায় শুধু তখন, যখন রাখা tick পুরনো ছিল। একই tick একসাথে claim করা দুটি replica দুজনেই row পেতে পারে না: দ্বিতীয়টি প্রথমটির row lock-এর অপেক্ষা করে, তারপর তার `WHERE` মিথ্যা হয়। `run_once_per_tick` দুটোকে মেলায়: lock নেয়, tick claim করে, আর তারপরই job চালায়। `TickOutcome` বলে কী হলো, যাতে log "অন্য replica এটা চালাচ্ছে" আর "এটা আগেই চলেছে" আলাদা করতে পারে। claim-এর SQL একটি constant, যার দুজন caller: `claim_tick` এটি SeaORM দিয়ে চালায়, আর `claim_tick_in` চালায় একটি sqlx connection-এ, Production-ready করুন-এর শেষের ঘটনার জন্য।
 
-```rust title="src/tick.rs" {41-43}
+```rust title="src/tick.rs" {42-44,72-87}
 //! Once per tick: each replica's scheduler fires; only the first to claim the tick runs it.
 
 use std::future::Future;
@@ -260,6 +261,7 @@ use croner::{
 };
 use recipes_core::AppError;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, Statement};
+use sqlx::PgConnection;
 
 use crate::lock::run_exclusive;
 
@@ -294,9 +296,17 @@ pub fn current_tick(schedule: &Cron, now: DateTime<Utc>) -> anyhow::Result<DateT
     Ok(schedule.find_previous_occurrence(&now.trunc_subsecs(0), true)?)
 }
 
+/// The claim, one statement: it returns a row only if the stored tick was older, so two
+/// replicas claiming at once cannot both win. Shared by both flavours below.
+const CLAIM_SQL: &str = "INSERT INTO scheduled_runs (job, last_tick) VALUES ($1, $2)
+     ON CONFLICT (job) DO UPDATE SET last_tick = excluded.last_tick
+     WHERE scheduled_runs.last_tick < excluded.last_tick
+     RETURNING job";
+
 /// Record `tick` as run for `job`. `false` if this tick (or a later one) is already recorded.
-/// One statement, so two replicas claiming at once cannot both win. Pass a transaction to
-/// make the claim commit (or roll back) together with other writes, such as an enqueue.
+/// SeaORM flavour: on the pool it commits at once; on a SeaORM transaction it commits with
+/// that transaction's other SeaORM writes. It cannot share a transaction with apalis's
+/// `push_tasks`, which needs a sqlx connection: use `claim_tick_in` for that.
 pub async fn claim_tick<C: ConnectionTrait>(
     db: &C,
     job: &str,
@@ -305,12 +315,25 @@ pub async fn claim_tick<C: ConnectionTrait>(
     let claimed = db
         .query_one_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
-            "INSERT INTO scheduled_runs (job, last_tick) VALUES ($1, $2)
-             ON CONFLICT (job) DO UPDATE SET last_tick = excluded.last_tick
-             WHERE scheduled_runs.last_tick < excluded.last_tick
-             RETURNING job",
+            CLAIM_SQL,
             [job.into(), tick.into()],
         ))
+        .await?;
+    Ok(claimed.is_some())
+}
+
+/// The same claim on a sqlx connection, typically a transaction from
+/// `db.get_postgres_connection_pool().begin()`, so it commits or rolls back together with
+/// jobs pushed through that transaction.
+pub async fn claim_tick_in(
+    conn: &mut PgConnection,
+    job: &str,
+    tick: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let claimed = sqlx::query(CLAIM_SQL)
+        .bind(job)
+        .bind(tick)
+        .fetch_optional(conn)
         .await?;
     Ok(claimed.is_some())
 }
@@ -441,7 +464,9 @@ use sea_orm_migration::MigratorTrait;
 pub use lock::run_exclusive;
 pub use purge::{BATCH_SIZE, GRACE, purge_expired_sessions};
 pub use scheduler::{DEFAULT_CRON, PURGE_JOB, PURGE_LOCK_KEY, build_scheduler, purge_tick};
-pub use tick::{TickOutcome, claim_tick, current_tick, parse_schedule, run_once_per_tick};
+pub use tick::{
+    TickOutcome, claim_tick, claim_tick_in, current_tick, parse_schedule, run_once_per_tick,
+};
 
 pub async fn migrate(db: &DatabaseConnection) -> anyhow::Result<()> {
     migration::Migrator::up(db, None).await?;
@@ -542,13 +567,13 @@ WHERE job = 'purge_expired_sessions' AND last_tick < now() - interval '25 hours'
 
 **shutdown।** `shutdown()` একটি flag বসায়, আর scheduler-এর loop তার পরের যাচাইয়ে থামে, তাই প্রায় 500 ms-এর মধ্যে আরও একটি tick তবু চলতে পারে (আর কোনো চালানো হচ্ছে না, তা যাচাইয়ের আগে `scheduler_fires` 700 ms অপেক্ষা করে)। চলমান চালানোর জন্য এটি অপেক্ষা করে না। এরপর process বের হলে চালানোটি যেখানে ছিল সেখানেই থামে। এই purge-এর জন্য তা ক্ষতিহীন: শেষ হওয়া batch মোছাই থাকে, lock connection-এর সাথে চলে যায়, আর পরের tick বাকিটা মোছে। আপনার app-এর shutdown-এর শুরুতেই, server থামানোর পাশে, `shutdown()` ডাকুন, যেমন [হেলথ চেক ও শাটডাউন](/docs/recipes/health-shutdown)-এ।
 
-**কখন কাজটা background job-এ সরাবেন।** ভারী বা ভঙ্গুর কাজের জন্য scheduled tick ভালো জায়গা নয়। এতে retry নেই, ব্যর্থতা পরের tick-এর অপেক্ষা করে, একটি লম্বা চালানো পরের প্রতিটি tick আটকে দেয়, আর কাজ চলে আপনার API process-এর ভেতরে। কাজটা একটি দ্রুত SQL statement-এর বেশি হলেই tick-কে শুধু ঠিক করতে দিন কী করতে হবে, আর সেটা enqueue করতে দিন: প্রতিটি digest ইমেইল, প্রতিটি report, প্রতিটি customer-এর জন্য একটি করে job। [ব্যাকগ্রাউন্ড জব](/docs/recipes/background-jobs)-এর worker-রা তখন প্রতিটি job backoff সহ retry করে, সেগুলো সমান্তরালে চালায়, আর restart পেরিয়ে টিকে থাকে। এর জন্য claim আর enqueue একসাথে commit হতে হবে: একটি transaction খুলুন, সেটি দিয়ে `claim_tick` ডাকুন (এটি যেকোনো connection নেয়, transaction-ও), একই transaction দিয়ে job push করুন, যেমন [ব্যাকগ্রাউন্ড জব](/docs/recipes/background-jobs) request-এর transaction-এ `push_tasks` দিয়ে করে, তারপর commit করুন। commit-এর আগে crash হলে দুটোই rollback হয়, tick claim ছাড়াই থাকে, আর একই tick-এর জন্য পরে চলা কোনো replica, বা startup-এর পুষিয়ে নেওয়া, সেটি আবার claim করে। commit-এর পরে crash হলে job queue-তে থেকে যায়, আর worker-রা সেগুলো শেষ করে। job অন্তত একবার পৌঁছায়, তাই সেগুলোকে idempotent বানান, যেমন সেই recipe ব্যাখ্যা করে।
+**কখন কাজটা background job-এ সরাবেন।** ভারী বা ভঙ্গুর কাজের জন্য scheduled tick ভালো জায়গা নয়। এতে retry নেই, ব্যর্থতা পরের tick-এর অপেক্ষা করে, একটি লম্বা চালানো পরের প্রতিটি tick আটকে দেয়, আর কাজ চলে আপনার API process-এর ভেতরে। কাজটা একটি দ্রুত SQL statement-এর বেশি হলেই tick-কে শুধু ঠিক করতে দিন কী করতে হবে, আর সেটা enqueue করতে দিন: প্রতিটি digest ইমেইল, প্রতিটি report, প্রতিটি customer-এর জন্য একটি করে job। [ব্যাকগ্রাউন্ড জব](/docs/recipes/background-jobs)-এর worker-রা তখন প্রতিটি job backoff সহ retry করে, সেগুলো সমান্তরালে চালায়, আর restart পেরিয়ে টিকে থাকে। এর জন্য claim আর enqueue একসাথে commit হতে হবে, একটি sqlx transaction-এ। apalis-এর `push_tasks` লেখে একটি sqlx connection দিয়ে, আর SeaORM-এর `DatabaseTransaction` তার sqlx connection বাইরে দেয় না, তাই SeaORM-এর `claim_tick` `push_tasks`-এর সাথে transaction ভাগ করতে পারে না: SeaORM claim আর apalis push মানে দুটি transaction, আর ফাঁকটা ফিরে আসে। তার বদলে `db.get_postgres_connection_pool().begin()` দিয়ে transaction খুলুন, `claim_tick_in(&mut tx, job, tick)` দিয়ে claim করুন, `push_tasks(&mut tx, ...)` দিয়ে job push করুন, তারপর commit করুন, যেভাবে [ব্যাকগ্রাউন্ড জব](/docs/recipes/background-jobs) user আর তার job একটি transaction-এ লেখে। `claim_commits_or_rolls_back_with_the_enqueue` queue-র জায়গায় একটি সাধারণ table দিয়ে এটা যাচাই করে। commit-এর আগে crash হলে দুটোই rollback হয়, tick claim ছাড়াই থাকে, আর একই tick-এর জন্য পরে চলা কোনো replica, বা startup-এর পুষিয়ে নেওয়া, সেটি আবার claim করে। commit-এর পরে crash হলে job queue-তে থেকে যায়, আর worker-রা সেগুলো শেষ করে। job অন্তত একবার পৌঁছায়, তাই সেগুলোকে idempotent বানান, যেমন সেই recipe ব্যাখ্যা করে।
 
 ## টেস্ট করুন \{#test-it}
 
 টেস্ট চলে `docker-compose.yml`-এর Postgres service-এর বিরুদ্ধে। প্রতিটি টেস্ট `TestDb` থেকে নিজের database পায় এবং `migrate` চালায়। "অন্য replica" হলো `Database::connect(&db.url)` থেকে পাওয়া দ্বিতীয় একটি connection pool, যেমন আলাদা process-এর থাকত। কোনো টেস্ট আসল cron minute-এর অপেক্ষা করে না: lock ও claim-এর টেস্ট স্থির tick দিয়ে সরাসরি `run_exclusive` আর `run_once_per_tick` ডাকে, আর scheduler-এর দুটি টেস্ট প্রতি সেকেন্ডের cron (`*/1 * * * * *`) ব্যবহার করে। পুরো suite-এ প্রায় 6 সেকেন্ড লাগে।
 
-`tests/scheduled_tasks.rs`-এ আছে purge (শুধু এক দিনের বেশি পুরনো session মোছা, আর এক batch-এর চেয়ে বড় জমা কাজ), lock (একসাথে দুটি চালানোর একটি, error ও panic-এর পর ছেড়ে দেওয়া, crash করা holder), tick claim (দুটি pool মিলিয়ে একবার, পরের tick আবার চলে, চলমান চালানো পরের tick বাদ দেওয়ায়), সেকেন্ডের ভগ্নাংশসহ tick হিসাব, day of month আর day of week কীভাবে মেলে, startup-এর পুষিয়ে নেওয়া, scheduler চলা ও থামা, দুটি scheduler-এর প্রতিটি tick একবার চালানো, আর পাঁচ field-এর cron বাতিল হওয়া।
+`tests/scheduled_tasks.rs`-এ আছে purge (শুধু এক দিনের বেশি পুরনো session মোছা, আর এক batch-এর চেয়ে বড় জমা কাজ), lock (একসাথে দুটি চালানোর একটি, error ও panic-এর পর ছেড়ে দেওয়া, crash করা holder), tick claim (দুটি pool মিলিয়ে একবার, পরের tick আবার চলে, চলমান চালানো পরের tick বাদ দেওয়ায়, আর অন্য একটি write-এর সাথে sqlx claim-এর একসাথে rollback ও commit হওয়া), সেকেন্ডের ভগ্নাংশসহ tick হিসাব, day of month আর day of week কীভাবে মেলে, startup-এর পুষিয়ে নেওয়া, scheduler চলা ও থামা, দুটি scheduler-এর প্রতিটি tick একবার চালানো, আর পাঁচ field-এর cron বাতিল হওয়া।
 
 ```rust title="tests/scheduled_tasks.rs"
 use std::{
@@ -562,8 +587,8 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use recipe_scheduled_tasks::{
-    TickOutcome, build_scheduler, current_tick, migrate, parse_schedule, purge_expired_sessions,
-    purge_tick, run_exclusive, run_once_per_tick,
+    TickOutcome, build_scheduler, claim_tick, claim_tick_in, current_tick, migrate, parse_schedule,
+    purge_expired_sessions, purge_tick, run_exclusive, run_once_per_tick,
 };
 use recipes_core::{AppError, testing::TestDb};
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement, TransactionTrait};
@@ -956,6 +981,54 @@ async fn startup_run_catches_up_a_missed_tick() {
     assert!(matches!(caught_up, TickOutcome::Ran(1)));
     db.teardown().await;
 }
+
+#[tokio::test]
+async fn claim_commits_or_rolls_back_with_the_enqueue() {
+    let db = setup().await;
+    // A stand-in for `apalis.jobs`: any write that must commit together with the claim.
+    db.db
+        .execute_unprepared("CREATE TABLE queued (tick timestamptz NOT NULL)")
+        .await
+        .unwrap();
+    let pool = db.db.get_postgres_connection_pool();
+    let tick = Utc.with_ymd_and_hms(2026, 12, 8, 3, 0, 0).unwrap();
+    let queued = || async {
+        let row: (i64,) = sqlx::query_as("SELECT count(*) FROM queued")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        row.0
+    };
+
+    // Crash before the commit: the claim and the job roll back together.
+    let mut tx = pool.begin().await.unwrap();
+    assert!(claim_tick_in(&mut tx, "digest", tick).await.unwrap());
+    sqlx::query("INSERT INTO queued (tick) VALUES ($1)")
+        .bind(tick)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(queued().await, 0);
+
+    // So the tick can be claimed again, and this time both commit.
+    let mut tx = pool.begin().await.unwrap();
+    assert!(claim_tick_in(&mut tx, "digest", tick).await.unwrap());
+    sqlx::query("INSERT INTO queued (tick) VALUES ($1)")
+        .bind(tick)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(queued().await, 1);
+
+    // Committed: no replica can claim it again, through either flavour.
+    let mut tx = pool.begin().await.unwrap();
+    assert!(!claim_tick_in(&mut tx, "digest", tick).await.unwrap());
+    tx.rollback().await.unwrap();
+    assert!(!claim_tick(&db.db, "digest", tick).await.unwrap());
+    db.teardown().await;
+}
 ```
 
 service চালু করে টেস্ট চালান:
@@ -976,7 +1049,7 @@ cargo test -p recipe-scheduled-tasks --all-features
 - tick বাদ পড়া গুরুত্বপূর্ণ হলে startup-এ সর্বশেষ tick একবার চালান।
 - প্রতিটি ফলাফল log করুন, আর `scheduled_runs.last_tick` পিছিয়ে পড়লে alert দিন।
 - প্রতিটি চলমান job-এর জন্য দুটি connection, সাথে app-এর যা লাগে, সেই হিসেবে pool-এর আকার ঠিক করুন।
-- ভারী বা অবশ্যই-সফল-হতে-হবে এমন কাজ background job-এ সরান; tick claim আর job enqueue একটি transaction-এ করুন।
+- ভারী বা অবশ্যই-সফল-হতে-হবে এমন কাজ background job-এ সরান; tick claim (`claim_tick_in`) আর job enqueue একটি sqlx transaction-এ করুন।
 
 <Callout type="warning" title="pool-এর connection-এ session lock ফসকে যায়">
 একই connection-এ, panic সহ প্রতিটি পথে, মিলিয়ে `pg_advisory_unlock` ছাড়া `pg_try_advisory_lock` এমন একটি connection-এ lock রেখে দেয় যা pool-এ ফিরে যায়। তখন বাকি replica-রা সেই connection বন্ধ না হওয়া পর্যন্ত job বাদ দেয়, অথচ যে replica-র সেটি, সে তবু আবার নিতে পারে। `run_exclusive`-এর মতো transaction-এর ভেতরে `pg_try_advisory_xact_lock` ব্যবহার করুন।
@@ -987,7 +1060,7 @@ tokio-cron-scheduler কোনো ইতিহাস রাখে না। app 
 </Callout>
 
 <Callout type="danger" title="retry-র ব্যবস্থা নয়">
-এই recipe-তে claim কাজের আগে commit হয়, তাই প্রতিটি tick সর্বোচ্চ একবার চলে। যে tick-এর কাজ ব্যর্থ হয়, বা claim-এর পর যার process crash করে, সেটি বাদ পড়ে, আর `scheduled_runs` তা দেখায় না। যে কাজ হারানো চলবে না, তার জন্য tick claim আর background job enqueue একটি transaction-এ করুন।
+এই recipe-তে claim কাজের আগে commit হয়, তাই প্রতিটি tick সর্বোচ্চ একবার চলে। যে tick-এর কাজ ব্যর্থ হয়, বা claim-এর পর যার process crash করে, সেটি বাদ পড়ে, আর `scheduled_runs` তা দেখায় না। যে কাজ হারানো চলবে না, তার জন্য `claim_tick_in` দিয়ে tick claim আর background job enqueue একটি sqlx transaction-এ করুন।
 </Callout>
 
 ## বিকল্প \{#alternatives}

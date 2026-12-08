@@ -3102,6 +3102,7 @@ dependencies = [
  "recipes-core",
  "sea-orm",
  "sea-orm-migration",
+ "sqlx",
  "tokio",
  "tokio-cron-scheduler",
  "tracing",
