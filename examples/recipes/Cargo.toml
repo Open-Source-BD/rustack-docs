@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "validation", "pagination", "http-hardening", "health-shutdown", "authorization", "file-uploads", "email"]
+members = ["core", "validation", "pagination", "http-hardening", "health-shutdown", "authorization", "file-uploads", "email", "background-jobs"]
 
 [workspace.package]
 edition = "2024"
@@ -32,6 +32,7 @@ lettre = { version = "0.11", default-features = false, features = ["tokio1-rustl
 minijinja = { version = "3", features = ["serde"] }
 apalis = "1"
 apalis-postgres = "1"
+sqlx = { version = "0.9", default-features = false, features = ["postgres"] }
 tokio-cron-scheduler = "0.15"
 tower_governor = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }

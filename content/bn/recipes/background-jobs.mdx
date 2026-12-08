@@ -1,0 +1,1139 @@
+---
+title: ব্যাকগ্রাউন্ড জব
+description: PostgreSQL-এর ওপর apalis দিয়ে Axum 0.8 API-র জন্য টেকসই background job। job যে row-এর জন্য, সেই row-এর একই transaction-এ job enqueue হয়। আলাদা একটি worker সেটি timeout সহ চালায়, exponential backoff দিয়ে retry করে, নির্দিষ্ট সংখ্যক চেষ্টার পর হাল ছেড়ে দেয়, crash করা worker-এর job উদ্ধার করে এবং shutdown-এ চলমান job শেষ করে।
+level: advanced
+prerequisites:
+  - শেয়ার্ড স্টেট
+  - রিকোয়েস্ট ভ্যালিডেশন
+  - ইমেইল পাঠানো
+---
+
+## কখন এটা দরকার \{#when-you-need-this}
+
+কিছু কাজ request-এর ভেতরে হওয়া উচিত নয়: welcome ইমেইল পাঠানো, upload করা ছবির আকার বদলানো, ধীর partner API ডাকা। `tokio::spawn` কাজটিকে request থেকে সরিয়ে দেয়, কিন্তু এর কোনো স্মৃতি নেই। process থামলে কাজ হারিয়ে যায়, আর ব্যর্থ কাজ কেউ retry করে না। [ইমেইল পাঠানো](/docs/recipes/email) recipe ঠিক এই সীমায় শেষ হয়। job queue এটি ঠিক করে: request একটি row লেখে যা বলে "এটা করতে হবে", আর একটি worker process কাজটি করে, ব্যর্থ হলে retry করে, এবং ফলাফল লিখে রাখে। এই recipe PostgreSQL backend সহ [apalis](https://docs.rs/apalis) ব্যবহার করে, ফলে queue থাকে আপনার আগে থেকে চলা database-এই, আর job যে data নিয়ে, সেই data-র একই transaction-এ job লেখা যায়।
+
+যা লাগবে:
+
+- `DatabaseConnection` সহ একটি `AppState` ([শেয়ার্ড স্টেট](/docs/axum/state))
+- [রিকোয়েস্ট ভ্যালিডেশন](/docs/recipes/validation)-এর `AppJson` ও validation error envelope; সেখানে `AppJson`-এর কোডও দেখানো আছে
+- `AppError` আসে শেয়ার্ড `recipes-core` crate থেকে; error envelope ব্যাখ্যা করা আছে [এরর হ্যান্ডলিং](/docs/axum/error-handling)-এ
+- PostgreSQL। `examples/recipes/docker-compose.yml` port 55433-এ একটি চালু করে
+
+## কী বানাবেন \{#what-youll-build}
+
+`{ "email" }` সহ `POST /users` একটি user insert করে এবং একটি `WelcomeJob { user_id }` enqueue করে, দুটোই একটি transaction-এ, আর `{ "id" }` সহ `201` উত্তর দেয়। নিজের process-এ চলা একটি worker transaction commit হওয়ামাত্র job-টি তুলে নেয়। সে "welcome" side effect চালায়, যা এখানে `users.welcomed_at` বসায় (আপনার app-এ এটি welcome ইমেইল পাঠায়), এবং job-কে `Done` হিসেবে লিখে রাখে।
+
+side effect ব্যর্থ হলে worker retry করে, অপেক্ষা করে 1 থেকে 2 সেকেন্ড, তারপর 2 থেকে 4, 4 থেকে 8 এবং 8 থেকে 16। পঞ্চম ব্যর্থ চালানোর পর থামে, আর job শেষ error সহ `Killed` অবস্থায় table-এ থেকে যায়, যেখানে আপনি তা দেখতে, তার ওপর alert দিতে এবং আবার queue-তে দিতে পারেন। প্রতিটি চালানো 30 সেকেন্ড পর কেটে দেওয়া হয়। Ctrl-C চলমান job-গুলো শেষ হতে দেয়, তারপর worker বের হয়।
+
+```bash
+curl -s localhost:3000/users -H 'content-type: application/json' \
+  -d '{"email":"ada@example.com"}'
+# 201  {"id":1}
+
+psql "$DATABASE_URL" -c "SELECT status, attempts FROM apalis.jobs WHERE job_type = 'welcome'"
+#  status | attempts
+#  Done   |        1
+```
+
+job-এর `status` column এই মানগুলোর মধ্য দিয়ে যায় (apalis-এর নাম):
+
+| Status | মানে |
+| --- | --- |
+| `Pending` | worker-এর অপেক্ষায় |
+| `Queued` | কোনো worker তুলে নিয়েছে, এখনও শুরু হয়নি |
+| `Running` | কোনো worker চালাচ্ছে (retry সহ) |
+| `Done` | সফলভাবে শেষ |
+| `Failed` | শেষ চালানো ব্যর্থ, চেষ্টা বাকি আছে; কোনো worker আবার তুলে নেবে |
+| `Killed` | মৃত: চেষ্টা ফুরিয়েছে, বা panic করেছে; আর কখনও তোলা হয় না |
+
+## Crate যোগ করুন \{#add-the-crates}
+
+```toml title="Cargo.toml"
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros"] }
+sea-orm-migration = { version = "2", features = ["runtime-tokio-rustls", "sqlx-postgres"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres"] }
+apalis = "1"
+apalis-postgres = "1"
+async-trait = "0.1"
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
+validator = { version = "0.21", features = ["derive"] }
+anyhow = "1"
+tracing = "0.1"
+```
+
+`apalis` (1.3) হলো worker: এটি job তুলে আনে, আপনার function চালায় এবং retry ও concurrency limit-এর মতো middleware প্রয়োগ করে। `apalis-postgres` (1.2) হলো storage: এটি job রাখে `apalis.jobs` table-এ আর worker রাখে `apalis.workers`-এ। SeaORM 2 ও `apalis-postgres` 1.2 দুটোই `sqlx` 0.9 ব্যবহার করে, তাই তারা একটি connection pool ভাগ করে, এবং `cargo tree -d` একটিই `sqlx` দেখায়। কোনো upgrade যদি কখনও দুটি `sqlx` version নিয়ে আসে, তাহলে pool দুটি আর একই type থাকে না, আর নিচের শেয়ার্ড transaction compile হওয়া বন্ধ করে। `sqlx` তালিকায় আছে শুধু ওই transaction-এর ভেতরে একটি `INSERT` লেখার জন্য। `async-trait` দিয়ে `Welcomer` trait-কে `Arc<dyn Welcomer>` হিসেবে ব্যবহার করা যায়, `futures-util` job-এর panic ধরে, আর `uuid` প্রতিটি worker-এর নাম দেয়। `AppError` ও `AppJson` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে, আর টেস্ট dev-dependency হিসেবে `testing` feature সহ `recipes-core` যোগ করে।
+
+## ধাপগুলো \{#steps}
+
+এই ধাপগুলোর কোড হলো শেষ করা, টেস্ট করা crate। highlight করা লাইনগুলো hardening, যা [Production-ready করুন](#production-ready) ব্যাখ্যা করে; প্রথমবার পড়ার সময় ওই অংশ এড়িয়ে যেতে পারেন।
+
+<Steps>
+<Step title="users table বানান">
+
+সাধারণ একটি SeaORM migration। job না চলা পর্যন্ত `welcomed_at` থাকে `NULL`। migration-এর একটি স্পষ্ট, তারিখসহ নাম আছে: `DeriveMigrationName` নাম দিত file-এর নামে (`migration`), আর দুটি crate এক database migrate করলে একই নামে দুটি আলাদা migration হয়ে যেত। job table আসে apalis থেকে, শেষ ধাপে।
+
+```rust title="src/migration.rs" {16-20}
+//! The `users` table. The job tables come from `PostgresStorage::setup` (see `migrate`).
+
+use sea_orm_migration::prelude::*;
+
+pub struct Migrator;
+
+#[async_trait::async_trait]
+impl MigratorTrait for Migrator {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        vec![Box::new(CreateUsers)]
+    }
+}
+
+struct CreateUsers;
+
+impl MigrationName for CreateUsers {
+    fn name(&self) -> &str {
+        "m20261208_000001_create_users"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for CreateUsers {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_unprepared(
+            "CREATE TABLE users (
+                id serial PRIMARY KEY,
+                email text NOT NULL,
+                welcomed_at timestamptz NULL
+            )",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_unprepared("DROP TABLE users").await?;
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="job আর তার কাজ ঠিক করুন">
+
+`WelcomeJob` হলো queue-তে যা জমা থাকে, JSON হিসেবে। এতে থাকে user-এর id, user-এর কপি নয়, তাই job যখন চলে তখন বর্তমান data পড়ে, কয়েক মিনিট পরে হলেও।
+
+`Welcomer` হলো একটি trait-এর পেছনে থাকা side effect। worker `welcome(user_id)` ডাকে এবং তার কাছে গুরুত্বহীন যে এটি ইমেইল পাঠায় নাকি একটি row লেখে, আর টেস্ট এর জায়গায় ইচ্ছে করে ব্যর্থ হওয়া, আটকে থাকা বা panic করা welcomer বসায়। এই recipe-এ আসলটি হলো `DbWelcomer`: এটি `welcomed_at` বসায়, কিন্তু শুধু যতক্ষণ সেটি `NULL`, তাই একই user-এর জন্য দুবার চালালে কিছুই বদলায় না।
+
+`storage_config` ও `storage` SeaORM-এর pool-এর ওপর queue বানায়। `enqueue` আপনার দেওয়া connection দিয়ে job লেখে, আর এটাই পরের ধাপে job-কে transaction-এ রাখতে দেয়।
+
+```rust title="src/jobs.rs" {10-11,43,51-57,64-69}
+//! The job, what it does, and how it gets into the queue.
+
+use std::time::Duration;
+
+use apalis::prelude::TaskBuilder;
+use apalis_postgres::{Config, PgConnection, PostgresStorage, queries::push_tasks};
+use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
+use serde::{Deserialize, Serialize};
+
+/// The queue name. Producers and workers must agree on it.
+pub const QUEUE: &str = "welcome";
+
+/// The job's arguments, stored as JSON in `apalis.jobs`. Keep them small: an id, not a
+/// copy of the row, so the job reads fresh data when it runs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WelcomeJob {
+    pub user_id: i32,
+}
+
+/// The side effect. In a real app this sends the welcome email; tests swap in fakes.
+#[async_trait::async_trait]
+pub trait Welcomer: Send + Sync + 'static {
+    async fn welcome(&self, user_id: i32) -> anyhow::Result<()>;
+}
+
+/// Marks the user as welcomed. Safe to run twice: the second run changes nothing.
+pub struct DbWelcomer {
+    db: DatabaseConnection,
+}
+
+impl DbWelcomer {
+    pub fn new(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait::async_trait]
+impl Welcomer for DbWelcomer {
+    async fn welcome(&self, user_id: i32) -> anyhow::Result<()> {
+        self.db
+            .execute_raw(Statement::from_sql_and_values(
+                self.db.get_database_backend(),
+                "UPDATE users SET welcomed_at = now() WHERE id = $1 AND welcomed_at IS NULL",
+                [user_id.into()],
+            ))
+            .await?;
+        Ok(())
+    }
+}
+
+/// Storage settings shared by every worker on this queue.
+pub fn storage_config() -> Config {
+    Config::default()
+        .queue(QUEUE)
+        .heartbeat_interval(Duration::from_secs(15))
+        .missed_heartbeats(4)
+}
+
+/// The queue, on SeaORM's connection pool (one pool, one `sqlx`).
+pub fn storage(db: &DatabaseConnection, config: Config) -> PostgresStorage<WelcomeJob> {
+    PostgresStorage::new(db.get_postgres_connection_pool()).with_config(config)
+}
+
+/// Insert the job using the caller's connection, so it can be part of their transaction.
+pub async fn enqueue(conn: &mut PgConnection, job: &WelcomeJob) -> anyhow::Result<()> {
+    let task = TaskBuilder::new(serde_json::to_vec(job)?).build();
+    push_tasks(conn, QUEUE, vec![task]).await?;
+    Ok(())
+}
+```
+
+</Step>
+<Step title="request-এর transaction-এ enqueue করুন">
+
+handler email যাচাই করে, তারপর SeaORM যে pool ব্যবহার করে তার ওপর একটি transaction খোলে, user insert করে, একই transaction দিয়ে job লেখে এবং commit করে। commit-এর আগে কিছু ব্যর্থ হলে transaction drop হয়ে rollback হয়: job ছাড়া কোনো user নেই, user ছাড়া কোনো job নেই।
+
+`INSERT` `sqlx` দিয়ে লেখা, কারণ SeaORM-এর `DatabaseTransaction` তার ভেতরের `sqlx` connection বাইরে দেয় না, অথচ apalis-এর `push_tasks`-এর একটি দরকার। এই transaction-এর বাইরের সবকিছুতে SeaORM যেমন আছে তেমনই থাকে।
+
+```rust title="src/handlers.rs" {16-17,23-28,35,37}
+use axum::{extract::State, http::StatusCode};
+use recipes_core::{AppError, AppJson, AppState};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use validator::Validate;
+
+use crate::jobs::{WelcomeJob, enqueue};
+
+#[derive(Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct NewUser {
+    #[validate(email)]
+    pub email: String,
+}
+
+/// `POST /users`: insert the user and enqueue the welcome job in one transaction.
+/// Either both are committed or neither is.
+pub async fn create_user(
+    State(state): State<AppState>,
+    AppJson(input): AppJson<NewUser>,
+) -> Result<(StatusCode, AppJson<Value>), AppError> {
+    input.validate()?;
+    let mut tx = state
+        .db
+        .get_postgres_connection_pool()
+        .begin()
+        .await
+        .map_err(anyhow::Error::from)?;
+
+    let id: i32 = sqlx::query_scalar("INSERT INTO users (email) VALUES ($1) RETURNING id")
+        .bind(&input.email)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(anyhow::Error::from)?;
+    enqueue(&mut tx, &WelcomeJob { user_id: id }).await?;
+
+    tx.commit().await.map_err(anyhow::Error::from)?;
+    Ok((StatusCode::CREATED, AppJson(json!({ "id": id }))))
+}
+```
+
+</Step>
+<Step title="worker লিখুন">
+
+`welcome` হলো job function। apalis একে job দেয়, সঙ্গে type অনুযায়ী আপনি যা চান: শেয়ার্ড welcomer ও config (`.data` দিয়ে নিবন্ধিত) এবং attempt নম্বর (`Attempt`, যা চালানো গোনে, 1 থেকে শুরু)। এটি সময়সীমা সহ welcomer চালায় এবং ফলাফলকে তিনটি পরিণতির একটিতে পরিণত করে। সফল হলে job `Done`। চেষ্টা বাকি থাকা অবস্থায় ব্যর্থতা হয় সাধারণ error, যা retry layer আবার চেষ্টা করে। শেষ চেষ্টায় ব্যর্থতা, বা panic, হয় `AbortError`: apalis job-কে `Killed` হিসেবে রাখে এবং আর কখনও চালায় না।
+
+`worker` এটি বানায় ও চালায়। `WorkerBuilder` পায় একটি অনন্য নাম, `with_pubsub` সহ storage (একটি Postgres `LISTEN`, যা job insert হওয়ামাত্র worker-কে জাগায়), একটি concurrency limit এবং exponential backoff সহ একটি retry policy। `shutdown` future resolve না হওয়া পর্যন্ত `run_until` চলে।
+
+```rust title="src/worker.rs" {52-62,67-71,94,101-102,104,107-108}
+//! The worker: fetches welcome jobs, runs them with a timeout, retries with backoff.
+
+use std::{any::Any, future::Future, panic::AssertUnwindSafe, sync::Arc, time::Duration};
+
+use apalis::{
+    layers::retry::{
+        HasherRng,
+        backoff::{ExponentialBackoffMaker, MakeBackoff},
+    },
+    prelude::*,
+};
+use apalis_postgres::PostgresStorage;
+use futures_util::FutureExt;
+
+use crate::jobs::{WelcomeJob, Welcomer};
+
+#[derive(Clone, Debug)]
+pub struct WorkerConfig {
+    /// Jobs this worker runs at the same time.
+    pub concurrency: usize,
+    /// Runs in total, the first one included. The last failure marks the job `Killed`.
+    pub max_attempts: u32,
+    /// Longest a single run may take; a run that takes longer counts as a failure.
+    pub job_timeout: Duration,
+    /// Wait before the first retry. It doubles each time (plus jitter), up to 64x.
+    pub backoff: Duration,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            concurrency: 4,
+            max_attempts: 5,
+            job_timeout: Duration::from_secs(30),
+            backoff: Duration::from_secs(1),
+        }
+    }
+}
+
+/// A named type for the shared welcomer (apalis looks data up by type).
+#[derive(Clone)]
+struct WelcomerData(Arc<dyn Welcomer>);
+
+/// Run one job. On the last allowed attempt, a failure becomes an `AbortError`:
+/// apalis then stores the job as `Killed` and never fetches it again.
+async fn welcome(
+    job: WelcomeJob,
+    Data(WelcomerData(welcomer)): Data<WelcomerData>,
+    cfg: Data<WorkerConfig>,
+    attempt: Attempt,
+) -> Result<(), BoxDynError> {
+    let run = AssertUnwindSafe(welcomer.welcome(job.user_id)).catch_unwind();
+    let result = match tokio::time::timeout(cfg.job_timeout, run).await {
+        Ok(Ok(result)) => result,
+        // A panic is a bug, not a blip: kill the job now instead of retrying it.
+        Ok(Err(panic)) => {
+            let message = panic_message(&panic);
+            tracing::error!(user_id = job.user_id, %message, "welcome job panicked");
+            return Err(AbortError::new(anyhow::anyhow!("panicked: {message}")).into());
+        }
+        Err(_) => Err(anyhow::anyhow!("timed out after {:?}", cfg.job_timeout)),
+    };
+    let Err(error) = result else {
+        return Ok(());
+    };
+
+    let attempt = attempt.current();
+    if attempt >= cfg.max_attempts as usize {
+        tracing::error!(user_id = job.user_id, attempt, %error, "welcome job failed for good");
+        return Err(AbortError::new(error).into());
+    }
+    tracing::warn!(user_id = job.user_id, attempt, %error, "welcome job failed, will retry");
+    Err(error.into())
+}
+
+fn panic_message(panic: &Box<dyn Any + Send>) -> String {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// Run a worker until `shutdown` resolves, then stop fetching, let running jobs
+/// finish and record their results, and return.
+pub async fn worker(
+    storage: PostgresStorage<WelcomeJob>,
+    welcomer: Arc<dyn Welcomer>,
+    cfg: WorkerConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(cfg.concurrency > 0, "concurrency must be at least 1");
+    let backoff =
+        ExponentialBackoffMaker::new(cfg.backoff, cfg.backoff * 64, 1.0, HasherRng::default())
+            .map_err(|e| anyhow::anyhow!("invalid backoff: {e:?}"))?
+            .make_backoff();
+    let retries = cfg.max_attempts.saturating_sub(1) as usize;
+
+    // Unique per process: apalis tracks liveness (and crashed workers) by this name.
+    let name = format!("welcome-{}", uuid::Uuid::new_v4());
+    WorkerBuilder::new(name)
+        .backend(storage.with_pubsub())
+        .data(WelcomerData(welcomer))
+        .data(cfg.clone())
+        .concurrency(cfg.concurrency)
+        .retry(RetryPolicy::retries(retries).with_backoff(backoff))
+        .build(welcome)
+        .run_until(async move {
+            shutdown.await;
+            Ok::<(), WorkerError>(())
+        })
+        .await?;
+    Ok(())
+}
+```
+
+</Step>
+<Step title="সব জুড়ে দিন">
+
+`migrate` `users` table বানায়, তারপর `PostgresStorage::setup` ডাকে, যা apalis-এর নিজস্ব migration চালায় (`jobs` ও `workers` সহ `apalis` schema)। এটি শুধু এক জায়গা থেকে চালান, এখানে API process থেকে। নতুন database-এ দুটি process একই মুহূর্তে migrate করলে সংঘর্ষ হতে পারে, আর দুটো একসঙ্গে চালু করে আমরা ঠিক সেটাই দেখেছি। router-এ একটিই route।
+
+```rust title="src/lib.rs"
+//! Background jobs with apalis on Postgres: enqueue in the request's transaction,
+//! run in a worker with retries, backoff, a timeout and graceful shutdown.
+
+pub mod handlers;
+mod jobs;
+pub mod migration;
+mod worker;
+
+use apalis_postgres::PostgresStorage;
+use axum::{Router, routing::post};
+use recipes_core::AppState;
+use sea_orm::DatabaseConnection;
+use sea_orm_migration::MigratorTrait;
+
+pub use jobs::{DbWelcomer, QUEUE, WelcomeJob, Welcomer, enqueue, storage, storage_config};
+pub use worker::{WorkerConfig, worker};
+
+/// Create the app's tables, then apalis's own (`apalis.jobs`, `apalis.workers`).
+pub async fn migrate(db: &DatabaseConnection) -> anyhow::Result<()> {
+    migration::Migrator::up(db, None).await?;
+    PostgresStorage::setup(db.get_postgres_connection_pool()).await?;
+    Ok(())
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/users", post(handlers::create_user))
+        .with_state(state)
+}
+```
+
+</Step>
+<Step title="API ও worker চালান">
+
+API ও worker দুটি আলাদা program। API migrate করে এবং serve করে:
+
+```rust title="examples/serve.rs"
+//! The API process: `cargo run -p recipe-background-jobs --example serve`
+use recipe_background_jobs::{migrate, router};
+use recipes_core::{AppState, Config, init_tracing};
+use sea_orm::Database;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    init_tracing();
+    let config = Config::from_env()?;
+    let db = Database::connect(&config.database_url).await?;
+    migrate(&db).await?;
+    let addr = config.app_addr.clone();
+    let app = router(AppState { db, config });
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!(%addr, "listening");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+```
+
+worker একই database-এ connect করে এবং Ctrl-C পর্যন্ত চলে:
+
+```rust title="examples/worker.rs"
+//! The worker process: `cargo run -p recipe-background-jobs --example worker`
+use std::sync::Arc;
+
+use recipe_background_jobs::{DbWelcomer, WorkerConfig, storage, storage_config, worker};
+use recipes_core::{Config, init_tracing};
+use sea_orm::Database;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    init_tracing();
+    let config = Config::from_env()?;
+    // No migrations here: the API process runs them (see examples/serve.rs).
+    let db = Database::connect(&config.database_url).await?;
+
+    let welcomer = Arc::new(DbWelcomer::new(db.clone()));
+    let shutdown = async {
+        // Ctrl-C here; in production also SIGTERM (see the health checks recipe).
+        tokio::signal::ctrl_c().await.ok();
+        tracing::info!("shutting down: finishing running jobs");
+    };
+    worker(
+        storage(&db, storage_config()),
+        welcomer,
+        WorkerConfig::default(),
+        shutdown,
+    )
+    .await
+}
+```
+
+```bash
+cd examples/recipes
+docker compose up -d --wait
+export DATABASE_URL=postgres://postgres:postgres@localhost:55433/recipes JWT_SECRET=dev-secret
+cargo run -p recipe-background-jobs --example serve    # terminal 1, runs the migrations
+cargo run -p recipe-background-jobs --example worker   # terminal 2, after the API is up
+```
+
+</Step>
+</Steps>
+
+## Production-ready করুন \{#production-ready}
+
+উপরের কোড ইতিমধ্যেই hardened ভার্সন। প্রথমবার পড়ার সময় এই অংশ এড়িয়ে যেতে পারেন, আর ship করার আগে ফিরে আসুন। প্রতিটি পয়েন্ট বলে কেন এই সিদ্ধান্ত, আর এটি না থাকলে কী ভাঙে। apalis সম্পর্কে দাবিগুলো `apalis` 1.3 ও `apalis-postgres` 1.2-এর source পড়ে করা, আর গুরুত্বপূর্ণগুলো টেস্ট দিয়ে নিশ্চিত করা।
+
+**data-র একই transaction-এ enqueue করুন।** সহজ ভার্সন SeaORM দিয়ে user commit করে, তারপর `storage.push(job)` ডাকে। দুটোর মাঝে একটি ফাঁক থাকে: commit-এর পর process মরে গেলে, database restart হলে বা push ব্যর্থ হলে, user থাকে কিন্তু কখনও welcome পায় না। commit-এর আগে push করলে উল্টো ফুটো: পরে rollback হলে এমন user-এর জন্য job থেকে যায় যার অস্তিত্বই নেই। queue যেহেতু একই database-এর একটি table, `push_tasks` request-এর transaction দিয়েই job লিখতে পারে, আর ফাঁকটি মিলিয়ে যায়। `user_and_job_commit_together` টেস্ট `apalis.jobs`-এর নাম বদলে দেয় যাতে job insert ব্যর্থ হয়, এবং যাচাই করে যে উত্তর generic `500` আর কোনো user save হয়নি। worker-কে জাগায় `apalis.jobs`-এর একটি trigger-এর পাঠানো Postgres `NOTIFY`, আর Postgres সেটি পৌঁছে দেয় শুধু transaction commit হলে, তাই কোনো worker কখনও এমন job দেখে না যার user এখনও commit হয়নি। queue অন্য কোথাও থাকলে (Redis, SQS) এই কৌশল চলে না। তখন transaction-এ একটি "outbox" row লেখেন, আর একটি relay সেটি queue-তে সরিয়ে দেয়। transaction ও outbox নিয়ে একটি recipe এই section-এর জন্য পরিকল্পিত।
+
+**queue-র নাম দিন।** `PostgresStorage::new` queue-র নাম হিসেবে job-এর Rust type name (`recipe_background_jobs::jobs::WelcomeJob`) ব্যবহার করে। struct-এর নাম বদলালে বা সরালে নতুন worker অন্য queue শোনে, আর পুরনো job পুরনো নামের নিচে চিরকাল অপেক্ষা করে। `QUEUE` নামটি স্থির করে, আর `enqueue` ও `storage_config` দুটোই এটি ব্যবহার করে। job নিজে JSON হিসেবে জমা থাকে (`serde_json::to_vec`), যে format storage decode করে। `#[serde(default)]` সহ একটি field যোগ করা নিরাপদ পরিবর্তন; field-এর নাম বদলানো বা সরানো আগে থেকে queue-তে থাকা job ভেঙে দেয়।
+
+**delivery অন্তত একবার, তাই side effect-কে idempotent হতে হবে।** apalis job-এর ফলাফল লেখে শুধু আপনার function ফেরার পর। job দুবার চলার কয়েকটি পথ:
+
+- side effect হওয়ার পর আর ফলাফল save হওয়ার আগে worker crash করে, বা তাকে মেরে ফেলা হয়। পরে অন্য একটি worker job-টি আবার চালায় (পরের পয়েন্ট দেখুন)।
+- side effect হয়ে যাওয়ার পর কিন্তু function ফেরার আগে `job_timeout` শেষ হয়। চালানোটি ব্যর্থ ধরা হয় এবং retry হয়। এটি [ইমেইল recipe](/docs/recipes/email)-এর "ফলাফল অজানা" ঘটনা: SMTP `Timeout` আসতে পারে server মেইল নেওয়ার পরে।
+- জীবিত কিন্তু heartbeat-এ দেরি করা একটি worker (আটকে যাওয়া runtime, এক মিনিট ধরে অগম্য database) অন্যদের কাছে মৃত দেখায়, আর সে নিজে চালাতে থাকা অবস্থাতেই তারা তার job চালায়।
+
+তাই handler-কে দ্বিতীয় চালানো নিরীহ করতে হবে। side effect যখন database write, "আগেই হয়ে গেছে" check একই statement-এ রাখুন: `DbWelcomer` `welcomed_at` update করে শুধু `WHERE welcomed_at IS NULL`, আর `duplicate_delivery_is_harmless` এটি দুবার চালিয়ে যাচাই করে যে timestamp বদলায়নি। side effect যখন database-এর বাইরে, যেমন ইমেইল, তখন দুটোকে ঢাকে এমন একক transaction নেই। পাঠানোর *আগে* "পাঠানো হয়েছে" লিখলে মাঝখানের crash মেইল হারায়। *পরে* লিখলে মাঝখানের crash মেইল দুবার পাঠায়। welcome মেইলের জন্য বিরল duplicate-ই ভালো ব্যর্থতা; পাঠান, তারপর চিহ্ন দিন। আপনার mail provider idempotency key নিলে job থেকে একটি বানান (`welcome-{user_id}`), যাতে provider নিজেই duplicate ফেলে দেয়। apalis-এ `TaskBuilder::idempotency_key`-ও আছে, কিন্তু সেটি অন্য কাজ করে। এটি *job row*-এর ওপর একটি unique key (প্রতি queue-তে unique), তাই একই job দুবার *enqueue* হওয়া আটকায়, দুবার *চলা* নয়।
+
+**crash করা worker: visibility timeout নয়, heartbeat।** `apalis-postgres`-এ প্রতি job-এর এমন কোনো lease নেই যার মেয়াদ ফুরায়। প্রতিটি worker প্রতি `heartbeat_interval`-এ `apalis.workers.last_seen` লেখে। startup-এ এবং প্রতিটি heartbeat-এ প্রতিটি worker এমন job খোঁজে যেগুলো `Queued` বা `Running` এবং একই queue-র এমন worker-এর lock-এ যার `last_seen` `heartbeat_interval × missed_heartbeats`-এর চেয়ে পুরনো। সেগুলোকে আবার `Pending` করে এবং `attempts`-এ এক যোগ করে। `storage_config` দিয়ে সেটি 15 s × 4 = 60 s। দুটো মানই নিজে বসান: apalis-postgres 1.2-এ `Config::default()` 10টি missed heartbeat ব্যবহার করে, যদিও এর documentation বলে 2। তিনটি ফল:
+
+- একটি queue-র প্রতিটি worker-কে একই `storage_config` ব্যবহার করতে হবে। check চলে যে worker check করছে তার settings দিয়ে, তাই ছোট setting-এর একটি worker সুস্থ worker-দের job কেড়ে নেয়।
+- জীবিত worker-এর job কখনও কেড়ে নেওয়া হয় না, যত লম্বাই চলুক। এজন্যই `job_timeout` আছে: এটি না থাকলে আটকে থাকা job process restart না হওয়া পর্যন্ত তার row ও একটি concurrency slot ধরে রাখে।
+- worker-এর নাম অনন্য হতে হবে। জীবিত থাকা ট্র্যাক হয় নাম ধরে, তাই একই নামের দুটি process একে অপরের মৃত্যু লুকিয়ে ফেলে। `worker` প্রতিটি নামে একটি UUID যোগ করে।
+
+`crashed_workers_job_is_picked_up_again` এটি যাচাই করে। worker A job নেয় ও আটকে যায়, তারপর টেস্ট তাকে abort করে, ফলে সে কোনো ফলাফল আর কোনো heartbeat পাঠায় না। এরপর চালু হওয়া worker B job-টি ফিরিয়ে আনে এবং চালায়। job শেষ হয় `Done`, `attempts = 2` সহ, কারণ crash করা চালানোটিও গোনা হয়।
+
+**backoff সহ retry, আর একটি সীমা।** retry হয় worker-এর ভেতরে। `RetryPolicy::retries(max_attempts - 1)` ব্যর্থতার পর function আবার চালায়, আর `tower`-এর `ExponentialBackoff` চালানোগুলোর মাঝে অপেক্ষা করে। retry *n*-এর আগের অপেক্ষা হলো `backoff × 2^(n-1)` যোগ সর্বোচ্চ ততটুকুই একটি random অংশ, কখনও `64 × backoff`-এর বেশি নয়। default-এ সেটি 1–2 s, 2–4 s, 4–8 s ও 8–16 s। random অংশটি অনেক ব্যর্থ job-কে একই মুহূর্তে retry করা থেকে বিরত রাখে। সঙ্গে সঙ্গে retry করলে (backoff ছাড়া) হিমশিম খাওয়া mail server-কে এক সেকেন্ডে আরও চারবার আঘাত করা হতো। অপেক্ষার সময় job `Running` থাকে, এই worker-এর lock-এ, এবং তার concurrency slot ধরে রাখে।
+
+`max_attempts` retry নয়, চালানো গোনে: 5 মানে একবার চালানো আর চারবার retry। সীমাটি প্রয়োগ হয় `welcome`-এ। ব্যর্থ চালানোটি যখন `max_attempts` নম্বর বা তার পরের, error-টি `AbortError`-এ মোড়ানো হয়, যা retry policy retry করে না, আর apalis job-কে `Killed` হিসেবে রাখে। এই status গুরুত্বপূর্ণ। `Failed` হিসেবে রাখা job যেকোনো worker আবার তুলে নেয় যতক্ষণ তার row-তে `attempts < max_attempts`, আর `TaskBuilder`-এ না বসালে সেই column 25। আপনার `max_attempts` 25-এর বেশি হলে task-এও সেটি বসান, নইলে 25 attempts-এর একটি `Failed` job আর কখনও তোলা হয় না এবং কখনও মৃত চিহ্নিতও হয় না। `job_is_retried_until_success` (দুবার ব্যর্থ, তারপর `attempts = 3` সহ `Done`) ও `job_gives_up_after_max_attempts` (`attempts = 2` সহ `Killed`, এক সেকেন্ড পরেও 2) এটি যাচাই করে। যেসব error retry-তে কখনও সফল হবে না, যেমন "user পাওয়া যায়নি" বা ভুল গঠনের ঠিকানা, সেগুলো সরাসরি `AbortError` ফেরত দিতে পারে, যাতে অর্থহীন retry না হয়।
+
+**প্রতিটি চালানোয় সময়সীমা।** welcomer-এর চারপাশে `tokio::time::timeout` `job_timeout` পরে চালানোটি drop করে, আর drop সেটিকে তার পরের `.await`-এ বাতিল করে। timeout সাধারণ ব্যর্থতা হিসেবে গোনা হয়, তাই retry হয়, আর শেষটি job-কে মেরে ফেলে (`slow_job_times_out_and_is_retried`)। timeout ইচ্ছে করেই job function-এর ভেতরে: এর বাইরের একটি `tower` `TimeoutLayer` শেষ চেষ্টার timeout-কে সাধারণ error বানাত, ফলে job `Killed`-এর বদলে `Failed` হিসেবে থাকত এবং আবার তোলা হতো। মানটি বাছুন সবচেয়ে ধীর স্বাভাবিক চালানো থেকে, গড় থেকে নয়। blocking কোড আলাদা সমস্যা: timeout শুধু `.await`-এ বাতিল করতে পারে, আর worker-এর job ও তার heartbeat চলে একটি task-এ। thread আটকে রাখা job heartbeat-কেও দেরি করায়। CPU-ভারী বা blocking কাজ `tokio::task::spawn_blocking`-এ রাখুন।
+
+**Panic।** `catch_unwind` welcomer-এর panic-কে `AbortError`-এ পরিণত করে, ফলে job সঙ্গে সঙ্গে `Killed` হয় আর worker চলতে থাকে (`panicking_job_is_killed_and_the_worker_keeps_going`)। আমরা প্রথমে apalis-এর `catch_panic` layer চেষ্টা করেছিলাম। তাতে panic করা job `Running` অবস্থায় জীবিত worker-এর lock-এ থেকে যেত, এবং কখনও retry বা মৃত চিহ্নিত হতো না, কারণ status লেখে একটি wrapper যার মধ্য দিয়ে panic unwind হয়ে যায়। এর বদলে যা পুরো process-কে নামিয়ে দেয়, যেমন memory ফুরিয়ে যাওয়া বা `abort`, তা job-কে `Running` রেখে যায় যতক্ষণ না heartbeat check সেটিকে `Pending` হিসেবে ফেরায়। `Pending` job তোলা হয় তার `attempts` যা-ই হোক, তাই যে job প্রতিবার process crash করায় সেটি চিরকাল retry হয়, মিনিটে একবার। যেসব job-এর `attempts` আপনার `max_attempts`-এর বেশি, তার ওপর alert দিন।
+
+**Graceful shutdown।** `shutdown` resolve হলে worker job তোলা বন্ধ করে এবং তার চলমান job শেষ হওয়ার অপেক্ষা করে। যেসব job তুলেছিল কিন্তু শুরু করেনি সেগুলোকে আবার `Pending` করে (না চললেও `attempts`-এ এক যোগ করে), বাকি ফলাফল লেখে, তারপর ফেরে। `shutdown_waits_for_the_running_job` একটি job-এর মাঝখানে worker থামায় এবং যাচাই করে যে job `Done` হওয়ার পরেই কেবল `worker` ফেরে। shutdown-এর সময় নতুন কোনো retry শুরু হয় না: ব্যর্থ চালানো `Failed` হিসেবে থাকে আর অন্য worker সেটি আবার তোলে। worker-এর নিজের কোনো shutdown সময়সীমা নেই। সবচেয়ে লম্বা অপেক্ষা একটি `job_timeout`, আর কোনো retry আগেই অপেক্ষায় থাকলে তার backoff ও আরও একটি চালানো। process মেরে ফেলার আগে এর চেয়ে বেশি সময় দিন: Kubernetes `SIGTERM`-এর পর `terminationGracePeriodSeconds` (default 30 s) অপেক্ষা করে, আর 30 s `job_timeout`-এর জন্য সেটি যথেষ্ট নয়। তবুও process মেরে ফেলা হলে তার job heartbeat check দিয়ে ফিরে আসে। example শুধু Ctrl-C শোনে; production-এ `SIGTERM`-এও `shutdown` resolve করুন, যেমন [হেলথ চেক ও শাটডাউন](/docs/recipes/health-shutdown)-এর `shutdown_signal` করে।
+
+**worker আলাদা process হিসেবে চালান।** `examples/worker.rs` একটি নিজস্ব binary: এটি নিজে নিজে scale করে (queue বাড়লে বেশি replica), নিজে নিজে deploy হয়, আর এক ঝাঁক job request-এর CPU বা pool connection কেড়ে নেয় না। API process-এর ভেতরে `tokio::spawn(worker(...))` দিয়ে চালানোও কাজ করে, এবং ছোট app-এর জন্য ঠিক আছে, কিন্তু তখন প্রতিটি API deploy worker-কে restart করে এবং তার job drain করে। আরও দুটি সংখ্যা ঠিক করতে হবে:
+
+- `concurrency` হলো একটি worker একসঙ্গে কতগুলো job চালায়।
+- `storage_config`-এ `batch_size` (default 10) হলো প্রতিবার তোলায় সে কতগুলো job lock করে। তোলা কিন্তু অপেক্ষমাণ job `Queued` ও lock করা থাকে, তাই অন্য worker সেগুলো নিতে পারে না। একাধিক worker থাকলে `batch_size` `concurrency`-র কাছাকাছি রাখুন।
+
+প্রতিটি worker যতক্ষণ চলে, `LISTEN`-এর জন্য একটি pool connection ধরে রাখে। job তোলা, heartbeat ও ফলাফল লেখা অল্প সময়ের জন্য আরেকটি ধার নেয়, আর database ব্যবহার করা প্রতিটি চলমান job-এর একটি লাগে। তাই প্রতি worker-এর জন্য pool অন্তত `concurrency + 2` রাখুন, সঙ্গে একই process-এ API-র যা লাগে। database অগম্য হলে worker-এর heartbeat বা তোলা ব্যর্থ হয় এবং `worker` error ফেরত দেয়। এর চলমান job-গুলোও সঙ্গে drop হয়ে যায় এবং heartbeat check দিয়ে ফিরে আসে। non-zero দিয়ে exit করুন আর process supervisor-কে restart করতে দিন।
+
+**মৃত job-এর ওপর নজর রাখুন।** `Killed` job তার শেষ error রাখে `last_result`-এ (`{"Err": "..."}`)। dashboard বা alert এই query পড়ে:
+
+```sql
+SELECT id, attempts, last_result->>'Err' AS error, done_at
+FROM apalis.jobs
+WHERE job_type = 'welcome' AND status = 'Killed'
+ORDER BY done_at DESC;
+```
+
+সেই সংখ্যা বাড়লে alert দিন, আর `run_at` অতীতে থাকা সবচেয়ে পুরনো `Pending` বা `Failed` job কয়েক মিনিটের বেশি পুরনো হলেও, যার মানে worker বন্ধ বা খুব ধীর। কারণ ঠিক করার পর মৃত job-গুলোকে নতুন করে চেষ্টা দিয়ে ফেরত দিন (`job_gives_up_after_max_attempts` ঠিক এই statement চালায়):
+
+```sql
+UPDATE apalis.jobs
+SET status = 'Pending', attempts = 0, run_at = now(),
+    lock_by = NULL, lock_at = NULL, done_at = NULL
+WHERE job_type = 'welcome' AND status = 'Killed';
+```
+
+এই table-গুলো apalis-এর, আর upgrade এগুলো বদলাতে পারে; upgrade-এর পর statement-গুলো যাচাই করুন। [apalis-board](https://github.com/apalis-dev/apalis-board) একই data-র ওপর একটি web UI। `Done` row-ও table-এ থেকে যায়, তাই পুরনোগুলো নিয়মিত মুছুন।
+
+## টেস্ট করুন \{#test-it}
+
+টেস্ট চলে `docker-compose.yml`-এর Postgres service-এর বিরুদ্ধে। প্রতিটি টেস্ট `TestDb` থেকে নিজের database পায়, `migrate` চালায় (ফলে প্রতি টেস্টে apalis table থাকে), এবং shutdown signal হিসেবে একটি `oneshot` channel দিয়ে background task-এ worker চালু করে। `fast_storage` 4টি missed heartbeat সহ 250 ms heartbeat বসায়, ফলে crash করা worker প্রায় এক সেকেন্ডে ধরা পড়ে, আর `fast_config` 20 ms backoff ব্যবহার করে। প্রতিটি অপেক্ষা নির্দিষ্ট সময় ঘুমানোর বদলে 10 সেকেন্ডের deadline সহ poll করে। নকল welcomer-গুলো (`Flaky`, `Slow`, `PanicsFor`) শুধু side effect-এর জায়গা নেয়; queue, worker ও Postgres আসল।
+
+`tests/background_jobs.rs`-এ আছে `POST /users`-এর পর job চলা (`Done`, `attempts = 1`), অবৈধ email (`422`, কোনো user বা job নেই), শেয়ার্ড transaction (ব্যর্থ job insert কোনো user রাখে না), সফল না হওয়া পর্যন্ত retry (`attempts = 3`), হাল ছেড়ে দেওয়া (`attempts = 2` সহ `Killed`, `last_result`-এ শেষ error, আর কোনো চালানো নেই, এবং উপরের requeue statement), প্রতি চালানোর timeout, `DbWelcomer`-এর দ্বিতীয় চালানো, job-এর মাঝখানে shutdown, crash করা worker-এর job অন্য worker-এর চালানো, এবং panic করা job।
+
+```rust title="tests/background_jobs.rs"
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::http::StatusCode;
+use recipe_background_jobs::{
+    DbWelcomer, Welcomer, WorkerConfig, migrate, router, storage, storage_config, worker,
+};
+use recipes_core::testing::{TestDb, json_request, send, test_state};
+use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
+use serde_json::json;
+use tokio::{sync::oneshot, task::JoinHandle};
+
+/// Fast heartbeats, so a crashed worker is noticed within a second and an idle worker
+/// polls often enough that a job that should not run again would.
+fn fast_storage(
+    db: &DatabaseConnection,
+) -> apalis_postgres::PostgresStorage<recipe_background_jobs::WelcomeJob> {
+    storage(
+        db,
+        storage_config()
+            .heartbeat_interval(Duration::from_millis(250))
+            .missed_heartbeats(4),
+    )
+}
+
+fn fast_config() -> WorkerConfig {
+    WorkerConfig {
+        backoff: Duration::from_millis(20),
+        ..WorkerConfig::default()
+    }
+}
+
+async fn setup() -> TestDb {
+    let db = TestDb::new().await.unwrap();
+    migrate(&db.db).await.unwrap();
+    db
+}
+
+/// Start a worker in the background; send on the returned channel to shut it down.
+fn spawn_worker(
+    db: &DatabaseConnection,
+    welcomer: Arc<dyn Welcomer>,
+    cfg: WorkerConfig,
+) -> (oneshot::Sender<()>, JoinHandle<anyhow::Result<()>>) {
+    let (tx, rx) = oneshot::channel::<()>();
+    let fut = worker(fast_storage(db), welcomer, cfg, async move {
+        rx.await.ok();
+    });
+    (tx, tokio::spawn(fut))
+}
+
+async fn stop(tx: oneshot::Sender<()>, handle: JoinHandle<anyhow::Result<()>>) {
+    tx.send(()).ok();
+    tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("worker stops within 10s")
+        .expect("worker task did not panic")
+        .expect("worker returned Ok");
+}
+
+/// Poll `check` every 20 ms until it returns `Some`, for at most 10 s.
+async fn eventually<T, F, Fut>(what: &str, mut check: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(v) = check().await {
+            return v;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn insert_user(db: &DatabaseConnection, email: &str) -> i32 {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "INSERT INTO users (email) VALUES ($1) RETURNING id",
+            [email.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    row.try_get("", "id").unwrap()
+}
+
+async fn welcomed_at(db: &DatabaseConnection, id: i32) -> Option<String> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT welcomed_at::text AS welcomed_at FROM users WHERE id = $1",
+            [id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    row.try_get("", "welcomed_at").unwrap()
+}
+
+/// `(status, attempts)` of the only job in the queue.
+async fn job(db: &DatabaseConnection) -> Option<(String, i32)> {
+    let row = db
+        .query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT status, attempts FROM apalis.jobs",
+        ))
+        .await
+        .unwrap()?;
+    Some((
+        row.try_get("", "status").unwrap(),
+        row.try_get("", "attempts").unwrap(),
+    ))
+}
+
+async fn count(db: &DatabaseConnection, table: &str) -> i64 {
+    let row = db
+        .query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            format!("SELECT count(*) AS n FROM {table}"),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    row.try_get("", "n").unwrap()
+}
+
+async fn wait_for_status(db: &DatabaseConnection, status: &str) -> i32 {
+    eventually(&format!("job status {status}"), || async {
+        match job(db).await {
+            Some((s, attempts)) if s == status => Some(attempts),
+            _ => None,
+        }
+    })
+    .await
+}
+
+/// Fails `failures` times, then succeeds. Counts every call.
+struct Flaky {
+    failures: u32,
+    calls: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl Welcomer for Flaky {
+    async fn welcome(&self, _user_id: i32) -> anyhow::Result<()> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call <= self.failures {
+            anyhow::bail!("smtp unavailable (call {call})");
+        }
+        Ok(())
+    }
+}
+
+/// Signals when it starts, then hangs (to be killed) or finishes after `delay`.
+struct Slow {
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    delay: Option<Duration>,
+    inner: DbWelcomer,
+}
+
+#[async_trait::async_trait]
+impl Welcomer for Slow {
+    async fn welcome(&self, user_id: i32) -> anyhow::Result<()> {
+        self.started.send(()).ok();
+        match self.delay {
+            Some(d) => tokio::time::sleep(d).await,
+            None => std::future::pending::<()>().await,
+        }
+        self.inner.welcome(user_id).await
+    }
+}
+
+#[tokio::test]
+async fn enqueued_job_runs() {
+    let db = setup().await;
+    let app = router(test_state(&db));
+
+    let res = send(
+        &app,
+        json_request(
+            "POST",
+            "/users",
+            Some(json!({ "email": "ada@example.com" })),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::CREATED);
+    let id = res.json["id"].as_i64().unwrap() as i32;
+    assert_eq!(job(&db.db).await.unwrap().0, "Pending");
+
+    let welcomer = Arc::new(DbWelcomer::new(db.db.clone()));
+    let (tx, handle) = spawn_worker(&db.db, welcomer, fast_config());
+    eventually("welcomed_at to be set", || async {
+        welcomed_at(&db.db, id).await
+    })
+    .await;
+    assert_eq!(wait_for_status(&db.db, "Done").await, 1);
+    stop(tx, handle).await;
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn invalid_email_is_rejected_without_a_job() {
+    let db = setup().await;
+    let app = router(test_state(&db));
+
+    let res = send(
+        &app,
+        json_request(
+            "POST",
+            "/users",
+            Some(json!({ "email": "not-an-email" })),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(res.json["fields"]["email"].is_array());
+    assert_eq!(count(&db.db, "users").await, 0);
+    assert_eq!(count(&db.db, "apalis.jobs").await, 0);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn user_and_job_commit_together() {
+    let db = setup().await;
+    let app = router(test_state(&db));
+    // Make the job insert fail: the user insert must roll back with it.
+    db.db
+        .execute_unprepared("ALTER TABLE apalis.jobs RENAME TO jobs_gone")
+        .await
+        .unwrap();
+
+    let res = send(
+        &app,
+        json_request(
+            "POST",
+            "/users",
+            Some(json!({ "email": "ada@example.com" })),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(res.json, json!({ "error": "internal server error" }));
+    assert_eq!(count(&db.db, "users").await, 0);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn job_is_retried_until_success() {
+    let db = setup().await;
+    let app = router(test_state(&db));
+    send(
+        &app,
+        json_request(
+            "POST",
+            "/users",
+            Some(json!({ "email": "ada@example.com" })),
+            None,
+        ),
+    )
+    .await;
+
+    let flaky = Arc::new(Flaky {
+        failures: 2,
+        calls: AtomicU32::new(0),
+    });
+    let (tx, handle) = spawn_worker(&db.db, flaky.clone(), fast_config());
+    assert_eq!(wait_for_status(&db.db, "Done").await, 3);
+    assert_eq!(flaky.calls.load(Ordering::SeqCst), 3);
+    stop(tx, handle).await;
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn job_gives_up_after_max_attempts() {
+    let db = setup().await;
+    let app = router(test_state(&db));
+    send(
+        &app,
+        json_request(
+            "POST",
+            "/users",
+            Some(json!({ "email": "ada@example.com" })),
+            None,
+        ),
+    )
+    .await;
+
+    let broken = Arc::new(Flaky {
+        failures: u32::MAX,
+        calls: AtomicU32::new(0),
+    });
+    let cfg = WorkerConfig {
+        max_attempts: 2,
+        ..fast_config()
+    };
+    let (tx, handle) = spawn_worker(&db.db, broken.clone(), cfg);
+    assert_eq!(wait_for_status(&db.db, "Killed").await, 2);
+    // Several heartbeats (and fetches) later, nothing has picked it up again.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(job(&db.db).await.unwrap(), ("Killed".to_string(), 2));
+    assert_eq!(broken.calls.load(Ordering::SeqCst), 2);
+
+    // The dead job keeps its last error, which is what a dashboard or alert reads.
+    let row = db
+        .db
+        .query_one_raw(Statement::from_string(
+            db.db.get_database_backend(),
+            "SELECT last_result->>'Err' AS error FROM apalis.jobs WHERE status = 'Killed'",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let error: String = row.try_get("", "error").unwrap();
+    assert!(error.contains("smtp unavailable (call 2)"), "{error}");
+
+    // After a fix, putting it back to Pending gives it a fresh set of attempts.
+    db.db.execute_unprepared(REQUEUE_KILLED).await.unwrap();
+    assert_eq!(wait_for_status(&db.db, "Killed").await, 2);
+    eventually("the requeued job to run twice more", || async {
+        (broken.calls.load(Ordering::SeqCst) == 4).then_some(())
+    })
+    .await;
+    stop(tx, handle).await;
+    db.teardown().await;
+}
+
+/// The statement from the page's "Make it production-ready" section.
+const REQUEUE_KILLED: &str = "UPDATE apalis.jobs
+SET status = 'Pending', attempts = 0, run_at = now(),
+    lock_by = NULL, lock_at = NULL, done_at = NULL
+WHERE job_type = 'welcome' AND status = 'Killed'";
+
+#[tokio::test]
+async fn slow_job_times_out_and_is_retried() {
+    let db = setup().await;
+    let app = router(test_state(&db));
+    let res = send(
+        &app,
+        json_request(
+            "POST",
+            "/users",
+            Some(json!({ "email": "ada@example.com" })),
+            None,
+        ),
+    )
+    .await;
+    let id = res.json["id"].as_i64().unwrap() as i32;
+
+    // Every attempt hangs; the timeout ends each one, and the last one kills the job.
+    let (started, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let hanging = Arc::new(Slow {
+        started,
+        delay: None,
+        inner: DbWelcomer::new(db.db.clone()),
+    });
+    let cfg = WorkerConfig {
+        max_attempts: 2,
+        job_timeout: Duration::from_millis(100),
+        ..fast_config()
+    };
+    let (tx, handle) = spawn_worker(&db.db, hanging, cfg);
+    assert_eq!(wait_for_status(&db.db, "Killed").await, 2);
+    assert_eq!(welcomed_at(&db.db, id).await, None);
+    stop(tx, handle).await;
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn duplicate_delivery_is_harmless() {
+    let db = setup().await;
+    let id = insert_user(&db.db, "ada@example.com").await;
+    let welcomer = DbWelcomer::new(db.db.clone());
+
+    welcomer.welcome(id).await.unwrap();
+    let first = welcomed_at(&db.db, id).await.expect("set by the first run");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    welcomer.welcome(id).await.unwrap();
+    assert_eq!(welcomed_at(&db.db, id).await, Some(first));
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_the_running_job() {
+    let db = setup().await;
+    let app = router(test_state(&db));
+    let res = send(
+        &app,
+        json_request(
+            "POST",
+            "/users",
+            Some(json!({ "email": "ada@example.com" })),
+            None,
+        ),
+    )
+    .await;
+    let id = res.json["id"].as_i64().unwrap() as i32;
+
+    let (started, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let slow = Arc::new(Slow {
+        started,
+        delay: Some(Duration::from_millis(300)),
+        inner: DbWelcomer::new(db.db.clone()),
+    });
+    let (tx, handle) = spawn_worker(&db.db, slow, fast_config());
+    tokio::time::timeout(Duration::from_secs(10), started_rx.recv())
+        .await
+        .expect("job starts within 10s");
+
+    // Shut down mid-job: `worker` returns only after the job finished and was recorded.
+    stop(tx, handle).await;
+    assert!(welcomed_at(&db.db, id).await.is_some());
+    assert_eq!(job(&db.db).await.unwrap(), ("Done".to_string(), 1));
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn crashed_workers_job_is_picked_up_again() {
+    let db = setup().await;
+    let app = router(test_state(&db));
+    let res = send(
+        &app,
+        json_request(
+            "POST",
+            "/users",
+            Some(json!({ "email": "ada@example.com" })),
+            None,
+        ),
+    )
+    .await;
+    let id = res.json["id"].as_i64().unwrap() as i32;
+
+    // Worker A takes the job and hangs; then it "crashes": no ack, no more heartbeats.
+    let (started, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let hanging = Arc::new(Slow {
+        started,
+        delay: None,
+        inner: DbWelcomer::new(db.db.clone()),
+    });
+    let (_tx_a, handle_a) = spawn_worker(&db.db, hanging, fast_config());
+    tokio::time::timeout(Duration::from_secs(10), started_rx.recv())
+        .await
+        .expect("worker A starts the job");
+    handle_a.abort();
+    assert!(handle_a.await.unwrap_err().is_cancelled());
+    assert_eq!(welcomed_at(&db.db, id).await, None);
+
+    // Worker B re-enqueues it once A has missed its heartbeats, then runs it.
+    let welcomer = Arc::new(DbWelcomer::new(db.db.clone()));
+    let (tx_b, handle_b) = spawn_worker(&db.db, welcomer, fast_config());
+    eventually("welcomed_at to be set", || async {
+        welcomed_at(&db.db, id).await
+    })
+    .await;
+    // The crashed run counts as an attempt.
+    assert_eq!(wait_for_status(&db.db, "Done").await, 2);
+    stop(tx_b, handle_b).await;
+    db.teardown().await;
+}
+
+/// Panics for one user, works for everyone else.
+struct PanicsFor {
+    user_id: i32,
+    inner: DbWelcomer,
+}
+
+#[async_trait::async_trait]
+impl Welcomer for PanicsFor {
+    async fn welcome(&self, user_id: i32) -> anyhow::Result<()> {
+        if user_id == self.user_id {
+            panic!("bug in the welcome job");
+        }
+        self.inner.welcome(user_id).await
+    }
+}
+
+#[tokio::test]
+async fn panicking_job_is_killed_and_the_worker_keeps_going() {
+    let db = setup().await;
+    let app = router(test_state(&db));
+    let mut ids = Vec::new();
+    for email in ["bad@example.com", "good@example.com"] {
+        let res = send(
+            &app,
+            json_request("POST", "/users", Some(json!({ "email": email })), None),
+        )
+        .await;
+        ids.push(res.json["id"].as_i64().unwrap() as i32);
+    }
+
+    let welcomer = Arc::new(PanicsFor {
+        user_id: ids[0],
+        inner: DbWelcomer::new(db.db.clone()),
+    });
+    let (tx, handle) = spawn_worker(&db.db, welcomer, fast_config());
+    eventually("the second user to be welcomed", || async {
+        welcomed_at(&db.db, ids[1]).await
+    })
+    .await;
+    let statuses = eventually("both jobs to settle", || async {
+        let rows = db
+            .db
+            .query_all_raw(Statement::from_string(
+                db.db.get_database_backend(),
+                "SELECT status, attempts FROM apalis.jobs ORDER BY status",
+            ))
+            .await
+            .unwrap();
+        let rows: Vec<(String, i32)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.try_get("", "status").unwrap(),
+                    r.try_get("", "attempts").unwrap(),
+                )
+            })
+            .collect();
+        (rows.len() == 2 && rows.iter().all(|(s, _)| s == "Done" || s == "Killed")).then_some(rows)
+    })
+    .await;
+    // A panic is a bug, not a blip: no retries.
+    assert_eq!(
+        statuses,
+        vec![("Done".to_string(), 1), ("Killed".to_string(), 1)]
+    );
+    stop(tx, handle).await;
+    db.teardown().await;
+}
+```
+
+service চালু করে টেস্ট চালান:
+
+```bash
+cd examples/recipes
+docker compose up -d --wait
+cargo test -p recipe-background-jobs --all-features
+```
+
+## Production নোট \{#production-notes}
+
+- job যে data নিয়ে, তার একই transaction-এ job লিখুন; database-এর বাইরের queue হলে outbox ব্যবহার করুন।
+- প্রতিটি job idempotent করুন। delivery অন্তত একবার: crash, timeout বা দেরিতে আসা heartbeat একটি job দুবার চালাতে পারে।
+- queue-কে স্থির নাম দিন, job-এর argument ছোট রাখুন (id, কপি নয়), আর তাদের JSON গঠন শুধু সামঞ্জস্যপূর্ণভাবে বদলান।
+- `heartbeat_interval` ও `missed_heartbeats` স্পষ্টভাবে বসান, একটি queue-র প্রতিটি worker-এর জন্য একই, আর প্রতিটি worker-কে অনন্য নাম দিন।
+- প্রতিটি চালানোয় timeout বসান, backoff ও jitter সহ retry করুন, আর শেষ ব্যর্থতাকে `Killed` বানান।
+- process-কে একটি `job_timeout` যোগ একটি backoff ও একটি চালানোর চেয়ে বেশি shutdown সময় দিন; `SIGTERM` সামলান।
+- worker নিজস্ব process হিসেবে চালান, প্রতিটির জন্য pool অন্তত `concurrency + 2` connection রাখুন, আর error দিয়ে বের হওয়া worker restart করুন।
+- `Killed` job, পুরনো `Pending` job ও আপনার সীমার বেশি `attempts`-এর ওপর alert দিন; পুরনো `Done` row মুছুন।
+
+<Callout type="warning" title="ঠিক একবার নয়">
+কোনো queue প্রতিশ্রুতি দিতে পারে না যে তার database-এর বাইরের side effect ঠিক একবারই ঘটবে। apalis-postgres প্রতিটি job অন্তত একবার চালায়। job এমনভাবে বানান যাতে দ্বিতীয় চালানো নিরীহ হয়, অথবা ঠিক করুন যে বিরল duplicate মেনে নেওয়া যায়।
+</Callout>
+
+<Callout type="danger" title="জীবিত worker-এর job কখনও উদ্ধার হয় না">
+heartbeat check শুধু থেমে যাওয়া worker-এর job উদ্ধার করে। সুস্থ worker-এ আটকে থাকা job সেই process যতক্ষণ বাঁচে ততক্ষণ `Running` থাকে। `job_timeout` ছাড়া আর কিছুই সেটি শেষ করে না।
+</Callout>
+
+<Callout type="note" title="migration এক process থেকে চালান">
+নতুন database-এ একাধিক process থেকে একসঙ্গে `PostgresStorage::setup` ও SeaORM migration শুরু করলে ব্যর্থ হতে পারে; ঠিক তা করে আমরা একটি duplicate-key error পেয়েছি। worker চালু হওয়ার আগে এগুলো API থেকে বা আলাদা একটি migrate ধাপ থেকে চালান।
+</Callout>
+
+## বিকল্প \{#alternatives}
+
+- **`tokio::spawn`**: queue নেই, retry নেই, crash বা deploy-এ হারিয়ে যায়; যে কাজ কেউ মিস করবে না তার জন্য ঠিক আছে, ইমেইল recipe যেমন দেখায়।
+- **`underway`**: `sqlx`-এর ওপর বানানো Postgres-ভিত্তিক job ও workflow, transactional enqueue সহ; ধাপগুলোর মাঝে state সহ বহু-ধাপের job চাইলে এটি বেছে নিন।
+- **Redis সহ apalis (`apalis-redis`)**: Redis-এর ওপর একই worker কোড; transactional enqueue ছেড়ে দিতে পারলে খুব বেশি job rate-এর জন্য এটি বেছে নিন।
+- **outbox সহ cloud queue (SQS, Pub/Sub)**: producer ও consumer যখন ভিন্ন ভাষার আলাদা service, বা queue-কে database-এর চেয়ে বেশি দিন টিকতে হবে, তখন এটি বেছে নিন।
+- **`tokio-cron-scheduler`**: request-এর জবাবে নয়, সময়সূচি ধরে চলা কাজের জন্য; scheduled tasks recipe দেখুন, যা এই section-এর জন্য পরিকল্পিত।
