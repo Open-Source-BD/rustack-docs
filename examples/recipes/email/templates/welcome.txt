@@ -1,0 +1,5 @@
+Hi {{ name }},
+
+Welcome aboard. Your account is ready.
+
+If you did not sign up, you can ignore this email.

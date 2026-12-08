@@ -1,0 +1,835 @@
+---
+title: ইমেইল পাঠানো
+description: lettre ও minijinja দিয়ে Axum 0.8 API থেকে welcome ইমেইল পাঠানো, যেখানে text ও HTML সহ multipart message, HTML escaping, header-injection প্রতিরোধ, নীরব SMTP server-এর বিরুদ্ধেও কার্যকর SMTP timeout, এবং request আটকে না রাখা background send।
+level: intermediate
+prerequisites:
+  - শেয়ার্ড স্টেট
+  - রিকোয়েস্ট ভ্যালিডেশন
+---
+
+## কখন এটা দরকার \{#when-you-need-this}
+
+welcome মেইল, password reset, রসিদ: আগে বা পরে আপনার API-কে ইমেইল পাঠাতেই হবে। সরল ভার্সনে তিনটি জিনিস ভুল হয়। ধীর বা মৃত SMTP server তার জন্য অপেক্ষা করা প্রতিটি request আটকে রাখে। user-এর নাম যেমন লেখা তেমনই HTML-এ বসে, ফলে `<script>` markup হয়ে যায়। আর line break থাকা একটি মান header শেষ করে নতুন header শুরু করতে পারে, ফলে একটি "নাম" `Bcc:` যোগ করে দিতে পারে। এই recipe প্রতিটি মেইল template থেকে render করে `multipart/alternative` message বানায় (plain text আর HTML), HTML-এ যা বসে তা escape করে, header-এ পৌঁছানো যেকোনো মানে line break প্রত্যাখ্যান করে, এবং SMTP server-এর সঙ্গে কথা বলার ওপর কঠোর সময়সীমা বসায়। তারপর দেখায় কীভাবে background task থেকে পাঠালে request আর অপেক্ষাই করে না।
+
+যা লাগবে:
+
+- `DatabaseConnection` সহ একটি `AppState` ([শেয়ার্ড স্টেট](/docs/axum/state))
+- [রিকোয়েস্ট ভ্যালিডেশন](/docs/recipes/validation)-এর `AppJson` ও validation error envelope; সেখানে `AppJson`-এর কোডও দেখানো আছে
+- `AppError` আসে শেয়ার্ড `recipes-core` crate থেকে; error envelope ব্যাখ্যা করা আছে [এরর হ্যান্ডলিং](/docs/axum/error-handling)-এ
+- একটি SMTP server। development-এ এটি `examples/recipes/docker-compose.yml`-এর Mailpit: এটি port 1025-এ সব মেইল নেয় এবং port 8025-এর একটি web page-এ দেখায়, আর কোনো আসল ঠিকানায় কিছুই পৌঁছে দেয় না
+
+## কী বানাবেন \{#what-youll-build}
+
+একই input `{ "email", "name" }` সহ দুটি route:
+
+| Route | কাজ |
+| --- | --- |
+| `POST /welcome/inline` | request-এর ভেতরেই মেইল পাঠায়; SMTP server নিলে `204`, না পারলে `500` |
+| `POST /welcome` | মেইল যাচাই ও render করে, background task থেকে পাঠায়; সঙ্গে সঙ্গে `202` |
+
+যে ঠিকানা সাধারণ `local@domain` নয়, এবং যে নাম খালি, বেশি লম্বা বা control character সহ, দুটোর জন্যই `422`।
+
+```bash
+curl -s localhost:3000/welcome -H 'content-type: application/json' \
+  -d '{"email":"ann@example.test","name":"Ann"}' -i
+# 202 Accepted
+
+curl -s localhost:3000/welcome -H 'content-type: application/json' \
+  -d '{"email":"ann@example.test\r\nBcc: boss@example.test","name":"Ann"}'
+# 422  {"error":"validation failed","fields":{"email":[{"code":"invalid_address","message":"invalid_address"}]}}
+```
+
+মেইলটি দেখতে `http://localhost:8025` খুলুন: subject `Welcome, Ann!`, সঙ্গে Text ও HTML ট্যাব।
+
+## Crate যোগ করুন \{#add-the-crates}
+
+```toml title="Cargo.toml"
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+anyhow = "1"
+thiserror = "2"
+validator = { version = "0.21", features = ["derive"] }
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "aws-lc-rs", "webpki-roots", "builder", "smtp-transport", "pool"] }
+minijinja = { version = "3", features = ["serde"] }
+```
+
+`lettre` message বানায় এবং SMTP বলে। `default-features = false` দিয়ে আপনি যা লাগে তা বেছে নেন: `tokio1-rustls` হলো rustls-এর TLS সহ async transport, `aws-lc-rs` হলো rustls-এর প্রয়োজনীয় cryptography provider, `webpki-roots` হলো যে certificate authority-দের সে বিশ্বাস করে (এই দুটির একটি করে না থাকলে lettre-এর TLS compile-ই হয় না), `builder` হলো `Message` builder, `smtp-transport` হলো SMTP client, আর `pool` পাঠানোর মাঝে connection খোলা রাখে। `minijinja` template render করে; এর `serde` feature যেকোনো `Serialize` মানকে template context হিসেবে দেওয়া যায়। `AppError` ও `AppJson` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে। টেস্টে dev-dependency হিসেবে আছে `reqwest` (Mailpit-এর HTTP API-কে জিজ্ঞেস করতে), `uuid`, এবং `testing` feature সহ `recipes-core`।
+
+## ধাপগুলো \{#steps}
+
+এই ধাপগুলোর কোড হলো শেষ করা, টেস্ট করা crate। highlight করা লাইনগুলো hardening, যা [Production-ready করুন](#production-ready) ব্যাখ্যা করে; প্রথমবার পড়ার সময় ওই অংশ এড়িয়ে যেতে পারেন।
+
+<Steps>
+<Step title="মেইলের settings পড়ুন">
+
+`MailConfig::from_env` তিনটি variable পড়ে: `SMTP_URL`, `MAIL_FROM` ও `SMTP_TIMEOUT_SECS` (default 10)। `SMTP_URL` ও `MAIL_FROM` দুটোই আবশ্যক, তাই কোনো variable ভুলে গেলে server প্রথম মেইলে নয়, startup-এই থামে। Mailpit-এর জন্য URL হলো `smtp://localhost:1025`, আর আসল provider-এর জন্য এমন কিছু `smtps://user:pass@smtp.example.com`। `from_lookup` environment-এর বদলে একটি function দিয়ে কাজ করে, ফলে টেস্ট process-জুড়ে থাকা variable ছুঁয়ে না দেখেই এটি যাচাই করতে পারে।
+
+URL-এ SMTP password থাকতে পারে, তাই `Debug` implementation তার জায়গায় `[redacted]` ছাপে; log-এর কোনো `{config:?}` এটি ফাঁস করতে পারে না।
+
+```rust title="src/config.rs" {39-47}
+//! Mail settings, read from the environment.
+
+use std::{fmt, time::Duration};
+
+use anyhow::Context;
+
+#[derive(Clone)]
+pub struct MailConfig {
+    /// `smtp://localhost:1025` (Mailpit), `smtps://user:pass@smtp.example.com` (TLS from the first byte).
+    pub smtp_url: String,
+    /// The sender, as `Name <address>` or a bare address.
+    pub from: String,
+    /// Covers connecting and every wait for the server's reply.
+    pub timeout: Duration,
+}
+
+impl MailConfig {
+    /// Read `SMTP_URL`, `MAIL_FROM` and `SMTP_TIMEOUT_SECS` (default 10).
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Like `from_env`, with the variables supplied by `var` (handy in tests).
+    pub fn from_lookup(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let timeout_secs = match var("SMTP_TIMEOUT_SECS") {
+            Some(raw) => raw
+                .parse::<u64>()
+                .context("SMTP_TIMEOUT_SECS must be a whole number of seconds")?,
+            None => 10,
+        };
+        Ok(Self {
+            smtp_url: var("SMTP_URL").context("SMTP_URL must be set")?,
+            from: var("MAIL_FROM").context("MAIL_FROM must be set")?,
+            timeout: Duration::from_secs(timeout_secs),
+        })
+    }
+}
+
+// The SMTP URL can carry the password (`smtps://user:pass@host`), so it never reaches a log.
+impl fmt::Debug for MailConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailConfig")
+            .field("smtp_url", &"[redacted]")
+            .field("from", &self.from)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+```
+
+</Step>
+<Step title="template লিখুন">
+
+প্রতিটি মেইল একই base name-এর তিনটি ছোট template: subject, plain-text body ও HTML body। `{{ name }}` হলো মান বসার জায়গা।
+
+```text title="templates/welcome.subject.txt"
+Welcome, {{ name }}!
+```
+
+```text title="templates/welcome.txt"
+Hi {{ name }},
+
+Welcome aboard. Your account is ready.
+
+If you did not sign up, you can ignore this email.
+```
+
+```html title="templates/welcome.html"
+<!doctype html>
+<html>
+  <body>
+    <p>Hi {{ name }},</p>
+    <p>Welcome aboard. Your account is ready.</p>
+    <p>If you did not sign up, you can ignore this email.</p>
+  </body>
+</html>
+```
+
+</Step>
+<Step title="mailer বানান">
+
+`Mailer::new` URL থেকে SMTP transport তৈরি করে, timeout ও connection pool সহ (`pool` feature pooling default-এ চালু করে), sender parse করে এবং template-গুলো একটি `minijinja::Environment`-এ লোড করে। `include_str!` template-এর লেখা binary-র ভেতরে ঢুকিয়ে দেয়, তাই run time-এ খুঁজে বের করার কোনো file থাকে না। যে template-এর নাম `.html` দিয়ে শেষ, environment তার সবকিছুর HTML escape করে, বাকিগুলো যেমন আছে তেমন রাখে; ফলে নামে থাকা `<script>` HTML অংশে `&lt;script&gt;` হয়, আর text অংশে যেমন টাইপ করা তেমনই থাকে।
+
+`build` তিনটি template render করে একটি `multipart/alternative` message বানায়: mail client HTML অংশ দেখায়, আর যে client তা পারে না (বা যিনি HTML বন্ধ করে রেখেছেন) সে text অংশ দেখায়। `deliver` message-টি SMTP server-কে দেয়, আর `send` হলো দুটো একসঙ্গে। `MailError`-এ প্রতিটি ব্যর্থতার জন্য একটি variant আছে, আর `From<MailError> for AppError` ঠিক করে client কী দেখবে: খারাপ ঠিকানা caller-এর ভুল, তাই তা `422` envelope (`fields.email`, code `invalid_address`) হয়; বাকি সবকিছু আমাদের দায়, তাই তা generic `500` হয় আর আসল error log হয়।
+
+```rust title="src/mailer.rs" {30-31,60,92-94,101-106,118-128}
+//! Render a template set into a multipart message and hand it to an SMTP server.
+
+use std::time::Duration;
+
+use anyhow::Context;
+use lettre::{
+    Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    message::{Mailbox, MultiPart},
+};
+use minijinja::{
+    Environment,
+    value::{Serde, Value},
+};
+use recipes_core::AppError;
+use serde::Serialize;
+use validator::{ValidationError, ValidationErrors};
+
+use crate::config::MailConfig;
+
+#[derive(Debug, thiserror::Error)]
+pub enum MailError {
+    #[error("invalid email address")]
+    InvalidAddress,
+    #[error("template error: {0}")]
+    Template(#[from] minijinja::Error),
+    #[error("could not build the message: {0}")]
+    Message(#[from] lettre::error::Error),
+    #[error("smtp error: {0}")]
+    Transport(#[from] lettre::transport::smtp::Error),
+    #[error("the SMTP server did not answer in time")]
+    Timeout,
+}
+
+impl From<MailError> for AppError {
+    fn from(err: MailError) -> Self {
+        match err {
+            // The caller's address is the caller's problem: the usual 422 envelope.
+            MailError::InvalidAddress => {
+                let mut errors = ValidationErrors::new();
+                errors.add("email", ValidationError::new("invalid_address"));
+                AppError::Validation(errors)
+            }
+            // Everything else is ours. `AppError::Internal` logs it and sends a generic 500.
+            other => AppError::Internal(anyhow::Error::new(other)),
+        }
+    }
+}
+
+pub struct Mailer {
+    transport: AsyncSmtpTransport<Tokio1Executor>,
+    from: Mailbox,
+    timeout: Duration,
+    templates: Environment<'static>,
+}
+
+impl Mailer {
+    pub fn new(config: &MailConfig) -> anyhow::Result<Self> {
+        let transport = AsyncSmtpTransport::<Tokio1Executor>::from_url(&config.smtp_url)
+            .context("SMTP_URL is not a valid smtp:// or smtps:// URL")?
+            .timeout(Some(config.timeout))
+            .build();
+        let from = config
+            .from
+            .parse()
+            .context("MAIL_FROM is not a valid mailbox")?;
+
+        // `.html` templates are HTML-escaped automatically; `.txt` ones are not.
+        let mut templates = Environment::new();
+        templates.add_template(
+            "welcome.subject.txt",
+            include_str!("../templates/welcome.subject.txt"),
+        )?;
+        templates.add_template("welcome.txt", include_str!("../templates/welcome.txt"))?;
+        templates.add_template("welcome.html", include_str!("../templates/welcome.html"))?;
+
+        Ok(Self {
+            transport,
+            from,
+            timeout: config.timeout,
+            templates,
+        })
+    }
+
+    /// Render `<template>.subject.txt`, `<template>.txt` and `<template>.html` into a
+    /// `multipart/alternative` message. No network I/O happens here.
+    pub fn build(
+        &self,
+        to: &str,
+        template: &str,
+        ctx: impl Serialize,
+    ) -> Result<Message, MailError> {
+        // `Address` accepts only a plain `local@domain`: CR, LF, spaces and `<>` are rejected,
+        // so nothing in `to` can add a header.
+        let to: Address = to.parse().map_err(|_| MailError::InvalidAddress)?;
+
+        let ctx = Value::from(Serde(&ctx));
+        let render = |suffix: &str| -> Result<String, MailError> {
+            let name = format!("{template}.{suffix}");
+            Ok(self.templates.get_template(&name)?.render(ctx.clone())?)
+        };
+        // A subject is one line. Turning every control character into a space means a
+        // value that reaches the subject can never start another header.
+        let subject: String = render("subject.txt")?
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+
+        Ok(Message::builder()
+            .from(self.from.clone())
+            .to(Mailbox::new(None, to))
+            .subject(subject.trim())
+            .multipart(MultiPart::alternative_plain_html(
+                render("txt")?,
+                render("html")?,
+            ))?)
+    }
+
+    /// Hand a built message to the SMTP server. Fails within the configured timeout.
+    ///
+    /// The transport's own timeout covers connecting and each read once a connection is
+    /// up, but a server that accepts the connection and then never answers can still hold
+    /// a send open. This outer timeout bounds the whole delivery.
+    pub async fn deliver(&self, message: Message) -> Result<(), MailError> {
+        tokio::time::timeout(self.timeout, self.transport.send(message))
+            .await
+            .map_err(|_| MailError::Timeout)??;
+        Ok(())
+    }
+
+    /// Build and deliver in one call.
+    pub async fn send(
+        &self,
+        to: &str,
+        template: &str,
+        ctx: impl Serialize,
+    ) -> Result<(), MailError> {
+        self.deliver(self.build(to, template, ctx)?).await
+    }
+}
+```
+
+</Step>
+<Step title="request-এর ভেতরে পাঠান">
+
+input type-এ শুধু সেই দুটি field আছে যা client ঠিক করতে পারে। `name` subject-এ যায়, তাই `no_control_chars` check কোনো template চলার আগেই CR বা LF প্রত্যাখ্যান করে। `welcome_inline` যাচাই করে, পাঠায়, এবং SMTP server message নিলে `204` দেয়। এটি সবচেয়ে সরল কাজ-করা উপায়, আর response সত্যি কথা বলে: মেইল না গেলে request `500`-এ ব্যর্থ হয়। দাম হলো request ততক্ষণ চলে যতক্ষণ SMTP কথোপকথন চলে, যার ওপর সীমা বসায় timeout।
+
+এটি `src/handlers.rs`-এর প্রথম অর্ধেক; বাকিটা পরের ধাপে।
+
+```rust title="src/handlers.rs" {13,17-23}
+use axum::{extract::State, http::StatusCode};
+use recipes_core::{AppError, AppJson};
+use serde::Deserialize;
+use serde_json::json;
+use validator::{Validate, ValidationError};
+
+use crate::EmailState;
+
+#[derive(Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct WelcomeInput {
+    pub email: String,
+    #[validate(length(min = 1, max = 100), custom(function = "no_control_chars"))]
+    pub name: String,
+}
+
+/// The name goes into the subject line, so a CR or LF has no business in it.
+fn no_control_chars(name: &str) -> Result<(), ValidationError> {
+    if name.chars().any(char::is_control) {
+        return Err(ValidationError::new("control_characters"));
+    }
+    Ok(())
+}
+
+/// Send inside the request: the answer says whether the mail was handed to the SMTP
+/// server. A slow or dead server makes the request slow, bounded by the SMTP timeout.
+pub async fn welcome_inline(
+    State(state): State<EmailState>,
+    AppJson(input): AppJson<WelcomeInput>,
+) -> Result<StatusCode, AppError> {
+    input.validate()?;
+    state
+        .mailer
+        .send(&input.email, "welcome", json!({ "name": input.name }))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+```
+
+</Step>
+<Step title="background task থেকে পাঠান">
+
+`welcome` সস্তা, local কাজটি request-এর ভেতরেই করে: যাচাই করে, আর `build` ঠিকানা check করে ও template render করে, তাই প্রতিটি `422` এখনও response হিসেবেই আসে। শুধু SMTP কথোপকথন `tokio::spawn`-এ যায়। task-টি তৈরি message ও `Arc<Mailer>`-এর একটি clone-এর মালিক, আর পাঠানো ব্যর্থ হলে error log করে, কারণ গ্রহণ করার মতো কেউ বাকি নেই। request `202 Accepted` দেয়: "পেয়েছি, এখনও পৌঁছায়নি"।
+
+`tokio::spawn` টেকসই নয়। task শেষ হওয়ার আগে process থেমে গেলে মেইল হারিয়ে যায় এবং কেউ তা আবার চেষ্টা করে না; [Production নোট](#production-notes) দেখুন। টেকসই queue হলো background jobs recipe-এর কাজ।
+
+```rust title="src/handlers.rs" {8-10,12-17}
+/// Check and render now, deliver in the background: the request never waits for SMTP.
+/// A bad address is still a `422`, because `build` fails before anything is spawned.
+pub async fn welcome(
+    State(state): State<EmailState>,
+    AppJson(input): AppJson<WelcomeInput>,
+) -> Result<StatusCode, AppError> {
+    input.validate()?;
+    let message = state
+        .mailer
+        .build(&input.email, "welcome", json!({ "name": input.name }))?;
+
+    let mailer = state.mailer.clone();
+    tokio::spawn(async move {
+        if let Err(error) = mailer.deliver(message).await {
+            tracing::error!(%error, "welcome email was not delivered");
+        }
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+```
+
+</Step>
+<Step title="route জুড়ুন">
+
+`EmailState` শেয়ার্ড `AppState` ও একটি `Arc`-এ থাকা `Mailer` ধরে রাখে, ফলে প্রতি request-এ state clone করলে SMTP transport বা template clone হয় না। `FromRef` থাকায় যে core extractor-এর `AppState` লাগে সেগুলো কাজ করতে থাকে।
+
+```rust title="src/lib.rs"
+//! Sending email: templates, a multipart message, SMTP with a timeout.
+
+mod config;
+pub mod handlers;
+mod mailer;
+
+use std::sync::Arc;
+
+use axum::{Router, extract::FromRef, routing::post};
+use recipes_core::AppState;
+
+pub use config::MailConfig;
+pub use mailer::{MailError, Mailer};
+
+#[derive(Clone)]
+pub struct EmailState {
+    pub app: AppState,
+    pub mailer: Arc<Mailer>,
+}
+
+impl EmailState {
+    pub fn new(app: AppState, mailer: Mailer) -> Self {
+        Self {
+            app,
+            mailer: Arc::new(mailer),
+        }
+    }
+}
+
+impl FromRef<EmailState> for AppState {
+    fn from_ref(state: &EmailState) -> AppState {
+        state.app.clone()
+    }
+}
+
+pub fn router(state: EmailState) -> Router {
+    Router::new()
+        .route("/welcome", post(handlers::welcome))
+        .route("/welcome/inline", post(handlers::welcome_inline))
+        .with_state(state)
+}
+```
+
+</Step>
+<Step title="চালান">
+
+Mailpit চালু করুন, `.env.example` কপি করে `.env` বানান (এটি Mailpit-এর জন্য `SMTP_URL`, `MAIL_FROM` ও `SMTP_TIMEOUT_SECS` সেট করে) এবং example চালান:
+
+```bash
+cd examples/recipes
+docker compose up -d --wait
+cargo run -p recipe-email --example serve
+```
+
+```rust title="examples/serve.rs"
+//! `cargo run -p recipe-email --example serve`
+use recipe_email::{EmailState, MailConfig, Mailer, router};
+use recipes_core::{AppState, Config, init_tracing};
+use sea_orm::Database;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    init_tracing();
+    let config = Config::from_env()?;
+    let db = Database::connect(&config.database_url).await?;
+    let mailer = Mailer::new(&MailConfig::from_env()?)?;
+    let addr = config.app_addr.clone();
+    let app = router(EmailState::new(AppState { db, config }, mailer));
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!(%addr, "listening");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+```
+
+</Step>
+</Steps>
+
+## Production-ready করুন \{#production-ready}
+
+উপরের কোড ইতিমধ্যেই hardened ভার্সন। প্রথমবার পড়ার সময় এই অংশ এড়িয়ে যেতে পারেন, আর ship করার আগে ফিরে আসুন। প্রতিটি পয়েন্ট বলে কেন এই সিদ্ধান্ত, আর এটি না থাকলে কী ভাঙে।
+
+**প্রতিটি অপেক্ষায় timeout, যেগুলো কখনও শেষ হয় না সেগুলোতেও।** সীমা না থাকলে ধীর SMTP server মেইল পাঠানো প্রতিটি request আটকে রাখে, আর যথেষ্ট সংখ্যক request আপনার connection বা worker task ফুরিয়ে দেয়। transport-এর `.timeout(Some(..))` connection-এর জন্য lettre-এর নিজস্ব সীমা বসায়। `127.0.0.1`-এর port 1 সঙ্গে সঙ্গে "connection refused" দিয়ে ব্যর্থ হয়, তাই তার বিরুদ্ধে টেস্ট (`unreachable_smtp_fails_fast`) খুব কম প্রমাণ করে। যে ব্যর্থতা request আটকে দেয় তা হলো এমন server যা TCP connection নেয় তারপর কিছুই বলে না, যেমন packet চুপচাপ ফেলে দেওয়া firewall বা আটকে যাওয়া relay। `silent_smtp_server_times_out` টেস্ট এমন একটি `TcpListener` চালায় যা accept করে কিন্তু কিছুই লেখে না, এবং শুধু transport-এর timeout থাকলে সেই send শেষ হয়নি: টেস্ট চালানোই আটকে গিয়েছিল। তাই `deliver` পুরো send-কে `tokio::time::timeout`-এ মুড়ে `MailError::Timeout` ফেরত দেয়। timeout কয়েক সেকেন্ডের মধ্যে রাখুন (default 10); যে mail provider-এর বেশি সময় লাগে, সতর্কতা দিতে হবে তার ওপরই।
+
+**উত্তর SMTP-র ওপর নির্ভর না করলে request-কে SMTP-র জন্য অপেক্ষা করাবেন না।** `POST /welcome` background task থেকে পাঠায়, আর `spawned_send_does_not_wait_for_smtp` টেস্ট দেখায় SMTP server নীরব থাকা অবস্থায়ও সেটি এক সেকেন্ডের কম সময়ে উত্তর দিচ্ছে। দাম হলো `202`-এর অর্থ নিয়ে সততা: মেইল এখনও পাঠানো হয়নি। `tokio::spawn`-এর কোনো স্মৃতি নেই: task চলার সময় deploy, crash বা `SIGTERM` হলে মেইল হারায়, ব্যর্থ send log হয়ে ভুলে যাওয়া হয়, আর কেউ তা আবার চেষ্টা করে না। যে মেইল user আবার চাইতে পারে (resend বোতাম) তার জন্য এটি ঠিক আছে। যা অবশ্যই পৌঁছাতে হবে (একটি রসিদ, user যে password reset-এর অপেক্ষায় আছে) তার জন্য queue-তে একটি row রাখুন এবং retry সহ একটি worker দিয়ে পাঠান; এটি background jobs recipe-এর বিষয়, যা এই section-এ আসবে বলে পরিকল্পিত।
+
+**Header injection।** ইমেইলে line break একটি header শেষ করে দেয়। header-এ বসানো `\r\n` সহ একটি মান প্রেরককে নতুন header শুরু করতে দেয়: `Bcc: someone@else.test` একটি welcome মেইলকে spam relay বানিয়ে দেয়। দুটি স্তর এটি ঠেকায়। প্রাপককে `lettre::Address`-এ parse করা হয়, যা শুধু সাধারণ `local@domain` নেয় (line break নয়, space নয়, `<>` নয়), আর `build` অন্য কিছু ঘটার আগেই `InvalidAddress` দিয়ে ব্যর্থ হয়। নামটি subject-এ যায়, তাই handler তাতে control character প্রত্যাখ্যান করে, আর দ্বিতীয় প্রতিরক্ষা হিসেবে `build` render করা subject-এর প্রতিটি control character-কে space দিয়ে বদলে দেয়। `header_injection_is_rejected` handler যাচাই করে (`422`, আর ঠিকানার জন্য বা `Bcc` লক্ষ্যের জন্য Mailpit-এ কিছুই নেই), এবং `mailer_neutralises_crlf_in_the_subject` খারাপ নাম দিয়ে সরাসরি mailer-কে ডাকে।
+
+**HTML escape হোক template-এর নামে, স্মৃতির ভরসায় নয়।** environment `.html` template-এ render হওয়া প্রতিটি মান escape করে। এটি না থাকলে `<script>x</script>`-এর মতো একটি নাম আপনার user-এর mail client-এ, বা যে admin tool-এ support কর্মীরা মেইল পড়েন সেখানে markup হয়ে যায়। text অংশ HTML নয়, তাই তা যেমন লেখা তেমনই render হয়। user-এর দেওয়া লেখাকে `|safe` বা `Markup` দিয়ে নিরাপদ চিহ্নিত করবেন না।
+
+**সবসময় text অংশ পাঠান।** `MultiPart::alternative_plain_html` দুটি body-ই একটি message-এ রাখে। শুধু HTML অংশ থাকা মেইল spam হিসেবে ধরা পড়ার সম্ভাবনা বেশি, আর কিছু client (এবং মানুষ) শুধু text পড়ে।
+
+**যা দরকার নেই তা log করবেন না।** ব্যর্থতার log-এ error আছে কিন্তু প্রাপক বা body নেই: ইমেইল ঠিকানা ব্যক্তিগত তথ্য, আর body-তে reset link থাকতে পারে। মেলাতে হলে user id বা request id log করুন।
+
+**একটি transport, একবার তৈরি।** `Mailer::new` startup-এ চলে এবং `Mailer` শেয়ার করা হয়। pool প্রতিবার connection, TLS handshake ও login-এর দাম না দিয়ে connection আবার ব্যবহার করে। খারাপ `SMTP_URL` বা `MAIL_FROM` server-কে প্রথম send-এ নয়, startup-এই থামিয়ে দেয়।
+
+**প্রতি environment-এ আলাদা `SMTP_URL`।** development-এ এটি Mailpit (`smtp://localhost:1025`), যেখানে মেইল কোনো আসল জায়গায় যায় না; CI-তেও তাই, প্রতিটি টেস্ট নিজের প্রাপক ব্যবহার করে যাতে সব টেস্ট একটি Mailpit ভাগ করে সমান্তরালে চলতে পারে; production-এ TLS সহ একটি provider (নিচের নোট দেখুন)। database-এ আসল গ্রাহকের ঠিকানা থাকা অবস্থায় development বা staging-কে কখনও আসল SMTP provider-এ নির্দেশ করবেন না।
+
+**Deliverability: SPF, DKIM ও DMARC।** গ্রহণকারী server আপনার পাঠানো domain-এর তিনটি DNS record দেখে ঠিক করে আপনার মেইল আসল কি না। record-গুলো আপনি DNS-এ প্রকাশ করেন; সঠিক মান আপনার mail provider জানিয়ে দেয়।
+
+- **SPF** হলো আপনার domain-এর একটি `TXT` record, যাতে সেই domain-এর হয়ে মেইল পাঠানোর অনুমতি পাওয়া server-গুলোর তালিকা থাকে। গ্রহণকারী server তার সঙ্গে যে IP address connect করেছে তা ওই তালিকার সঙ্গে মেলায়।
+- **DKIM** হলো একটি signature। আপনার পাঠানো server private key দিয়ে message-এ sign করে, আর আপনি public key প্রকাশ করেন `<selector>._domainkey.<your domain>`-এ একটি `TXT` record হিসেবে। গ্রহণকারী signature যাচাই করে, যা দেখায় মেইলটি ওই domain sign করেছে এবং পথে বদলায়নি। `lettre` message sign করে না; আপনি যে SMTP provider বা relay দিয়ে পাঠান সেটিই করে।
+- **DMARC** হলো `_dmarc.<your domain>`-এর একটি `TXT` record। এটি বলে মেইলকে SPF বা DKIM পাস করতে হবে **এবং** যে domain পাস করেছে তা দৃশ্যমান `From` ঠিকানার domain-এর সঙ্গে মিলতে (align করতে) হবে, আর যে মেইল ব্যর্থ হয় তার ব্যাপারে গ্রহণকারীরা কী করবে: `none` (শুধু report), `quarantine` (spam folder) বা `reject`। এটি একটি ঠিকানাও (`rua=`) জানাতে পারে, যেখানে report আসে। `p=none` দিয়ে শুরু করুন, report পড়ুন, তারপর কঠোর করুন।
+
+তিনটি ছাড়া নিজের domain থেকে পাঠালে welcome মেইল spam folder-এ যায়, বা প্রত্যাখ্যাত হয়।
+
+## টেস্ট করুন \{#test-it}
+
+টেস্ট চলে `docker-compose.yml`-এর Mailpit service-এর বিরুদ্ধে। প্রতিটি টেস্ট নিজের প্রাপকের (`<uuid>@example.test`) কাছে পাঠায় এবং Mailpit-এর HTTP API-কে ওই ঠিকানার মেইল জিজ্ঞেস করে (`GET /api/v1/search?query=to:"..."`), পাঁচ সেকেন্ড পর্যন্ত poll করে, তাই সবাই একটি Mailpit ভাগ করে সমান্তরালে চলে। `TestDb` প্রতিটি টেস্টকে `AppState`-এর জন্য নিজের Postgres database দেয়। timeout টেস্টগুলো Mailpit ব্যবহার করে না: একটি এমন port-এ connect করে যা প্রত্যাখ্যান করে, আরেকটি একটি local `TcpListener` চালায় যা accept করে কিন্তু কখনও উত্তর দেয় না।
+
+`tests/email.rs`-এ আছে welcome মেইল (subject `Welcome, Ann!`, Text ও HTML দুটি body-ই), inline route (response আসার সময় মেইল ইতিমধ্যেই Mailpit-এ), HTML অংশে escaping ও text অংশে না হওয়া, ঠিকানা ও নাম দিয়ে header injection (`422`, আর `Bcc` লক্ষ্যে কোনো message নেই), mailer-এর নিজস্ব subject check, কোনো network I/O-র আগেই ব্যর্থ হওয়া অবৈধ ঠিকানা, `Transport` error সহ ৩ সেকেন্ডের মধ্যে ব্যর্থ হওয়া অগম্য server, ৩ সেকেন্ডের মধ্যে `Timeout` দেওয়া নীরব server, TLS handshake শুরু করা একটি `smtps://` URL (crypto provider না থাকলে এখানে panic হয়), নীরব server-এর বিরুদ্ধে এক সেকেন্ডের কমে উত্তর দেওয়া background route, মৃত server-এর জন্য generic body সহ `500` দেওয়া inline route, এবং configuration reader।
+
+```rust title="tests/email.rs"
+use std::time::{Duration, Instant};
+
+use axum::{Router, http::StatusCode};
+use recipe_email::{EmailState, MailConfig, MailError, Mailer, router};
+use recipes_core::testing::{TestDb, json_request, send, test_state};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+const MAILPIT: &str = "http://localhost:8025";
+
+fn config(smtp_url: &str, timeout_secs: u64) -> MailConfig {
+    MailConfig {
+        smtp_url: smtp_url.to_string(),
+        from: "Recipes <noreply@example.test>".to_string(),
+        timeout: Duration::from_secs(timeout_secs),
+    }
+}
+
+/// A recipient nobody else uses, so tests share one Mailpit and still run in parallel.
+fn unique_recipient() -> String {
+    format!("{}@example.test", uuid::Uuid::new_v4().simple())
+}
+
+struct Ctx {
+    app: Router,
+    db: TestDb,
+}
+
+async fn setup(smtp_url: &str, timeout_secs: u64) -> Ctx {
+    let db = TestDb::new().await.unwrap();
+    let mailer = Mailer::new(&config(smtp_url, timeout_secs)).unwrap();
+    let state = EmailState::new(test_state(&db), mailer);
+    Ctx {
+        app: router(state),
+        db,
+    }
+}
+
+/// Poll Mailpit until a message for `recipient` arrives (up to 5 s) and return its detail.
+async fn wait_for_message(recipient: &str) -> Value {
+    let client = reqwest::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let found = search(&client, recipient).await;
+        if let Some(id) = found.first().and_then(|m| m["ID"].as_str()) {
+            return client
+                .get(format!("{MAILPIT}/api/v1/message/{id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no message for {recipient} within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn search(client: &reqwest::Client, recipient: &str) -> Vec<Value> {
+    let res: Value = client
+        .get(format!("{MAILPIT}/api/v1/search"))
+        .query(&[("query", format!("to:\"{recipient}\""))])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    res["messages"].as_array().cloned().unwrap_or_default()
+}
+
+fn welcome(email: &str, name: &str) -> axum::http::Request<axum::body::Body> {
+    json_request(
+        "POST",
+        "/welcome",
+        Some(json!({ "email": email, "name": name })),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn welcome_mail_has_text_and_html() {
+    let ctx = setup("smtp://localhost:1025", 10).await;
+    let to = unique_recipient();
+
+    let res = send(&ctx.app, welcome(&to, "Ann")).await;
+    assert_eq!(res.status, StatusCode::ACCEPTED);
+
+    let msg = wait_for_message(&to).await;
+    assert_eq!(msg["Subject"], "Welcome, Ann!");
+    assert!(msg["HTML"].as_str().unwrap().contains("Hi Ann,"));
+    assert!(msg["Text"].as_str().unwrap().contains("Hi Ann,"));
+    assert_eq!(msg["From"]["Address"], "noreply@example.test");
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn inline_route_delivers_before_it_answers() {
+    let ctx = setup("smtp://localhost:1025", 10).await;
+    let to = unique_recipient();
+
+    let res = send(
+        &ctx.app,
+        json_request(
+            "POST",
+            "/welcome/inline",
+            Some(json!({ "email": to, "name": "Ann" })),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT);
+
+    // No polling: the mail is already in Mailpit when the response arrives.
+    let found = search(&reqwest::Client::new(), &to).await;
+    assert_eq!(found.len(), 1);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn html_is_escaped() {
+    let ctx = setup("smtp://localhost:1025", 10).await;
+    let to = unique_recipient();
+
+    let res = send(&ctx.app, welcome(&to, "<script>x</script>")).await;
+    assert_eq!(res.status, StatusCode::ACCEPTED);
+
+    let msg = wait_for_message(&to).await;
+    let html = msg["HTML"].as_str().unwrap();
+    assert!(html.contains("&lt;script&gt;"), "html: {html}");
+    assert!(!html.contains("<script>"), "html: {html}");
+    // The plain-text part is not HTML, so it is not escaped.
+    assert!(msg["Text"].as_str().unwrap().contains("<script>x</script>"));
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn header_injection_is_rejected() {
+    let ctx = setup("smtp://localhost:1025", 10).await;
+    let victim = format!("{}@d.test", uuid::Uuid::new_v4().simple());
+    let to = unique_recipient();
+
+    // CR/LF in the address.
+    let res = send(&ctx.app, welcome(&format!("{to}\r\nBcc: {victim}"), "Ann")).await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(res.json["fields"]["email"][0]["code"], "invalid_address");
+
+    // CR/LF in the name, which ends up in the subject.
+    let res = send(&ctx.app, welcome(&to, &format!("Ann\r\nBcc: {victim}"))).await;
+    assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(res.json["fields"]["name"].is_array());
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let client = reqwest::Client::new();
+    assert!(search(&client, &victim).await.is_empty());
+    assert!(search(&client, &to).await.is_empty());
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn mailer_neutralises_crlf_in_the_subject() {
+    // Defence in depth: even if a caller skips the handler's validation, the mailer
+    // never lets a rendered subject span lines.
+    let mailer = Mailer::new(&config("smtp://localhost:1025", 10)).unwrap();
+    let to = unique_recipient();
+    let victim = format!("{}@d.test", uuid::Uuid::new_v4().simple());
+
+    mailer
+        .send(
+            &to,
+            "welcome",
+            json!({ "name": format!("Ann\r\nBcc: {victim}") }),
+        )
+        .await
+        .unwrap();
+
+    let msg = wait_for_message(&to).await;
+    let subject = msg["Subject"].as_str().unwrap();
+    assert!(!subject.contains(['\r', '\n']), "subject: {subject:?}");
+    assert!(msg["Bcc"].as_array().is_none_or(|b| b.is_empty()));
+    let found = search(&reqwest::Client::new(), &victim).await;
+    assert!(found.is_empty());
+}
+
+#[tokio::test]
+async fn invalid_address_is_an_error_before_any_network_io() {
+    let mailer = Mailer::new(&config("smtp://127.0.0.1:1", 2)).unwrap();
+    let err = mailer
+        .send("not-an-address", "welcome", json!({ "name": "Ann" }))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MailError::InvalidAddress));
+}
+
+#[tokio::test]
+async fn unreachable_smtp_fails_fast() {
+    let mailer = Mailer::new(&config("smtp://127.0.0.1:1", 2)).unwrap();
+    let started = Instant::now();
+    let err = mailer
+        .send(&unique_recipient(), "welcome", json!({ "name": "Ann" }))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MailError::Transport(_)), "got {err:?}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// A server that accepts the TCP connection and then never says a word: a firewall
+/// that drops packets, a hung relay. Connection refused is the easy failure; this is
+/// the one that hangs a request without a timeout.
+async fn blackhole() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("smtp://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket); // keep it open, write nothing
+        }
+    });
+    (url, task)
+}
+
+#[tokio::test]
+async fn silent_smtp_server_times_out() {
+    let (url, _server) = blackhole().await;
+    let mailer = Mailer::new(&config(&url, 2)).unwrap();
+    let started = Instant::now();
+    let err = mailer
+        .send(&unique_recipient(), "welcome", json!({ "name": "Ann" }))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MailError::Timeout), "got {err:?}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn smtps_starts_a_tls_handshake() {
+    // The crypto provider and root certificates are compile-time choices; a missing one
+    // panics when the first TLS connection is configured. The silent server never
+    // finishes the handshake, so this ends in the timeout, not in a panic.
+    let (url, _server) = blackhole().await;
+    let mailer = Mailer::new(&config(&url.replace("smtp://", "smtps://"), 1)).unwrap();
+    let err = mailer
+        .send(&unique_recipient(), "welcome", json!({ "name": "Ann" }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MailError::Timeout | MailError::Transport(_)),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn spawned_send_does_not_wait_for_smtp() {
+    let (url, _server) = blackhole().await;
+    let ctx = setup(&url, 5).await;
+
+    let started = Instant::now();
+    let res = send(&ctx.app, welcome(&unique_recipient(), "Ann")).await;
+    assert_eq!(res.status, StatusCode::ACCEPTED);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn inline_send_reports_a_dead_smtp_server_as_500() {
+    let ctx = setup("smtp://127.0.0.1:1", 2).await;
+    let started = Instant::now();
+    let res = send(
+        &ctx.app,
+        json_request(
+            "POST",
+            "/welcome/inline",
+            Some(json!({ "email": unique_recipient(), "name": "Ann" })),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(res.json["error"], "internal server error");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    ctx.db.teardown().await;
+}
+
+#[test]
+fn config_reads_the_environment_with_a_default_timeout() {
+    let cfg = MailConfig::from_lookup(|k| match k {
+        "SMTP_URL" => Some("smtps://user:secret@smtp.example.com".into()),
+        "MAIL_FROM" => Some("App <app@example.com>".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(cfg.timeout, Duration::from_secs(10));
+    assert!(!format!("{cfg:?}").contains("secret"));
+
+    let err = MailConfig::from_lookup(|_| None).unwrap_err();
+    assert!(err.to_string().contains("SMTP_URL"));
+}
+```
+
+service চালু করে টেস্ট চালান:
+
+```bash
+cd examples/recipes
+docker compose up -d --wait
+cargo test -p recipe-email --all-features
+```
+
+## Production নোট \{#production-notes}
+
+- SMTP transport-এ এবং পুরো send-এর ওপর timeout বসান; শুধু বন্ধ port-এর বিরুদ্ধে নয়, accept করে কখনও উত্তর না দেওয়া server-এর বিরুদ্ধেও টেস্ট করুন।
+- উত্তর SMTP-র ওপর নির্ভর না করলে request-কে SMTP-র জন্য অপেক্ষা করাবেন না; background task থেকে পাঠান, আর মনে রাখবেন crash বা deploy-এ `tokio::spawn` হারিয়ে যায়।
+- যা অবশ্যই পৌঁছাতে হবে তা retry সহ queue দিয়ে পাঠান (background jobs recipe)।
+- header-এ পৌঁছানো প্রতিটি মানে line break প্রত্যাখ্যান করুন, এবং প্রাপককে ঠিকানা হিসেবে parse করুন।
+- স্বয়ংক্রিয় escaping সহ template থেকে HTML render করুন, এবং সবসময় text অংশ রাখুন।
+- `smtps://` (port 465) বা `smtp://host:587?tls=required` ব্যবহার করুন; development ছাড়া কখনও সাধারণ `smtp://` নয়।
+- যে domain থেকে পাঠান তার জন্য SPF, DKIM ও DMARC প্রকাশ করুন।
+- `SMTP_URL` (এতে password থাকে) secret store-এ রাখুন, প্রতি environment-এ একটি মান।
+
+<Callout type="warning" title="ডিফল্ট smtp:// URL এনক্রিপ্টেড নয়">
+`tls` parameter ছাড়া `smtp://host:port` SMTP password সহ সবকিছু plain text-এ পাঠায়। localhost-এর Mailpit-এর জন্য এটি ঠিক, অন্য কোথাও ভুল। `smtp://...?tls=opportunistic` শুধু তখনই আপগ্রেড করে যখন server প্রস্তাব দেয়, ফলে মাঝখানের আক্রমণকারী সেই প্রস্তাব সরিয়ে দিতে পারে। `smtps://` বা `?tls=required` ব্যবহার করুন।
+</Callout>
+
+<Callout type="danger" title="যাচাই না করা মান কখনও header-এ বসাবেন না">
+user input থেকে বানানো subject, প্রাপক, `Reply-To` বা custom header-এ line break থাকলে তা নতুন header শুরু করতে পারে। মানটি control character-এর জন্য check করুন, অথবা `lettre::Address`-এর মতো যে type এগুলো প্রত্যাখ্যান করে তার মধ্য দিয়ে বানান।
+</Callout>
+
+<Callout type="note" title="গৃহীত মেইলও না পৌঁছাতে পারে">
+`send` থেকে `Ok(())` মানে SMTP server message নিয়েছে। এর মানে এই নয় যে প্রাপকের server তা গ্রহণ করেছে বা মেইল spam folder থেকে বেরিয়েছে। bounce ও অভিযোগ পরে ফিরে আসে, প্রেরকের domain-এ; সেগুলো পড়ুন।
+</Callout>
+
+## বিকল্প \{#alternatives}
+
+- **mail provider-এর HTTP API (Postmark, SendGrid, Amazon SES, Resend)**: SMTP কথোপকথনের বদলে JSON body সহ একটি `POST`, সাধারণত delivery webhook, template ও signing আপনার হয়ে সামলায়; প্রতিটি মেইলের কী হলো তা জানতে চাইলে এটি বেছে নিন। একই provider-এর SMTP endpoint-এর বিরুদ্ধে আপনি `lettre`-ও ব্যবহার করতে পারেন।
+- **`mail-send`**: আরেকটি async SMTP client, built-in DKIM signing সহ; provider-এ নয়, app-এই message sign করতে চাইলে এটি বেছে নিন।
+- **template-এর জন্য `tera` বা `askama`**: `tera`-র syntax একই Jinja-র মতো আর আছে template directory loader; `askama` template compile time-এ check করে, ফলে template-এর typo build error হয়ে যায়।
+- **`mrml`**: MJML-এ responsive ইমেইল layout লিখে Rust-এ render করুন; HTML মেইল যখন আসল design, তিন লাইন নয়, তখন এটি বেছে নিন।

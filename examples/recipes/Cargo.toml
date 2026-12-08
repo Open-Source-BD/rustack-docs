@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "validation", "pagination", "http-hardening", "health-shutdown", "authorization", "file-uploads"]
+members = ["core", "validation", "pagination", "http-hardening", "health-shutdown", "authorization", "file-uploads", "email"]
 
 [workspace.package]
 edition = "2024"
@@ -28,8 +28,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 http-body-util = "0.1"
 object_store = { version = "0.14", features = ["aws"] }
 infer = "0.22"
-lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "builder", "smtp-transport", "pool"] }
-minijinja = "3"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "aws-lc-rs", "webpki-roots", "builder", "smtp-transport", "pool"] }
+minijinja = { version = "3", features = ["serde"] }
 apalis = "1"
 apalis-postgres = "1"
 tokio-cron-scheduler = "0.15"
