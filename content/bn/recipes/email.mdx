@@ -58,7 +58,7 @@ minijinja = { version = "3", features = ["serde"] }
 sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros"] }
 ```
 
-`lettre` message বানায় এবং SMTP বলে। `default-features = false` দিয়ে আপনি যা লাগে তা বেছে নেন: `tokio1-rustls` হলো rustls-এর TLS সহ async transport, `aws-lc-rs` হলো rustls-এর প্রয়োজনীয় cryptography provider, `webpki-roots` হলো যে certificate authority-দের সে বিশ্বাস করে (এই দুটির একটি করে না থাকলে lettre-এর TLS compile-ই হয় না)। `webpki-roots` Mozilla-র CA তালিকা binary-তে বসিয়ে দেয়: OS-এর certificate store পড়া হয় না, private বা corporate CA বিশ্বাস করা হয় না, আর তালিকা বদলায় শুধু rebuild করলে (`rustls-native-certs` বা `rustls-platform-verifier` তার বদলে OS store ব্যবহার করে)। `aws-lc-rs` rustls-এর default provider; বিকল্প `ring`, আর কিছু target-এ `aws-lc-rs`-এর cmake বা C toolchain লাগতে পারে, `builder` হলো `Message` builder, `smtp-transport` হলো SMTP client, আর `pool` পাঠানোর মাঝে connection খোলা রাখে। `minijinja` template render করে; এর `serde` feature যেকোনো `Serialize` মানকে template context হিসেবে দিতে দেয়। `AppError` ও `AppJson` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে। টেস্টে dev-dependency হিসেবে আছে `reqwest` (Mailpit-এর HTTP API-কে জিজ্ঞেস করতে), `uuid`, এবং `testing` feature সহ `recipes-core`।
+`lettre` message বানায় এবং SMTP বলে। `default-features = false` দিয়ে আপনি যা লাগে তা বেছে নেন: `tokio1-rustls` হলো rustls-এর TLS সহ async transport, `aws-lc-rs` হলো rustls-এর প্রয়োজনীয় cryptography provider, `webpki-roots` হলো যে certificate authority-দের সে বিশ্বাস করে (এই দুটির একটি করে না থাকলে lettre-এর TLS compile-ই হয় না)। `webpki-roots` Mozilla-র CA তালিকা binary-তে বসিয়ে দেয়: OS-এর certificate store পড়া হয় না, private বা corporate CA বিশ্বাস করা হয় না, আর তালিকা বদলায় শুধু rebuild করলে (`rustls-native-certs` বা `rustls-platform-verifier` তার বদলে OS store ব্যবহার করে)। `aws-lc-rs` rustls-এর default provider; বিকল্প `ring`, আর কিছু target-এ `aws-lc-rs`-এর cmake বা C toolchain লাগতে পারে। বাকি feature-গুলো: `builder` হলো `Message` builder, `smtp-transport` হলো SMTP client, আর `pool` পাঠানোর মাঝে connection খোলা রাখে। `minijinja` template render করে; এর `serde` feature যেকোনো `Serialize` মানকে template context হিসেবে দিতে দেয়। `AppError` ও `AppJson` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে। টেস্টে dev-dependency হিসেবে আছে `reqwest` (Mailpit-এর HTTP API-কে জিজ্ঞেস করতে), `uuid`, এবং `testing` feature সহ `recipes-core`।
 
 ## ধাপগুলো \{#steps}
 
@@ -120,6 +120,10 @@ impl fmt::Debug for MailConfig {
         f.debug_struct("MailConfig")
             .field("smtp_url", &"[redacted]")
             .field("from", &self.from)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
 ```
 
 </Step>
@@ -297,6 +301,7 @@ impl Mailer {
     ) -> Result<(), MailError> {
         self.deliver(self.build(to, template, ctx)?).await
     }
+}
 ```
 
 </Step>

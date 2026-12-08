@@ -58,7 +58,7 @@ minijinja = { version = "3", features = ["serde"] }
 sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros"] }
 ```
 
-`lettre` builds the message and talks SMTP. With `default-features = false` you pick what you need: `tokio1-rustls` is the async transport with TLS from rustls, `aws-lc-rs` is the cryptography provider rustls requires, `webpki-roots` the certificate authorities it trusts (lettre refuses to compile TLS without one of each). `webpki-roots` bakes Mozilla's CA list into the binary: no OS certificate store is read, a private or corporate CA is not trusted, and the list only updates when you rebuild (`rustls-native-certs` or `rustls-platform-verifier` use the OS store instead). `aws-lc-rs` is the default provider of rustls; `ring` is the alternative, and `aws-lc-rs` may need cmake or a C toolchain on some targets, `builder` the `Message` builder, `smtp-transport` the SMTP client and `pool` keeps connections open between sends. `minijinja` renders the templates; its `serde` feature lets you pass any `Serialize` value as the template context. `AppError` and `AppJson` come from the shared `recipes-core` crate in `examples/recipes/core`. The tests add `reqwest` (to ask Mailpit's HTTP API what arrived), `uuid`, and `recipes-core` with its `testing` feature as dev-dependencies.
+`lettre` builds the message and talks SMTP. With `default-features = false` you pick what you need: `tokio1-rustls` is the async transport with TLS from rustls, `aws-lc-rs` is the cryptography provider rustls requires, `webpki-roots` the certificate authorities it trusts (lettre refuses to compile TLS without one of each). `webpki-roots` bakes Mozilla's CA list into the binary: no OS certificate store is read, a private or corporate CA is not trusted, and the list only updates when you rebuild (`rustls-native-certs` or `rustls-platform-verifier` use the OS store instead). `aws-lc-rs` is the default provider of rustls; `ring` is the alternative, and `aws-lc-rs` may need cmake or a C toolchain on some targets. The remaining features: `builder` is the `Message` builder, `smtp-transport` the SMTP client and `pool` keeps connections open between sends. `minijinja` renders the templates; its `serde` feature lets you pass any `Serialize` value as the template context. `AppError` and `AppJson` come from the shared `recipes-core` crate in `examples/recipes/core`. The tests add `reqwest` (to ask Mailpit's HTTP API what arrived), `uuid`, and `recipes-core` with its `testing` feature as dev-dependencies.
 
 ## Steps \{#steps}
 
@@ -120,6 +120,10 @@ impl fmt::Debug for MailConfig {
         f.debug_struct("MailConfig")
             .field("smtp_url", &"[redacted]")
             .field("from", &self.from)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
 ```
 
 </Step>
@@ -297,6 +301,7 @@ impl Mailer {
     ) -> Result<(), MailError> {
         self.deliver(self.build(to, template, ctx)?).await
     }
+}
 ```
 
 </Step>
