@@ -1,4 +1,5 @@
-//! The scheduler: one cron job that purges expired sessions, once per tick across replicas.
+//! The scheduler: one cron job that purges expired sessions, at most once per tick
+//! across replicas, never twice.
 
 use std::time::Instant;
 

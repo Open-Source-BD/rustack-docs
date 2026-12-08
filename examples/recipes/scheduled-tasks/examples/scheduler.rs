@@ -14,10 +14,12 @@ async fn main() -> anyhow::Result<()> {
     migrate(&db).await?;
 
     let cron = std::env::var("PURGE_CRON").unwrap_or_else(|_| DEFAULT_CRON.to_string());
+    // Build first: the job's first tick is the next one after this moment, so a tick
+    // that falls during the catch-up below still fires (late) once `start()` runs.
+    let mut scheduler = build_scheduler(db.clone(), &cron).await?;
     // Catch up: run the latest tick now if no replica ran it (say, all were down at 03:00).
     // If it already ran, this only logs "skipped". A failure is logged too; keep starting.
     purge_tick(&db, &parse_schedule(&cron)?).await.ok();
-    let mut scheduler = build_scheduler(db, &cron).await?;
     scheduler.start().await?;
 
     tokio::signal::ctrl_c().await?;

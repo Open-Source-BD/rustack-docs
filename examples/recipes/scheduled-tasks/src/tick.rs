@@ -44,9 +44,10 @@ pub fn current_tick(schedule: &Cron, now: DateTime<Utc>) -> anyhow::Result<DateT
 }
 
 /// Record `tick` as run for `job`. `false` if this tick (or a later one) is already recorded.
-/// One statement, so two replicas claiming at once cannot both win.
-pub async fn claim_tick(
-    db: &DatabaseConnection,
+/// One statement, so two replicas claiming at once cannot both win. Pass a transaction to
+/// make the claim commit (or roll back) together with other writes, such as an enqueue.
+pub async fn claim_tick<C: ConnectionTrait>(
+    db: &C,
     job: &str,
     tick: DateTime<Utc>,
 ) -> Result<bool, DbErr> {

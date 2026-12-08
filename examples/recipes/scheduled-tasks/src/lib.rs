@@ -1,5 +1,5 @@
 //! Scheduled tasks with tokio-cron-scheduler: a nightly purge of expired sessions that
-//! runs once per tick even when every replica runs the scheduler.
+//! runs at most once per tick, never twice, even when every replica runs the scheduler.
 
 mod lock;
 pub mod migration;

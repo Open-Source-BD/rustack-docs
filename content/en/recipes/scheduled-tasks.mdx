@@ -1,6 +1,6 @@
 ---
 title: Scheduled Tasks
-description: Run a nightly cleanup job in an Axum 0.8 app with tokio-cron-scheduler, in UTC, once per tick even when every replica runs the scheduler. A Postgres advisory lock stops two runs overlapping, a claimed-ticks table stops a second replica repeating a tick, and a startup run catches up a tick that was missed while the app was down.
+description: Run a nightly cleanup job in an Axum 0.8 app with tokio-cron-scheduler, in UTC, at most once per tick (never twice) even when every replica runs the scheduler. A Postgres advisory lock stops two runs overlapping, a claimed-ticks table stops a second replica repeating a tick, and a startup run catches up a tick that was missed while the app was down.
 level: intermediate
 prerequisites:
   - Shared State
@@ -9,7 +9,7 @@ prerequisites:
 
 ## When you need this \{#when-you-need-this}
 
-Some work is not caused by a request but by the clock: delete expired sessions every night, send a daily digest, refresh a cached report every hour. The simple answer is a scheduler inside your app, and [tokio-cron-scheduler](https://docs.rs/tokio-cron-scheduler) gives you one: a cron expression and an async function. The catch shows up when you run more than one replica. Every replica has its own scheduler, so at 03:00 every replica starts the job. This recipe keeps the scheduler in the app and makes each tick run once, using the PostgreSQL database you already have. The example job purges old rows from a `sessions` table.
+Some work is not caused by a request but by the clock: delete expired sessions every night, send a daily digest, refresh a cached report every hour. The simple answer is a scheduler inside your app, and [tokio-cron-scheduler](https://docs.rs/tokio-cron-scheduler) gives you one: a cron expression and an async function. The catch shows up when you run more than one replica. Every replica has its own scheduler, so at 03:00 every replica starts the job. This recipe keeps the scheduler in the app and runs each tick at most once, never twice, using the PostgreSQL database you already have. The example job purges old rows from a `sessions` table.
 
 You'll need:
 
@@ -295,9 +295,10 @@ pub fn current_tick(schedule: &Cron, now: DateTime<Utc>) -> anyhow::Result<DateT
 }
 
 /// Record `tick` as run for `job`. `false` if this tick (or a later one) is already recorded.
-/// One statement, so two replicas claiming at once cannot both win.
-pub async fn claim_tick(
-    db: &DatabaseConnection,
+/// One statement, so two replicas claiming at once cannot both win. Pass a transaction to
+/// make the claim commit (or roll back) together with other writes, such as an enqueue.
+pub async fn claim_tick<C: ConnectionTrait>(
+    db: &C,
     job: &str,
     tick: DateTime<Utc>,
 ) -> Result<bool, DbErr> {
@@ -347,8 +348,9 @@ where
 
 `purge_tick` is one tick: work out the tick, run the purge through `run_once_per_tick`, log the outcome. It is public because the example also calls it once at startup.
 
-```rust title="src/scheduler.rs" {44,49,52,58-64}
-//! The scheduler: one cron job that purges expired sessions, once per tick across replicas.
+```rust title="src/scheduler.rs" {45,50,53,59-65}
+//! The scheduler: one cron job that purges expired sessions, at most once per tick
+//! across replicas, never twice.
 
 use std::time::Instant;
 
@@ -425,7 +427,7 @@ pub async fn purge_tick(
 
 ```rust title="src/lib.rs"
 //! Scheduled tasks with tokio-cron-scheduler: a nightly purge of expired sessions that
-//! runs once per tick even when every replica runs the scheduler.
+//! runs at most once per tick, never twice, even when every replica runs the scheduler.
 
 mod lock;
 pub mod migration;
@@ -447,9 +449,9 @@ pub async fn migrate(db: &DatabaseConnection) -> anyhow::Result<()> {
 }
 ```
 
-The example starts the scheduler on its own. In your app, put the same lines in the API's `main`, after the database connection is made: build the scheduler, call `start()`, and call `shutdown()` when the server stops. `start()` returns at once; the scheduler runs in background tasks on your Tokio runtime. Before starting it, the example calls `purge_tick` once, to catch up a tick that was missed while the app was down.
+The example starts the scheduler on its own. In your app, put the same lines in the API's `main`, after the database connection is made: build the scheduler, call `start()`, and call `shutdown()` when the server stops. `start()` returns at once; the scheduler runs in background tasks on your Tokio runtime. Between building and starting the scheduler, the example calls `purge_tick` once, to catch up a tick that was missed while the app was down. The order matters: the job's first tick is the next one after the job is created, so a tick that falls while the catch-up runs still fires, late, once `start()` runs. Catch up first and build afterwards, and that tick would be skipped.
 
-```rust title="examples/scheduler.rs" {17-19}
+```rust title="examples/scheduler.rs" {17-22}
 //! Run the scheduler on its own: `cargo run -p recipe-scheduled-tasks --example scheduler`
 //! It migrates at startup to be self-contained. In your app, run migrations where they
 //! already run (once per deploy), and start the scheduler in the API process: every
@@ -466,10 +468,12 @@ async fn main() -> anyhow::Result<()> {
     migrate(&db).await?;
 
     let cron = std::env::var("PURGE_CRON").unwrap_or_else(|_| DEFAULT_CRON.to_string());
+    // Build first: the job's first tick is the next one after this moment, so a tick
+    // that falls during the catch-up below still fires (late) once `start()` runs.
+    let mut scheduler = build_scheduler(db.clone(), &cron).await?;
     // Catch up: run the latest tick now if no replica ran it (say, all were down at 03:00).
     // If it already ran, this only logs "skipped". A failure is logged too; keep starting.
     purge_tick(&db, &parse_schedule(&cron)?).await.ok();
-    let mut scheduler = build_scheduler(db, &cron).await?;
     scheduler.start().await?;
 
     tokio::signal::ctrl_c().await?;
@@ -512,7 +516,7 @@ Do not "fix" the hang with `idle_in_transaction_session_timeout` shorter than yo
 
 Three properties of the claim to know:
 
-- It is recorded *before* the work runs, so a tick runs at most once. If the purge fails after the claim, no other replica retries that tick; the next tick (or the next startup) does the work. That is fine for a purge, which catches up on its own. When a tick's work must succeed, let the tick enqueue a job and let a worker retry it (see the last item).
+- It commits on its own, *before* the work runs, so a tick runs at most once, never twice. If the purge fails after the claim, or the process crashes between the claim and the work, that tick is dropped: no other replica retries it. The next tick does the work (a startup does it only if a later tick was missed meanwhile). That is fine for a purge, which catches up on its own. When a tick's work must not be lost, the claim and the work's effect have to commit together (see the last item).
 - Each replica computes the tick from its own clock. That is safe as long as replica clocks differ by less than one interval: for a daily job, always; for a per-second job, only with NTP.
 - The `scheduled_runs` row is also a record you can alert on (below).
 
@@ -528,7 +532,7 @@ Three properties of the claim to know:
 
 **Batches and an index.** One `DELETE` of three million rows is one long transaction: it holds locks on every row it deletes, and replicas and backups have to absorb it in one piece. `purge_expired_sessions` deletes 5,000 rows per statement until a statement deletes fewer than that. Each statement commits on its own, so a run that is cut off (a deploy, a crash) keeps the batches it finished, and the next run deletes the rest. `purges_more_rows_than_one_batch` deletes 12,345 rows, which takes three statements. The index on `expires_at` lets each batch find its rows without reading the whole table.
 
-**Log every run.** `purge_tick` runs in a `purge_expired_sessions` span with the `tick` as a field. It logs `deleted` and `elapsed_ms` when it ran, which outcome it was when it skipped, and the error when it failed. The scheduler has nowhere to return an error to, so an unlogged failure would vanish. The log does not tell you about a run that never happened (all replicas down, a stuck lock). `scheduled_runs` does. Alert when a job's last tick is older than its interval plus a margin:
+**Log every run.** `purge_tick` runs in a `purge_expired_sessions` span with the `tick` as a field. It logs `deleted` and `elapsed_ms` when it ran, which outcome it was when it skipped, and the error when it failed. The scheduler has nowhere to return an error to, so an unlogged failure would vanish. The log does not tell you about a run that never happened (all replicas down, a stuck lock). `scheduled_runs` does. Alert when a job's last tick is older than its interval plus a margin. This only detects ticks that never started: a tick that was claimed and then failed, or crashed, has already moved `last_tick` forward, so failures show up in the error log, and you alert on that too.
 
 ```sql
 SELECT job, last_tick
@@ -538,7 +542,7 @@ WHERE job = 'purge_expired_sessions' AND last_tick < now() - interval '25 hours'
 
 **Shutdown.** `shutdown()` sets a flag, and the scheduler's loop stops at its next check, so one more tick can still fire within about 500 ms (`scheduler_fires` waits 700 ms before it checks that no more runs happen). It does not wait for a run that is in progress. When the process then exits, the run stops wherever it was. For this purge that is harmless: finished batches stay deleted, the lock goes with the connection, and the next tick deletes the rest. Call `shutdown()` early in your app's shutdown, next to stopping the server, as in [Health Checks & Shutdown](/docs/recipes/health-shutdown).
 
-**When to move the work to background jobs.** A scheduled tick is a poor place for heavy or fragile work. It has no retries, a failure waits for the next tick, a long run blocks every later tick, and the work runs inside your API process. Once the work is more than a quick SQL statement, let the tick only *decide* what to do and enqueue it: one job per digest email, per report, per customer. The workers of [Background Jobs](/docs/recipes/background-jobs) then retry each job with backoff, run them in parallel, and survive restarts. The claim keeps the enqueueing to once per tick. Jobs are delivered at least once, so make them idempotent, as that recipe explains.
+**When to move the work to background jobs.** A scheduled tick is a poor place for heavy or fragile work. It has no retries, a failure waits for the next tick, a long run blocks every later tick, and the work runs inside your API process. Once the work is more than a quick SQL statement, let the tick only *decide* what to do and enqueue it: one job per digest email, per report, per customer. The workers of [Background Jobs](/docs/recipes/background-jobs) then retry each job with backoff, run them in parallel, and survive restarts. For that, the claim and the enqueue must commit together: open a transaction, call `claim_tick` with it (it accepts any connection, a transaction included), push the jobs through the same transaction, as [Background Jobs](/docs/recipes/background-jobs) does with `push_tasks` on the request's transaction, then commit. A crash before the commit rolls back both, the tick stays unclaimed, and a replica that fires later for the same tick, or the startup catch-up, claims it again. A crash after the commit leaves the jobs queued, and the workers finish them. Jobs are delivered at least once, so make them idempotent, as that recipe explains.
 
 ## Test it \{#test-it}
 
@@ -875,6 +879,8 @@ async fn two_schedulers_run_each_tick_once() {
     let db = setup().await;
     let schedule = parse_schedule("*/1 * * * * *").unwrap();
     let runs = Arc::new(Mutex::new(Vec::new()));
+    // A panic inside a scheduled job is lost in its task, so collect errors instead.
+    let errors = Arc::new(Mutex::new(Vec::new()));
     let mut schedulers = Vec::new();
     for _ in 0..2 {
         // Each instance has its own pool, as separate processes would.
@@ -882,18 +888,24 @@ async fn two_schedulers_run_each_tick_once() {
         let scheduler = build_scheduler(pool.clone(), "*/1 * * * * *")
             .await
             .unwrap();
-        let (runs, schedule) = (runs.clone(), schedule.clone());
+        let (runs, errors, schedule) = (runs.clone(), errors.clone(), schedule.clone());
         let job = Job::new_async("*/1 * * * * *", move |_id, _scheduler| {
             let (pool, runs, schedule) = (pool.clone(), runs.clone(), schedule.clone());
+            let errors = errors.clone();
             Box::pin(async move {
-                let tick = current_tick(&schedule, Utc::now()).unwrap();
+                let tick = match current_tick(&schedule, Utc::now()) {
+                    Ok(tick) => tick,
+                    Err(error) => return errors.lock().unwrap().push(error.to_string()),
+                };
                 let outcome = run_once_per_tick(&pool, "counter", KEY, tick, || async {
                     // Whole seconds, so two runs of one tick count as the same tick.
                     runs.lock().unwrap().push(tick.timestamp());
                     Ok::<_, AppError>(())
                 })
                 .await;
-                assert!(outcome.is_ok());
+                if let Err(error) = outcome {
+                    errors.lock().unwrap().push(error.to_string());
+                }
             })
         })
         .unwrap();
@@ -908,6 +920,11 @@ async fn two_schedulers_run_each_tick_once() {
     }
     tokio::time::sleep(Duration::from_millis(700)).await;
 
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "{:?}",
+        errors.lock().unwrap()
+    );
     let runs = runs.lock().unwrap().clone();
     let distinct: HashSet<_> = runs.iter().collect();
     assert!(runs.len() >= 2, "ticks ran: {runs:?}");
@@ -959,7 +976,7 @@ cargo test -p recipe-scheduled-tasks --all-features
 - Run the latest tick once at startup if missing a tick matters.
 - Log every outcome, and alert on `scheduled_runs.last_tick` falling behind.
 - Size the pool for two connections per running job, plus what the app needs.
-- Move heavy or must-succeed work into background jobs; let the tick enqueue them.
+- Move heavy or must-succeed work into background jobs; claim the tick and enqueue the jobs in one transaction.
 
 <Callout type="warning" title="A session lock on a pooled connection leaks">
 `pg_try_advisory_lock` without a matching `pg_advisory_unlock` on the same connection, on every path including panics, leaves the lock on a connection that goes back to the pool. Other replicas then skip the job until that connection closes, while the replica that owns it can still take it again. Use `pg_try_advisory_xact_lock` inside a transaction, as `run_exclusive` does.
@@ -970,7 +987,7 @@ tokio-cron-scheduler keeps no history. A tick that falls while the app is down i
 </Callout>
 
 <Callout type="danger" title="Not a retry mechanism">
-The claim is taken before the work. A tick whose work fails is not retried by another replica. For work that must succeed, enqueue a background job from the tick.
+In this recipe the claim commits before the work, so each tick runs at most once. A tick whose work fails, or whose process crashes after the claim, is dropped, and `scheduled_runs` does not show it. For work that must not be lost, claim the tick and enqueue background jobs in one transaction.
 </Callout>
 
 ## Alternatives \{#alternatives}

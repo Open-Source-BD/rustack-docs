@@ -326,6 +326,8 @@ async fn two_schedulers_run_each_tick_once() {
     let db = setup().await;
     let schedule = parse_schedule("*/1 * * * * *").unwrap();
     let runs = Arc::new(Mutex::new(Vec::new()));
+    // A panic inside a scheduled job is lost in its task, so collect errors instead.
+    let errors = Arc::new(Mutex::new(Vec::new()));
     let mut schedulers = Vec::new();
     for _ in 0..2 {
         // Each instance has its own pool, as separate processes would.
@@ -333,18 +335,24 @@ async fn two_schedulers_run_each_tick_once() {
         let scheduler = build_scheduler(pool.clone(), "*/1 * * * * *")
             .await
             .unwrap();
-        let (runs, schedule) = (runs.clone(), schedule.clone());
+        let (runs, errors, schedule) = (runs.clone(), errors.clone(), schedule.clone());
         let job = Job::new_async("*/1 * * * * *", move |_id, _scheduler| {
             let (pool, runs, schedule) = (pool.clone(), runs.clone(), schedule.clone());
+            let errors = errors.clone();
             Box::pin(async move {
-                let tick = current_tick(&schedule, Utc::now()).unwrap();
+                let tick = match current_tick(&schedule, Utc::now()) {
+                    Ok(tick) => tick,
+                    Err(error) => return errors.lock().unwrap().push(error.to_string()),
+                };
                 let outcome = run_once_per_tick(&pool, "counter", KEY, tick, || async {
                     // Whole seconds, so two runs of one tick count as the same tick.
                     runs.lock().unwrap().push(tick.timestamp());
                     Ok::<_, AppError>(())
                 })
                 .await;
-                assert!(outcome.is_ok());
+                if let Err(error) = outcome {
+                    errors.lock().unwrap().push(error.to_string());
+                }
             })
         })
         .unwrap();
@@ -359,6 +367,11 @@ async fn two_schedulers_run_each_tick_once() {
     }
     tokio::time::sleep(Duration::from_millis(700)).await;
 
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "{:?}",
+        errors.lock().unwrap()
+    );
     let runs = runs.lock().unwrap().clone();
     let distinct: HashSet<_> = runs.iter().collect();
     assert!(runs.len() >= 2, "ticks ran: {runs:?}");

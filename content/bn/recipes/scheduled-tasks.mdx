@@ -1,6 +1,6 @@
 ---
 title: শিডিউলড টাস্ক
-description: tokio-cron-scheduler দিয়ে Axum 0.8 app-এ রাতের পরিষ্কারের job চালান, UTC-তে, প্রতিটি tick-এ একবার, এমনকি প্রতিটি replica scheduler চালালেও। একটি Postgres advisory lock দুটি চালানোকে একসাথে চলতে দেয় না, claim করা tick-এর একটি table দ্বিতীয় replica-কে একই tick আবার চালাতে দেয় না, আর startup-এ একটি চালানো app বন্ধ থাকার সময় বাদ পড়া tick পুষিয়ে নেয়।
+description: tokio-cron-scheduler দিয়ে Axum 0.8 app-এ রাতের পরিষ্কারের job চালান, UTC-তে, প্রতিটি tick-এ সর্বোচ্চ একবার (কখনও দুবার নয়), এমনকি প্রতিটি replica scheduler চালালেও। একটি Postgres advisory lock দুটি চালানোকে একসাথে চলতে দেয় না, claim করা tick-এর একটি table দ্বিতীয় replica-কে একই tick আবার চালাতে দেয় না, আর startup-এ একটি চালানো app বন্ধ থাকার সময় বাদ পড়া tick পুষিয়ে নেয়।
 level: intermediate
 prerequisites:
   - শেয়ার্ড স্টেট
@@ -9,7 +9,7 @@ prerequisites:
 
 ## কখন এটা দরকার \{#when-you-need-this}
 
-কিছু কাজ request থেকে আসে না, আসে ঘড়ি থেকে: প্রতি রাতে মেয়াদোত্তীর্ণ session মুছে ফেলা, দৈনিক digest পাঠানো, প্রতি ঘণ্টায় cache করা report নতুন করা। সহজ উত্তর হলো app-এর ভেতরে একটি scheduler, আর [tokio-cron-scheduler](https://docs.rs/tokio-cron-scheduler) সেটাই দেয়: একটি cron expression আর একটি async function। সমস্যা দেখা দেয় যখন আপনি একাধিক replica চালান। প্রতিটি replica-র নিজের scheduler আছে, তাই 03:00-এ প্রতিটি replica job শুরু করে। এই recipe scheduler-কে app-এর ভেতরেই রাখে, আর আপনার আগে থেকে চলা PostgreSQL database দিয়ে প্রতিটি tick একবার চালায়। উদাহরণের job একটি `sessions` table থেকে পুরনো row মুছে ফেলে।
+কিছু কাজ request থেকে আসে না, আসে ঘড়ি থেকে: প্রতি রাতে মেয়াদোত্তীর্ণ session মুছে ফেলা, দৈনিক digest পাঠানো, প্রতি ঘণ্টায় cache করা report নতুন করা। সহজ উত্তর হলো app-এর ভেতরে একটি scheduler, আর [tokio-cron-scheduler](https://docs.rs/tokio-cron-scheduler) সেটাই দেয়: একটি cron expression আর একটি async function। সমস্যা দেখা দেয় যখন আপনি একাধিক replica চালান। প্রতিটি replica-র নিজের scheduler আছে, তাই 03:00-এ প্রতিটি replica job শুরু করে। এই recipe scheduler-কে app-এর ভেতরেই রাখে, আর আপনার আগে থেকে চলা PostgreSQL database দিয়ে প্রতিটি tick সর্বোচ্চ একবার চালায়, কখনও দুবার নয়। উদাহরণের job একটি `sessions` table থেকে পুরনো row মুছে ফেলে।
 
 যা লাগবে:
 
@@ -295,9 +295,10 @@ pub fn current_tick(schedule: &Cron, now: DateTime<Utc>) -> anyhow::Result<DateT
 }
 
 /// Record `tick` as run for `job`. `false` if this tick (or a later one) is already recorded.
-/// One statement, so two replicas claiming at once cannot both win.
-pub async fn claim_tick(
-    db: &DatabaseConnection,
+/// One statement, so two replicas claiming at once cannot both win. Pass a transaction to
+/// make the claim commit (or roll back) together with other writes, such as an enqueue.
+pub async fn claim_tick<C: ConnectionTrait>(
+    db: &C,
     job: &str,
     tick: DateTime<Utc>,
 ) -> Result<bool, DbErr> {
@@ -347,8 +348,9 @@ where
 
 `purge_tick` হলো একটি tick: tick বের করা, `run_once_per_tick` দিয়ে purge চালানো, ফলাফল log করা। এটি public, কারণ উদাহরণ startup-এ এটি একবার ডাকে।
 
-```rust title="src/scheduler.rs" {44,49,52,58-64}
-//! The scheduler: one cron job that purges expired sessions, once per tick across replicas.
+```rust title="src/scheduler.rs" {45,50,53,59-65}
+//! The scheduler: one cron job that purges expired sessions, at most once per tick
+//! across replicas, never twice.
 
 use std::time::Instant;
 
@@ -425,7 +427,7 @@ pub async fn purge_tick(
 
 ```rust title="src/lib.rs"
 //! Scheduled tasks with tokio-cron-scheduler: a nightly purge of expired sessions that
-//! runs once per tick even when every replica runs the scheduler.
+//! runs at most once per tick, never twice, even when every replica runs the scheduler.
 
 mod lock;
 pub mod migration;
@@ -447,9 +449,9 @@ pub async fn migrate(db: &DatabaseConnection) -> anyhow::Result<()> {
 }
 ```
 
-উদাহরণ scheduler-কে আলাদাভাবে চালায়। আপনার app-এ একই লাইনগুলো API-র `main`-এ রাখুন, database connection তৈরির পরে: scheduler বানান, `start()` ডাকুন, আর server থামলে `shutdown()` ডাকুন। `start()` সঙ্গে সঙ্গে ফেরে; scheduler আপনার Tokio runtime-এর background task-এ চলে। চালু করার আগে উদাহরণ একবার `purge_tick` ডাকে, app বন্ধ থাকার সময় বাদ পড়া tick পুষিয়ে নিতে।
+উদাহরণ scheduler-কে আলাদাভাবে চালায়। আপনার app-এ একই লাইনগুলো API-র `main`-এ রাখুন, database connection তৈরির পরে: scheduler বানান, `start()` ডাকুন, আর server থামলে `shutdown()` ডাকুন। `start()` সঙ্গে সঙ্গে ফেরে; scheduler আপনার Tokio runtime-এর background task-এ চলে। scheduler বানানো আর চালু করার মাঝে উদাহরণ একবার `purge_tick` ডাকে, app বন্ধ থাকার সময় বাদ পড়া tick পুষিয়ে নিতে। ক্রমটা গুরুত্বপূর্ণ: job-এর প্রথম tick হলো job তৈরির পরের tick, তাই পুষিয়ে নেওয়া চলার সময় পড়া কোনো tick `start()` চলার পর দেরিতে হলেও চলে। আগে পুষিয়ে নিয়ে পরে বানালে সেই tick বাদ পড়ত।
 
-```rust title="examples/scheduler.rs" {17-19}
+```rust title="examples/scheduler.rs" {17-22}
 //! Run the scheduler on its own: `cargo run -p recipe-scheduled-tasks --example scheduler`
 //! It migrates at startup to be self-contained. In your app, run migrations where they
 //! already run (once per deploy), and start the scheduler in the API process: every
@@ -466,10 +468,12 @@ async fn main() -> anyhow::Result<()> {
     migrate(&db).await?;
 
     let cron = std::env::var("PURGE_CRON").unwrap_or_else(|_| DEFAULT_CRON.to_string());
+    // Build first: the job's first tick is the next one after this moment, so a tick
+    // that falls during the catch-up below still fires (late) once `start()` runs.
+    let mut scheduler = build_scheduler(db.clone(), &cron).await?;
     // Catch up: run the latest tick now if no replica ran it (say, all were down at 03:00).
     // If it already ran, this only logs "skipped". A failure is logged too; keep starting.
     purge_tick(&db, &parse_schedule(&cron)?).await.ok();
-    let mut scheduler = build_scheduler(db, &cron).await?;
     scheduler.start().await?;
 
     tokio::signal::ctrl_c().await?;
@@ -512,7 +516,7 @@ cargo run -p recipe-scheduled-tasks --example scheduler
 
 claim-এর তিনটি বৈশিষ্ট্য জেনে রাখুন:
 
-- এটি লেখা হয় কাজ চলার *আগে*, তাই একটি tick সর্বোচ্চ একবার চলে। claim-এর পর purge ব্যর্থ হলে অন্য কোনো replica সেই tick আবার চেষ্টা করে না; কাজটা করে পরের tick (বা পরের startup)। purge-এর জন্য এটা ঠিক আছে, কারণ সে নিজেই পিছিয়ে পড়া কাজ সেরে নেয়। যখন একটি tick-এর কাজ সফল হতেই হবে, tick-কে একটি job enqueue করতে দিন আর worker-কে retry করতে দিন (শেষ পয়েন্ট দেখুন)।
+- এটি নিজে commit হয়, কাজ চলার *আগে*, তাই একটি tick সর্বোচ্চ একবার চলে, কখনও দুবার নয়। claim-এর পর purge ব্যর্থ হলে, বা claim আর কাজের মাঝে process crash করলে, সেই tick বাদ পড়ে: অন্য কোনো replica সেটি আবার চেষ্টা করে না। কাজটা করে পরের tick (startup করে শুধু তখন, যদি এর মধ্যে পরের কোনো tick বাদ পড়ে থাকে)। purge-এর জন্য এটা ঠিক আছে, কারণ সে নিজেই পিছিয়ে পড়া কাজ সেরে নেয়। যখন একটি tick-এর কাজ হারানো চলবে না, তখন claim আর কাজের ফল একসাথে commit হতে হবে (শেষ পয়েন্ট দেখুন)।
 - প্রতিটি replica tick বের করে নিজের ঘড়ি থেকে। replica-গুলোর ঘড়ির পার্থক্য এক interval-এর কম থাকলে এটা নিরাপদ: দৈনিক job-এর জন্য সবসময়; প্রতি সেকেন্ডের job-এর জন্য শুধু NTP থাকলে।
 - `scheduled_runs` row এমন একটি রেকর্ডও, যার ওপর alert দেওয়া যায় (নিচে)।
 
@@ -528,7 +532,7 @@ claim-এর তিনটি বৈশিষ্ট্য জেনে রাখ�
 
 **batch আর একটি index।** তিরিশ লাখ row-এর একটি `DELETE` একটি লম্বা transaction: মোছা প্রতিটি row-এ lock ধরে রাখে, আর replica ও backup-কে সেটা এক টুকরোয় হজম করতে হয়। `purge_expired_sessions` প্রতি statement-এ 5,000 row মোছে, যতক্ষণ না কোনো statement তার চেয়ে কম মোছে। প্রতিটি statement নিজে commit হয়, তাই মাঝপথে কেটে যাওয়া চালানো (deploy, crash) শেষ করা batch-গুলো রেখে দেয়, আর পরের চালানো বাকিটা মোছে। `purges_more_rows_than_one_batch` 12,345টি row মোছে, যাতে তিনটি statement লাগে। `expires_at`-এর index প্রতিটি batch-কে পুরো table না পড়েই তার row খুঁজে পেতে দেয়।
 
-**প্রতিটি চালানো log করুন।** `purge_tick` চলে একটি `purge_expired_sessions` span-এ, field হিসেবে `tick` সহ। চললে `deleted` আর `elapsed_ms` log করে, বাদ দিলে কোন ফলাফল, আর ব্যর্থ হলে error। scheduler-এর error ফেরত দেওয়ার কোনো জায়গা নেই, তাই log না করা ব্যর্থতা হারিয়ে যেত। যে চালানো কখনও হয়নি (সব replica বন্ধ, আটকে থাকা lock), log সেটার কথা বলে না। `scheduled_runs` বলে। কোনো job-এর শেষ tick তার interval আর কিছুটা বাড়তি সময়ের চেয়ে পুরনো হলে alert দিন:
+**প্রতিটি চালানো log করুন।** `purge_tick` চলে একটি `purge_expired_sessions` span-এ, field হিসেবে `tick` সহ। চললে `deleted` আর `elapsed_ms` log করে, বাদ দিলে কোন ফলাফল, আর ব্যর্থ হলে error। scheduler-এর error ফেরত দেওয়ার কোনো জায়গা নেই, তাই log না করা ব্যর্থতা হারিয়ে যেত। যে চালানো কখনও হয়নি (সব replica বন্ধ, আটকে থাকা lock), log সেটার কথা বলে না। `scheduled_runs` বলে। কোনো job-এর শেষ tick তার interval আর কিছুটা বাড়তি সময়ের চেয়ে পুরনো হলে alert দিন। এটি শুধু কখনও শুরু না হওয়া tick ধরে: claim হওয়ার পর ব্যর্থ বা crash করা tick আগেই `last_tick` এগিয়ে দিয়েছে, তাই ব্যর্থতা দেখা যায় error log-এ, আর তার ওপরও alert দিন।
 
 ```sql
 SELECT job, last_tick
@@ -538,7 +542,7 @@ WHERE job = 'purge_expired_sessions' AND last_tick < now() - interval '25 hours'
 
 **shutdown।** `shutdown()` একটি flag বসায়, আর scheduler-এর loop তার পরের যাচাইয়ে থামে, তাই প্রায় 500 ms-এর মধ্যে আরও একটি tick তবু চলতে পারে (আর কোনো চালানো হচ্ছে না, তা যাচাইয়ের আগে `scheduler_fires` 700 ms অপেক্ষা করে)। চলমান চালানোর জন্য এটি অপেক্ষা করে না। এরপর process বের হলে চালানোটি যেখানে ছিল সেখানেই থামে। এই purge-এর জন্য তা ক্ষতিহীন: শেষ হওয়া batch মোছাই থাকে, lock connection-এর সাথে চলে যায়, আর পরের tick বাকিটা মোছে। আপনার app-এর shutdown-এর শুরুতেই, server থামানোর পাশে, `shutdown()` ডাকুন, যেমন [হেলথ চেক ও শাটডাউন](/docs/recipes/health-shutdown)-এ।
 
-**কখন কাজটা background job-এ সরাবেন।** ভারী বা ভঙ্গুর কাজের জন্য scheduled tick ভালো জায়গা নয়। এতে retry নেই, ব্যর্থতা পরের tick-এর অপেক্ষা করে, একটি লম্বা চালানো পরের প্রতিটি tick আটকে দেয়, আর কাজ চলে আপনার API process-এর ভেতরে। কাজটা একটি দ্রুত SQL statement-এর বেশি হলেই tick-কে শুধু ঠিক করতে দিন কী করতে হবে, আর সেটা enqueue করতে দিন: প্রতিটি digest ইমেইল, প্রতিটি report, প্রতিটি customer-এর জন্য একটি করে job। [ব্যাকগ্রাউন্ড জব](/docs/recipes/background-jobs)-এর worker-রা তখন প্রতিটি job backoff সহ retry করে, সেগুলো সমান্তরালে চালায়, আর restart পেরিয়ে টিকে থাকে। claim enqueue করাটা প্রতি tick-এ একবারে রাখে। job অন্তত একবার পৌঁছায়, তাই সেগুলোকে idempotent বানান, যেমন সেই recipe ব্যাখ্যা করে।
+**কখন কাজটা background job-এ সরাবেন।** ভারী বা ভঙ্গুর কাজের জন্য scheduled tick ভালো জায়গা নয়। এতে retry নেই, ব্যর্থতা পরের tick-এর অপেক্ষা করে, একটি লম্বা চালানো পরের প্রতিটি tick আটকে দেয়, আর কাজ চলে আপনার API process-এর ভেতরে। কাজটা একটি দ্রুত SQL statement-এর বেশি হলেই tick-কে শুধু ঠিক করতে দিন কী করতে হবে, আর সেটা enqueue করতে দিন: প্রতিটি digest ইমেইল, প্রতিটি report, প্রতিটি customer-এর জন্য একটি করে job। [ব্যাকগ্রাউন্ড জব](/docs/recipes/background-jobs)-এর worker-রা তখন প্রতিটি job backoff সহ retry করে, সেগুলো সমান্তরালে চালায়, আর restart পেরিয়ে টিকে থাকে। এর জন্য claim আর enqueue একসাথে commit হতে হবে: একটি transaction খুলুন, সেটি দিয়ে `claim_tick` ডাকুন (এটি যেকোনো connection নেয়, transaction-ও), একই transaction দিয়ে job push করুন, যেমন [ব্যাকগ্রাউন্ড জব](/docs/recipes/background-jobs) request-এর transaction-এ `push_tasks` দিয়ে করে, তারপর commit করুন। commit-এর আগে crash হলে দুটোই rollback হয়, tick claim ছাড়াই থাকে, আর একই tick-এর জন্য পরে চলা কোনো replica, বা startup-এর পুষিয়ে নেওয়া, সেটি আবার claim করে। commit-এর পরে crash হলে job queue-তে থেকে যায়, আর worker-রা সেগুলো শেষ করে। job অন্তত একবার পৌঁছায়, তাই সেগুলোকে idempotent বানান, যেমন সেই recipe ব্যাখ্যা করে।
 
 ## টেস্ট করুন \{#test-it}
 
@@ -875,6 +879,8 @@ async fn two_schedulers_run_each_tick_once() {
     let db = setup().await;
     let schedule = parse_schedule("*/1 * * * * *").unwrap();
     let runs = Arc::new(Mutex::new(Vec::new()));
+    // A panic inside a scheduled job is lost in its task, so collect errors instead.
+    let errors = Arc::new(Mutex::new(Vec::new()));
     let mut schedulers = Vec::new();
     for _ in 0..2 {
         // Each instance has its own pool, as separate processes would.
@@ -882,18 +888,24 @@ async fn two_schedulers_run_each_tick_once() {
         let scheduler = build_scheduler(pool.clone(), "*/1 * * * * *")
             .await
             .unwrap();
-        let (runs, schedule) = (runs.clone(), schedule.clone());
+        let (runs, errors, schedule) = (runs.clone(), errors.clone(), schedule.clone());
         let job = Job::new_async("*/1 * * * * *", move |_id, _scheduler| {
             let (pool, runs, schedule) = (pool.clone(), runs.clone(), schedule.clone());
+            let errors = errors.clone();
             Box::pin(async move {
-                let tick = current_tick(&schedule, Utc::now()).unwrap();
+                let tick = match current_tick(&schedule, Utc::now()) {
+                    Ok(tick) => tick,
+                    Err(error) => return errors.lock().unwrap().push(error.to_string()),
+                };
                 let outcome = run_once_per_tick(&pool, "counter", KEY, tick, || async {
                     // Whole seconds, so two runs of one tick count as the same tick.
                     runs.lock().unwrap().push(tick.timestamp());
                     Ok::<_, AppError>(())
                 })
                 .await;
-                assert!(outcome.is_ok());
+                if let Err(error) = outcome {
+                    errors.lock().unwrap().push(error.to_string());
+                }
             })
         })
         .unwrap();
@@ -908,6 +920,11 @@ async fn two_schedulers_run_each_tick_once() {
     }
     tokio::time::sleep(Duration::from_millis(700)).await;
 
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "{:?}",
+        errors.lock().unwrap()
+    );
     let runs = runs.lock().unwrap().clone();
     let distinct: HashSet<_> = runs.iter().collect();
     assert!(runs.len() >= 2, "ticks ran: {runs:?}");
@@ -959,7 +976,7 @@ cargo test -p recipe-scheduled-tasks --all-features
 - tick বাদ পড়া গুরুত্বপূর্ণ হলে startup-এ সর্বশেষ tick একবার চালান।
 - প্রতিটি ফলাফল log করুন, আর `scheduled_runs.last_tick` পিছিয়ে পড়লে alert দিন।
 - প্রতিটি চলমান job-এর জন্য দুটি connection, সাথে app-এর যা লাগে, সেই হিসেবে pool-এর আকার ঠিক করুন।
-- ভারী বা অবশ্যই-সফল-হতে-হবে এমন কাজ background job-এ সরান; tick-কে সেগুলো enqueue করতে দিন।
+- ভারী বা অবশ্যই-সফল-হতে-হবে এমন কাজ background job-এ সরান; tick claim আর job enqueue একটি transaction-এ করুন।
 
 <Callout type="warning" title="pool-এর connection-এ session lock ফসকে যায়">
 একই connection-এ, panic সহ প্রতিটি পথে, মিলিয়ে `pg_advisory_unlock` ছাড়া `pg_try_advisory_lock` এমন একটি connection-এ lock রেখে দেয় যা pool-এ ফিরে যায়। তখন বাকি replica-রা সেই connection বন্ধ না হওয়া পর্যন্ত job বাদ দেয়, অথচ যে replica-র সেটি, সে তবু আবার নিতে পারে। `run_exclusive`-এর মতো transaction-এর ভেতরে `pg_try_advisory_xact_lock` ব্যবহার করুন।
@@ -970,7 +987,7 @@ tokio-cron-scheduler কোনো ইতিহাস রাখে না। app 
 </Callout>
 
 <Callout type="danger" title="retry-র ব্যবস্থা নয়">
-claim নেওয়া হয় কাজের আগে। যে tick-এর কাজ ব্যর্থ হয়, অন্য কোনো replica সেটি আবার চেষ্টা করে না। যে কাজ সফল হতেই হবে, tick থেকে তার জন্য একটি background job enqueue করুন।
+এই recipe-তে claim কাজের আগে commit হয়, তাই প্রতিটি tick সর্বোচ্চ একবার চলে। যে tick-এর কাজ ব্যর্থ হয়, বা claim-এর পর যার process crash করে, সেটি বাদ পড়ে, আর `scheduled_runs` তা দেখায় না। যে কাজ হারানো চলবে না, তার জন্য tick claim আর background job enqueue একটি transaction-এ করুন।
 </Callout>
 
 ## বিকল্প \{#alternatives}
