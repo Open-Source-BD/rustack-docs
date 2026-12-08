@@ -504,7 +504,7 @@ pub fn router(state: RateLimitState, limiters: &Limiters) -> Router {
 </Step>
 <Step title="connect info সহ serve করুন">
 
-`axum::serve(listener, app)` peer address রাখে না। `into_make_service_with_connect_info::<SocketAddr>()` রাখে: এটি প্রতিটি request-এ একটি `ConnectInfo<SocketAddr>` বসায়, যা key extractor পড়ে। এটি ছাড়া প্রতিটি request `500` পায় (আর কেন, তা বলা একটি log লাইন)। উদাহরণটি মিনিটে একবার cleanup task-ও চালু করে।
+`axum::serve(listener, app)` peer address রাখে না। `into_make_service_with_connect_info::<SocketAddr>()` রাখে: এটি প্রতিটি request-এ একটি `ConnectInfo<SocketAddr>` বসায়, যা key extractor পড়ে। এটি ছাড়া প্রতিটি request `500` পায় (আর কেন, তা বলা একটি log লাইন)। [হেলথ চেক ও শাটডাউন](/docs/recipes/health-shutdown)-এর `serve` এটি আগেই করে। উদাহরণটি মিনিটে একবার cleanup task-ও চালু করে।
 
 ```rust title="examples/serve.rs" {14,23-24}
 //! `cargo run -p recipe-rate-limiting --example serve`

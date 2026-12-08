@@ -198,9 +198,9 @@ pub async fn shutdown_signal() {
 </Step>
 <Step title="Serve করুন, তারপর drain করুন">
 
-`serve` মুড়ে দেয় `axum::serve(..).with_graceful_shutdown(..)`-কে এবং দুটি duration সহ একটি `ShutdownTimings` নেয়। `with_graceful_shutdown`-এ আপনি যে future দেন সেখানেই ক্রম ঠিক হয়: আপনার `shutdown` future resolve হয়, `draining` flag সেট হয়, future `readiness_grace` পর্যন্ত ঘুমায় (listener তখনো খোলা, connection নিচ্ছে), এবং তা শেষ হলেই Axum connection নেওয়া বন্ধ করে। হাইলাইট করা লাইনগুলো hardening: flag ও grace-এর sleep, আর `select!`, যা grace শেষ হওয়া থেকে গোনা `drain_timeout` পেরোলে অপেক্ষা ছেড়ে দেয়। দ্বিতীয় অংশ না থাকলে কখনো শেষ না হওয়া একটি request platform process-কে মেরে ফেলা পর্যন্ত তাকে বাঁচিয়ে রাখে।
+`serve` মুড়ে দেয় `axum::serve(..).with_graceful_shutdown(..)`-কে এবং দুটি duration সহ একটি `ShutdownTimings` নেয়। `with_graceful_shutdown`-এ আপনি যে future দেন সেখানেই ক্রম ঠিক হয়: আপনার `shutdown` future resolve হয়, `draining` flag সেট হয়, future `readiness_grace` পর্যন্ত ঘুমায় (listener তখনো খোলা, connection নিচ্ছে), এবং তা শেষ হলেই Axum connection নেওয়া বন্ধ করে। হাইলাইট করা লাইনগুলো hardening: flag ও grace-এর sleep, আর `select!`, যা grace শেষ হওয়া থেকে গোনা `drain_timeout` পেরোলে অপেক্ষা ছেড়ে দেয়। দ্বিতীয় অংশ না থাকলে কখনো শেষ না হওয়া একটি request platform process-কে মেরে ফেলা পর্যন্ত তাকে বাঁচিয়ে রাখে। `serve` প্রতিটি connection-এর peer address-ও রেকর্ড করে (`into_make_service_with_connect_info::<SocketAddr>()`), তাই এর পেছনে [রেট লিমিটিং](/docs/recipes/rate-limiting)-এর per-IP rate limiting কাজ করে।
 
-```rust title="src/lib.rs" {31-35,39-50}
+```rust title="src/lib.rs" {35-39,43-54}
 /// How long `serve` waits at each stage of a shutdown.
 #[derive(Clone, Copy, Debug)]
 pub struct ShutdownTimings {
@@ -220,6 +220,9 @@ pub struct ShutdownTimings {
 /// If they do not, `serve` returns `Ok` anyway. It does not cancel them: axum runs each
 /// connection in its own task, so those handlers keep running (and may still answer)
 /// until the Tokio runtime shuts down, normally when `main` returns.
+///
+/// Each connection's peer address is recorded (`ConnectInfo<SocketAddr>`), so handlers
+/// and per-IP rate limiting can read it.
 pub async fn serve(
     listener: TcpListener,
     app: Router,
@@ -228,6 +231,7 @@ pub async fn serve(
     timings: ShutdownTimings,
 ) -> anyhow::Result<()> {
     let (draining_tx, draining_rx) = oneshot::channel::<()>();
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         shutdown.await;
         // Flag first, then wait: readiness says "draining" while the listener is still open.
@@ -389,6 +393,7 @@ lifecycle:
 - `in_flight_request_finishes_on_shutdown`: 1 সেকেন্ডের `/slow` request, 200 ms পরে shutdown; ক্লায়েন্ট তবুও `200` পায় এবং `serve` `Ok` ফেরত দেয়।
 - `ready_reports_draining`: 1 সেকেন্ডের readiness grace থাকলে trigger-এর প্রায় 100 ms পরে নতুন connection-এ `/health/ready` `503` ও `draining` পায়, আর `/health/live` ও একটি সাধারণ `/slow` request নতুন connection-এ তখনো `200` পায়। grace-এর পর একটি slow request তখনো চলার সময় নতুন connection প্রত্যাখ্যাত হয়, এবং ওই request-টি তবুও `200`-তে শেষ হয়।
 - `serve_returns_after_the_drain_timeout`: 100 ms drain timeout ও 3 সেকেন্ডের request থাকলে request শেষ হওয়ার অনেক আগেই `serve` `Ok` ফেরত দেয়; `serve` ফেরত আসার সময় request সম্পূর্ণ হয়নি।
+- `serve_records_the_peer_address`: যে handler `ConnectInfo<SocketAddr>` extract করে সে ক্লায়েন্টের address (`127.0.0.1`) পায়।
 
 ```rust title="tests/health_shutdown.rs"
 use std::{
@@ -596,6 +601,33 @@ async fn serve_returns_after_the_drain_timeout() {
         "serve returned before the request completed"
     );
     request.abort();
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn serve_records_the_peer_address() {
+    use axum::{extract::ConnectInfo, routing::get as route_get};
+    use std::net::SocketAddr;
+
+    let (db, health, _app) = setup().await;
+    let app = Router::new().route(
+        "/peer",
+        route_get(
+            |ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.ip().to_string() },
+        ),
+    );
+    let (base, shutdown, server) = start(app, health, timings(0, 1_000)).await;
+
+    let res = fresh_client()
+        .get(format!("{base}/peer"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "127.0.0.1");
+
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
     db.teardown().await;
 }
 ```

@@ -127,6 +127,9 @@ pub struct ShutdownTimings {
 /// If they do not, `serve` returns `Ok` anyway. It does not cancel them: axum runs each
 /// connection in its own task, so those handlers keep running (and may still answer)
 /// until the Tokio runtime shuts down, normally when `main` returns.
+///
+/// Each connection's peer address is recorded (`ConnectInfo<SocketAddr>`), so handlers
+/// and per-IP rate limiting can read it.
 pub async fn serve(
     listener: TcpListener,
     app: Router,
@@ -135,6 +138,7 @@ pub async fn serve(
     timings: ShutdownTimings,
 ) -> anyhow::Result<()> {
     let (draining_tx, draining_rx) = oneshot::channel::<()>();
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         shutdown.await;
         // Flag first, then wait: readiness says "draining" while the listener is still open.

@@ -504,7 +504,7 @@ pub fn router(state: RateLimitState, limiters: &Limiters) -> Router {
 </Step>
 <Step title="Serve with connect info">
 
-`axum::serve(listener, app)` does not record the peer address. `into_make_service_with_connect_info::<SocketAddr>()` does: it inserts a `ConnectInfo<SocketAddr>` into every request, which is what the key extractor reads. Without it, every request gets a `500` (and a log line saying why). The example also starts the cleanup task once a minute.
+`axum::serve(listener, app)` does not record the peer address. `into_make_service_with_connect_info::<SocketAddr>()` does: it inserts a `ConnectInfo<SocketAddr>` into every request, which is what the key extractor reads. Without it, every request gets a `500` (and a log line saying why). The `serve` from [Health Checks & Shutdown](/docs/recipes/health-shutdown) already does this. The example also starts the cleanup task once a minute.
 
 ```rust title="examples/serve.rs" {14,23-24}
 //! `cargo run -p recipe-rate-limiting --example serve`

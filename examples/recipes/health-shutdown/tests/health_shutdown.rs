@@ -205,3 +205,30 @@ async fn serve_returns_after_the_drain_timeout() {
     request.abort();
     db.teardown().await;
 }
+
+#[tokio::test]
+async fn serve_records_the_peer_address() {
+    use axum::{extract::ConnectInfo, routing::get as route_get};
+    use std::net::SocketAddr;
+
+    let (db, health, _app) = setup().await;
+    let app = Router::new().route(
+        "/peer",
+        route_get(
+            |ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.ip().to_string() },
+        ),
+    );
+    let (base, shutdown, server) = start(app, health, timings(0, 1_000)).await;
+
+    let res = fresh_client()
+        .get(format!("{base}/peer"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "127.0.0.1");
+
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    db.teardown().await;
+}
