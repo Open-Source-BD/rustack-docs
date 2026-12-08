@@ -73,7 +73,12 @@ impl From<QueryRejection> for AppError {
 
 impl From<PathRejection> for AppError {
     fn from(r: PathRejection) -> Self {
-        AppError::BadRequest(r.body_text())
+        if r.status().is_server_error() {
+            // e.g. `MissingPathParams`: the route is wired wrong, not the caller's fault.
+            AppError::Internal(anyhow::anyhow!(r.body_text()))
+        } else {
+            AppError::BadRequest(r.body_text())
+        }
     }
 }
 

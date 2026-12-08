@@ -119,6 +119,7 @@ async fn app() -> (Router, TestDb, AppState) {
         .route("/db", get(db_handler))
         .route("/query", get(query_handler))
         .route("/x/{id}", get(path_handler))
+        .route("/no-params", get(path_handler))
         .layer(DefaultBodyLimit::max(64))
         .route("/me", get(me))
         .with_state(state.clone());
@@ -261,5 +262,14 @@ async fn bad_path_param_is_a_json_400() {
     assert!(res.json["error"].is_string(), "{:?}", res.json);
     let ok = send(&app, json_request("GET", "/x/7", None, None)).await;
     assert_eq!(ok.status, 200);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn path_extractor_on_a_route_without_params_is_a_generic_500() {
+    let (app, db, _) = app().await;
+    let res = send(&app, json_request("GET", "/no-params", None, None)).await;
+    assert_eq!(res.status, 500);
+    assert_eq!(res.json["error"], "internal server error");
     db.teardown().await;
 }
