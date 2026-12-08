@@ -2,17 +2,14 @@
 
 use std::{any::Any, future::Future, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
-use apalis::{
-    layers::retry::{
-        HasherRng,
-        backoff::{ExponentialBackoffMaker, MakeBackoff},
-    },
-    prelude::*,
-};
+use apalis::prelude::*;
 use apalis_postgres::PostgresStorage;
 use futures_util::FutureExt;
 
-use crate::jobs::{WelcomeJob, Welcomer};
+use crate::{
+    backoff::JitteredBackoff,
+    jobs::{WelcomeJob, Welcomer},
+};
 
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
@@ -92,10 +89,7 @@ pub async fn worker(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(cfg.concurrency > 0, "concurrency must be at least 1");
-    let backoff =
-        ExponentialBackoffMaker::new(cfg.backoff, cfg.backoff * 64, 1.0, HasherRng::default())
-            .map_err(|e| anyhow::anyhow!("invalid backoff: {e:?}"))?
-            .make_backoff();
+    let backoff = JitteredBackoff::new(cfg.backoff, cfg.backoff * 64);
     let retries = cfg.max_attempts.saturating_sub(1) as usize;
 
     // Unique per process: apalis tracks liveness (and crashed workers) by this name.

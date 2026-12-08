@@ -1,6 +1,7 @@
 //! Background jobs with apalis on Postgres: enqueue in the request's transaction,
 //! run in a worker with retries, backoff, a timeout and graceful shutdown.
 
+mod backoff;
 pub mod handlers;
 mod jobs;
 pub mod migration;

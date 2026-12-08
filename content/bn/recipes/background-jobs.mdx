@@ -21,7 +21,7 @@ prerequisites:
 
 ## কী বানাবেন \{#what-youll-build}
 
-`{ "email" }` সহ `POST /users` একটি user insert করে এবং একটি `WelcomeJob { user_id }` enqueue করে, দুটোই একটি transaction-এ, আর `{ "id" }` সহ `201` উত্তর দেয়। নিজের process-এ চলা একটি worker transaction commit হওয়ামাত্র job-টি তুলে নেয়। সে "welcome" side effect চালায়, যা এখানে `users.welcomed_at` বসায় (আপনার app-এ এটি welcome ইমেইল পাঠায়), এবং job-কে `Done` হিসেবে লিখে রাখে।
+`{ "email" }` সহ `POST /users` একটি user insert করে এবং একটি `WelcomeJob { user_id }` enqueue করে, দুটোই একটি transaction-এ, আর `{ "id" }` সহ `201` উত্তর দেয়। নিজের process-এ চলা একটি worker transaction commit হওয়ার পর job-টি তুলে নেয়: সাধারণত কয়েক millisecond-এর মধ্যে, খুব দেরি হলে তার পরের poll-এ (একটি `heartbeat_interval`)। সে "welcome" side effect চালায়, যা এখানে `users.welcomed_at` বসায় (আপনার app-এ এটি welcome ইমেইল পাঠায়), এবং job-কে `Done` হিসেবে লিখে রাখে।
 
 side effect ব্যর্থ হলে worker retry করে, অপেক্ষা করে 1 থেকে 2 সেকেন্ড, তারপর 2 থেকে 4, 4 থেকে 8 এবং 8 থেকে 16। পঞ্চম ব্যর্থ চালানোর পর থামে, আর job শেষ error সহ `Killed` অবস্থায় table-এ থেকে যায়, যেখানে আপনি তা দেখতে, তার ওপর alert দিতে এবং আবার queue-তে দিতে পারেন। প্রতিটি চালানো 30 সেকেন্ড পর কেটে দেওয়া হয়। Ctrl-C চলমান job-গুলো শেষ হতে দেয়, তারপর worker বের হয়।
 
@@ -65,9 +65,10 @@ uuid = { version = "1", features = ["v4"] }
 validator = { version = "0.21", features = ["derive"] }
 anyhow = "1"
 tracing = "0.1"
+tower = { version = "0.5", features = ["util", "retry"] }
 ```
 
-`apalis` (1.3) হলো worker: এটি job তুলে আনে, আপনার function চালায় এবং retry ও concurrency limit-এর মতো middleware প্রয়োগ করে। `apalis-postgres` (1.2) হলো storage: এটি job রাখে `apalis.jobs` table-এ আর worker রাখে `apalis.workers`-এ। SeaORM 2 ও `apalis-postgres` 1.2 দুটোই `sqlx` 0.9 ব্যবহার করে, তাই তারা একটি connection pool ভাগ করে, এবং `cargo tree -d` একটিই `sqlx` দেখায়। কোনো upgrade যদি কখনও দুটি `sqlx` version নিয়ে আসে, তাহলে pool দুটি আর একই type থাকে না, আর নিচের শেয়ার্ড transaction compile হওয়া বন্ধ করে। `sqlx` তালিকায় আছে শুধু ওই transaction-এর ভেতরে একটি `INSERT` লেখার জন্য। `async-trait` দিয়ে `Welcomer` trait-কে `Arc<dyn Welcomer>` হিসেবে ব্যবহার করা যায়, `futures-util` job-এর panic ধরে, আর `uuid` প্রতিটি worker-এর নাম দেয়। `AppError` ও `AppJson` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে, আর টেস্ট dev-dependency হিসেবে `testing` feature সহ `recipes-core` যোগ করে।
+`apalis` (1.3) হলো worker: এটি job তুলে আনে, আপনার function চালায় এবং retry ও concurrency limit-এর মতো middleware প্রয়োগ করে। `apalis-postgres` (1.2) হলো storage: এটি job রাখে `apalis.jobs` table-এ আর worker রাখে `apalis.workers`-এ। SeaORM 2 ও `apalis-postgres` 1.2 দুটোই `sqlx` 0.9 ব্যবহার করে, তাই তারা একটি connection pool ভাগ করে, এবং `cargo tree -d` একটিই `sqlx` দেখায়। কোনো upgrade যদি কখনও দুটি `sqlx` version নিয়ে আসে, তাহলে pool দুটি আর একই type থাকে না, আর নিচের শেয়ার্ড transaction compile হওয়া বন্ধ করে। `sqlx` তালিকায় আছে শুধু ওই transaction-এর ভেতরে একটি `INSERT` লেখার জন্য। `async-trait` দিয়ে `Welcomer` trait-কে `Arc<dyn Welcomer>` হিসেবে ব্যবহার করা যায়, `futures-util` job-এর panic ধরে, `uuid` প্রতিটি worker-এর নাম দেয়, আর `tower` retry-র অপেক্ষার জন্য `Backoff` trait ও random number generator দেয়। `AppError` ও `AppJson` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে, আর টেস্ট dev-dependency হিসেবে `testing` feature সহ `recipes-core` এবং `test-util` (থামানো ঘড়ি) সহ `tokio` যোগ করে।
 
 ## ধাপগুলো \{#steps}
 
@@ -132,7 +133,7 @@ impl MigrationTrait for CreateUsers {
 
 `storage_config` ও `storage` SeaORM-এর pool-এর ওপর queue বানায়। `enqueue` আপনার দেওয়া connection দিয়ে job লেখে, আর এটাই পরের ধাপে job-কে transaction-এ রাখতে দেয়।
 
-```rust title="src/jobs.rs" {10-11,43,51-57,64-69}
+```rust title="src/jobs.rs" {10-11,43,51-60,67-72}
 //! The job, what it does, and how it gets into the queue.
 
 use std::time::Duration;
@@ -187,6 +188,9 @@ impl Welcomer for DbWelcomer {
 pub fn storage_config() -> Config {
     Config::default()
         .queue(QUEUE)
+        // Jobs locked per fetch. Fetched jobs wait, locked, for a free slot, so keep this
+        // near `WorkerConfig::concurrency` or one worker hoards jobs others could run.
+        .batch_size(4)
         .heartbeat_interval(Duration::from_secs(15))
         .missed_heartbeats(4)
 }
@@ -209,7 +213,7 @@ pub async fn enqueue(conn: &mut PgConnection, job: &WelcomeJob) -> anyhow::Resul
 
 handler email যাচাই করে, তারপর SeaORM যে pool ব্যবহার করে তার ওপর একটি transaction খোলে, user insert করে, একই transaction দিয়ে job লেখে এবং commit করে। commit-এর আগে কিছু ব্যর্থ হলে transaction drop হয়ে rollback হয়: job ছাড়া কোনো user নেই, user ছাড়া কোনো job নেই।
 
-`INSERT` `sqlx` দিয়ে লেখা, কারণ SeaORM-এর `DatabaseTransaction` তার ভেতরের `sqlx` connection বাইরে দেয় না, অথচ apalis-এর `push_tasks`-এর একটি দরকার। এই transaction-এর বাইরের সবকিছুতে SeaORM যেমন আছে তেমনই থাকে।
+`INSERT` `sqlx` দিয়ে লেখা, কারণ SeaORM-এর `DatabaseTransaction` তার ভেতরের `sqlx` connection বাইরে দেয় না, অথচ apalis-এর `push_tasks`-এর একটি দরকার। তাই enqueue-র সঙ্গে atomic হতে হবে এমন যেকোনো business write ওই transaction-এর ভেতরে `sqlx` দিয়েই লিখতে হবে; SeaORM-এর `ActiveModel` এতে যোগ দিতে পারে না। এই transaction-এর বাইরের সবকিছুতে SeaORM যেমন আছে তেমনই থাকে।
 
 ```rust title="src/handlers.rs" {16-17,23-28,35,37}
 use axum::{extract::State, http::StatusCode};
@@ -258,24 +262,21 @@ pub async fn create_user(
 
 `welcome` হলো job function। apalis একে job দেয়, সঙ্গে type অনুযায়ী আপনি যা চান: শেয়ার্ড welcomer ও config (`.data` দিয়ে নিবন্ধিত) এবং attempt নম্বর (`Attempt`, যা চালানো গোনে, 1 থেকে শুরু)। এটি সময়সীমা সহ welcomer চালায় এবং ফলাফলকে তিনটি পরিণতির একটিতে পরিণত করে। সফল হলে job `Done`। চেষ্টা বাকি থাকা অবস্থায় ব্যর্থতা হয় সাধারণ error, যা retry layer আবার চেষ্টা করে। শেষ চেষ্টায় ব্যর্থতা, বা panic, হয় `AbortError`: apalis job-কে `Killed` হিসেবে রাখে এবং আর কখনও চালায় না।
 
-`worker` এটি বানায় ও চালায়। `WorkerBuilder` পায় একটি অনন্য নাম, `with_pubsub` সহ storage (একটি Postgres `LISTEN`, যা job insert হওয়ামাত্র worker-কে জাগায়), একটি concurrency limit এবং exponential backoff সহ একটি retry policy। `shutdown` future resolve না হওয়া পর্যন্ত `run_until` চলে।
+`worker` এটি বানায় ও চালায়। `WorkerBuilder` পায় একটি অনন্য নাম, `with_pubsub` সহ storage (একটি Postgres `LISTEN`, যা job insert হলে worker-কে জাগায়), একটি concurrency limit এবং exponential backoff সহ একটি retry policy। `shutdown` future resolve না হওয়া পর্যন্ত `run_until` চলে।
 
-```rust title="src/worker.rs" {52-62,67-71,94,101-102,104,107-108}
+```rust title="src/worker.rs" {49-59,64-68,91-92,95-96,98,101-102}
 //! The worker: fetches welcome jobs, runs them with a timeout, retries with backoff.
 
 use std::{any::Any, future::Future, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
-use apalis::{
-    layers::retry::{
-        HasherRng,
-        backoff::{ExponentialBackoffMaker, MakeBackoff},
-    },
-    prelude::*,
-};
+use apalis::prelude::*;
 use apalis_postgres::PostgresStorage;
 use futures_util::FutureExt;
 
-use crate::jobs::{WelcomeJob, Welcomer};
+use crate::{
+    backoff::JitteredBackoff,
+    jobs::{WelcomeJob, Welcomer},
+};
 
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
@@ -355,10 +356,7 @@ pub async fn worker(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(cfg.concurrency > 0, "concurrency must be at least 1");
-    let backoff =
-        ExponentialBackoffMaker::new(cfg.backoff, cfg.backoff * 64, 1.0, HasherRng::default())
-            .map_err(|e| anyhow::anyhow!("invalid backoff: {e:?}"))?
-            .make_backoff();
+    let backoff = JitteredBackoff::new(cfg.backoff, cfg.backoff * 64);
     let retries = cfg.max_attempts.saturating_sub(1) as usize;
 
     // Unique per process: apalis tracks liveness (and crashed workers) by this name.
@@ -379,6 +377,120 @@ pub async fn worker(
 }
 ```
 
+retry-র অপেক্ষা আসে `JitteredBackoff` থেকে: exponential, একটি random অংশ সহ, আর প্রতিটি job-এর জন্য নতুন random seed। নিচের দিকের টেস্টগুলো দেখায় কেন tower-এর নিজস্ব `ExponentialBackoff` ব্যবহার করা হয়নি।
+
+```rust title="src/backoff.rs" {47-55}
+//! Exponential backoff with jitter that is really random per job.
+//!
+//! tower's `ExponentialBackoff` would do, except for one detail: the retry layer clones
+//! the policy (and its backoff) for every job, and the clone copies the random number
+//! generator's seed and position. All jobs in one worker would then draw the same
+//! "random" delays, and jobs that failed together would retry together.
+
+use std::time::Duration;
+
+use tower::{
+    retry::backoff::Backoff,
+    util::rng::{HasherRng, Rng},
+};
+
+#[derive(Debug)]
+pub struct JitteredBackoff {
+    first: Duration,
+    max: Duration,
+    retries: u32,
+    rng: HasherRng,
+}
+
+impl JitteredBackoff {
+    /// Retry `n` (counting from 0) waits `first × 2^n` plus a random part of up to the
+    /// same again, never more than `max`.
+    pub fn new(first: Duration, max: Duration) -> Self {
+        Self {
+            first,
+            max,
+            retries: 0,
+            rng: HasherRng::default(),
+        }
+    }
+
+    pub fn next_delay(&mut self) -> Duration {
+        let base = self
+            .first
+            .checked_mul(2u32.saturating_pow(self.retries))
+            .unwrap_or(self.max)
+            .min(self.max);
+        self.retries = self.retries.saturating_add(1);
+        let random = base.mul_f64(self.rng.next_f64());
+        (base + random).min(self.max)
+    }
+}
+
+impl Clone for JitteredBackoff {
+    /// Same settings and position, but a fresh random seed.
+    fn clone(&self) -> Self {
+        Self {
+            rng: HasherRng::default(),
+            ..*self
+        }
+    }
+}
+
+impl Backoff for JitteredBackoff {
+    type Future = tokio::time::Sleep;
+
+    fn next_backoff(&mut self) -> Self::Future {
+        tokio::time::sleep(self.next_delay())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delays_double_and_stay_within_bounds() {
+        let mut backoff = JitteredBackoff::new(Duration::from_secs(1), Duration::from_secs(10));
+        let bounds = [(1, 2), (2, 4), (4, 8), (8, 10), (10, 10)];
+        for (low, high) in bounds {
+            let delay = backoff.next_delay();
+            assert!(
+                delay >= Duration::from_secs(low) && delay <= Duration::from_secs(high),
+                "{delay:?} not in {low}..={high} s"
+            );
+        }
+    }
+
+    #[test]
+    fn clones_draw_different_delays() {
+        let template = JitteredBackoff::new(Duration::from_secs(1), Duration::from_secs(60));
+        let mut firsts: Vec<Duration> = (0..8).map(|_| template.clone().next_delay()).collect();
+        firsts.sort();
+        firsts.dedup();
+        // Eight draws from a nanosecond-resolution range: a repeat would be a broken RNG.
+        assert_eq!(firsts.len(), 8, "clones repeated a delay: {firsts:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn towers_backoff_clones_repeat_their_delays() {
+        // The reason this module exists: with tower's own backoff, clones agree.
+        use tower::retry::backoff::{ExponentialBackoffMaker, MakeBackoff};
+        let template = ExponentialBackoffMaker::new(
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+            1.0,
+            HasherRng::default(),
+        )
+        .unwrap()
+        .make_backoff();
+        let (mut a, mut b) = (template.clone(), template.clone());
+        // `Sleep` only exposes its deadline; the clock is paused, so equal deadlines
+        // mean equal delays.
+        assert_eq!(a.next_backoff().deadline(), b.next_backoff().deadline());
+    }
+}
+```
+
 </Step>
 <Step title="সব জুড়ে দিন">
 
@@ -388,6 +500,7 @@ pub async fn worker(
 //! Background jobs with apalis on Postgres: enqueue in the request's transaction,
 //! run in a worker with retries, backoff, a timeout and graceful shutdown.
 
+mod backoff;
 pub mod handlers;
 mod jobs;
 pub mod migration;
@@ -490,7 +603,7 @@ cargo run -p recipe-background-jobs --example worker   # terminal 2, after the A
 
 উপরের কোড ইতিমধ্যেই hardened ভার্সন। প্রথমবার পড়ার সময় এই অংশ এড়িয়ে যেতে পারেন, আর ship করার আগে ফিরে আসুন। প্রতিটি পয়েন্ট বলে কেন এই সিদ্ধান্ত, আর এটি না থাকলে কী ভাঙে। apalis সম্পর্কে দাবিগুলো `apalis` 1.3 ও `apalis-postgres` 1.2-এর source পড়ে করা, আর গুরুত্বপূর্ণগুলো টেস্ট দিয়ে নিশ্চিত করা।
 
-**data-র একই transaction-এ enqueue করুন।** সহজ ভার্সন SeaORM দিয়ে user commit করে, তারপর `storage.push(job)` ডাকে। দুটোর মাঝে একটি ফাঁক থাকে: commit-এর পর process মরে গেলে, database restart হলে বা push ব্যর্থ হলে, user থাকে কিন্তু কখনও welcome পায় না। commit-এর আগে push করলে উল্টো ফুটো: পরে rollback হলে এমন user-এর জন্য job থেকে যায় যার অস্তিত্বই নেই। queue যেহেতু একই database-এর একটি table, `push_tasks` request-এর transaction দিয়েই job লিখতে পারে, আর ফাঁকটি মিলিয়ে যায়। `user_and_job_commit_together` টেস্ট `apalis.jobs`-এর নাম বদলে দেয় যাতে job insert ব্যর্থ হয়, এবং যাচাই করে যে উত্তর generic `500` আর কোনো user save হয়নি। worker-কে জাগায় `apalis.jobs`-এর একটি trigger-এর পাঠানো Postgres `NOTIFY`, আর Postgres সেটি পৌঁছে দেয় শুধু transaction commit হলে, তাই কোনো worker কখনও এমন job দেখে না যার user এখনও commit হয়নি। queue অন্য কোথাও থাকলে (Redis, SQS) এই কৌশল চলে না। তখন transaction-এ একটি "outbox" row লেখেন, আর একটি relay সেটি queue-তে সরিয়ে দেয়। transaction ও outbox নিয়ে একটি recipe এই section-এর জন্য পরিকল্পিত।
+**data-র একই transaction-এ enqueue করুন।** সহজ ভার্সন SeaORM দিয়ে user commit করে, তারপর `storage.push(job)` ডাকে। দুটোর মাঝে একটি ফাঁক থাকে: commit-এর পর process মরে গেলে, database restart হলে বা push ব্যর্থ হলে, user থাকে কিন্তু কখনও welcome পায় না। commit-এর আগে push করলে উল্টো ফুটো: পরে rollback হলে এমন user-এর জন্য job থেকে যায় যার অস্তিত্বই নেই। queue যেহেতু একই database-এর একটি table, `push_tasks` request-এর transaction দিয়েই job লিখতে পারে, আর ফাঁকটি মিলিয়ে যায়। `user_and_job_commit_together` টেস্ট `apalis.jobs`-এর নাম বদলে দেয় যাতে job insert ব্যর্থ হয়, এবং যাচাই করে যে উত্তর generic `500` আর কোনো user save হয়নি। worker-কে জাগায় `apalis.jobs`-এর একটি trigger-এর পাঠানো Postgres `NOTIFY`, আর Postgres সেটি পৌঁছে দেয় শুধু transaction commit হলে, তাই কোনো worker কখনও এমন job দেখে না যার user এখনও commit হয়নি। তুলে নেওয়া সাধারণত কয়েক millisecond-এর ব্যাপার, কিন্তু নিশ্চিত নয়: trigger notify করে শুধু তখন, যখন job-এর `run_at` `now()`-এর সমান বা আগে। `run_at` হলো app-এর ঘড়ি, পূর্ণ সেকেন্ডে, আর `now()` হলো transaction শুরুর সময়, তাই সেকেন্ডের সীমার ঠিক আগে শুরু হওয়া transaction, বা app-এর চেয়ে পিছিয়ে থাকা database ঘড়ি, `NOTIFY` বাদ দিয়ে ফেলে। তখন job worker-এর পরের poll-এর অপেক্ষা করে, সর্বোচ্চ একটি `heartbeat_interval`। যেসব job `UPDATE` দিয়ে অবস্থা বদলায় (আবার queue-তে দেওয়া job, চেষ্টা বাকি থাকা `Failed` job) সেগুলো কখনও notify করে না এবং সবসময় ওই poll-এর অপেক্ষা করে। queue অন্য কোথাও থাকলে (Redis, SQS) এই কৌশল চলে না। তখন transaction-এ একটি "outbox" row লেখেন, আর একটি relay সেটি queue-তে সরিয়ে দেয়। transaction ও outbox নিয়ে একটি recipe এই section-এর জন্য পরিকল্পিত।
 
 **queue-র নাম দিন।** `PostgresStorage::new` queue-র নাম হিসেবে job-এর Rust type name (`recipe_background_jobs::jobs::WelcomeJob`) ব্যবহার করে। struct-এর নাম বদলালে বা সরালে নতুন worker অন্য queue শোনে, আর পুরনো job পুরনো নামের নিচে চিরকাল অপেক্ষা করে। `QUEUE` নামটি স্থির করে, আর `enqueue` ও `storage_config` দুটোই এটি ব্যবহার করে। job নিজে JSON হিসেবে জমা থাকে (`serde_json::to_vec`), যে format storage decode করে। `#[serde(default)]` সহ একটি field যোগ করা নিরাপদ পরিবর্তন; field-এর নাম বদলানো বা সরানো আগে থেকে queue-তে থাকা job ভেঙে দেয়।
 
@@ -500,7 +613,7 @@ cargo run -p recipe-background-jobs --example worker   # terminal 2, after the A
 - side effect হয়ে যাওয়ার পর কিন্তু function ফেরার আগে `job_timeout` শেষ হয়। চালানোটি ব্যর্থ ধরা হয় এবং retry হয়। এটি [ইমেইল recipe](/docs/recipes/email)-এর "ফলাফল অজানা" ঘটনা: SMTP `Timeout` আসতে পারে server মেইল নেওয়ার পরে।
 - জীবিত কিন্তু heartbeat-এ দেরি করা একটি worker (আটকে যাওয়া runtime, এক মিনিট ধরে অগম্য database) অন্যদের কাছে মৃত দেখায়, আর সে নিজে চালাতে থাকা অবস্থাতেই তারা তার job চালায়।
 
-তাই handler-কে দ্বিতীয় চালানো নিরীহ করতে হবে। side effect যখন database write, "আগেই হয়ে গেছে" check একই statement-এ রাখুন: `DbWelcomer` `welcomed_at` update করে শুধু `WHERE welcomed_at IS NULL`, আর `duplicate_delivery_is_harmless` এটি দুবার চালিয়ে যাচাই করে যে timestamp বদলায়নি। side effect যখন database-এর বাইরে, যেমন ইমেইল, তখন দুটোকে ঢাকে এমন একক transaction নেই। পাঠানোর *আগে* "পাঠানো হয়েছে" লিখলে মাঝখানের crash মেইল হারায়। *পরে* লিখলে মাঝখানের crash মেইল দুবার পাঠায়। welcome মেইলের জন্য বিরল duplicate-ই ভালো ব্যর্থতা; পাঠান, তারপর চিহ্ন দিন। আপনার mail provider idempotency key নিলে job থেকে একটি বানান (`welcome-{user_id}`), যাতে provider নিজেই duplicate ফেলে দেয়। apalis-এ `TaskBuilder::idempotency_key`-ও আছে, কিন্তু সেটি অন্য কাজ করে। এটি *job row*-এর ওপর একটি unique key (প্রতি queue-তে unique), তাই একই job দুবার *enqueue* হওয়া আটকায়, দুবার *চলা* নয়।
+তাই handler-কে দ্বিতীয় চালানো নিরীহ করতে হবে। side effect যখন database write, "আগেই হয়ে গেছে" check একই statement-এ রাখুন: `DbWelcomer` `welcomed_at` update করে শুধু `WHERE welcomed_at IS NULL`, আর `duplicate_delivery_is_harmless` এটি দুবার চালিয়ে যাচাই করে যে timestamp বদলায়নি। side effect যখন database-এর বাইরে, যেমন ইমেইল, তখন দুটোকে ঢাকে এমন একক transaction নেই। পাঠানোর *আগে* "পাঠানো হয়েছে" লিখলে মাঝখানের crash মেইল হারায়। *পরে* লিখলে মাঝখানের crash মেইল দুবার পাঠায়। welcome মেইলের জন্য বিরল duplicate-ই ভালো ব্যর্থতা: user আগেই চিহ্নিত থাকলে job বাদ দিন, পাঠান, তারপর চিহ্ন দিন। তখন duplicate হয় শুধু পাঠানো আর চিহ্ন দেওয়ার মাঝখানে crash হলে। আপনার mail provider idempotency key নিলে job থেকে একটি বানান (`welcome-{user_id}`), যাতে provider নিজেই duplicate ফেলে দেয়। apalis-এ `TaskBuilder::idempotency_key`-ও আছে, কিন্তু সেটি অন্য কাজ করে। এটি *job row*-এর ওপর একটি unique key (প্রতি queue-তে unique), তাই একই job দুবার *enqueue* হওয়া আটকায়, দুবার *চলা* নয়।
 
 **crash করা worker: visibility timeout নয়, heartbeat।** `apalis-postgres`-এ প্রতি job-এর এমন কোনো lease নেই যার মেয়াদ ফুরায়। প্রতিটি worker প্রতি `heartbeat_interval`-এ `apalis.workers.last_seen` লেখে। startup-এ এবং প্রতিটি heartbeat-এ প্রতিটি worker এমন job খোঁজে যেগুলো `Queued` বা `Running` এবং একই queue-র এমন worker-এর lock-এ যার `last_seen` `heartbeat_interval × missed_heartbeats`-এর চেয়ে পুরনো। সেগুলোকে আবার `Pending` করে এবং `attempts`-এ এক যোগ করে। `storage_config` দিয়ে সেটি 15 s × 4 = 60 s। দুটো মানই নিজে বসান: apalis-postgres 1.2-এ `Config::default()` 10টি missed heartbeat ব্যবহার করে, যদিও এর documentation বলে 2। তিনটি ফল:
 
@@ -510,7 +623,7 @@ cargo run -p recipe-background-jobs --example worker   # terminal 2, after the A
 
 `crashed_workers_job_is_picked_up_again` এটি যাচাই করে। worker A job নেয় ও আটকে যায়, তারপর টেস্ট তাকে abort করে, ফলে সে কোনো ফলাফল আর কোনো heartbeat পাঠায় না। এরপর চালু হওয়া worker B job-টি ফিরিয়ে আনে এবং চালায়। job শেষ হয় `Done`, `attempts = 2` সহ, কারণ crash করা চালানোটিও গোনা হয়।
 
-**backoff সহ retry, আর একটি সীমা।** retry হয় worker-এর ভেতরে। `RetryPolicy::retries(max_attempts - 1)` ব্যর্থতার পর function আবার চালায়, আর `tower`-এর `ExponentialBackoff` চালানোগুলোর মাঝে অপেক্ষা করে। retry *n*-এর আগের অপেক্ষা হলো `backoff × 2^(n-1)` যোগ সর্বোচ্চ ততটুকুই একটি random অংশ, কখনও `64 × backoff`-এর বেশি নয়। default-এ সেটি 1–2 s, 2–4 s, 4–8 s ও 8–16 s। random অংশটি অনেক ব্যর্থ job-কে একই মুহূর্তে retry করা থেকে বিরত রাখে। সঙ্গে সঙ্গে retry করলে (backoff ছাড়া) হিমশিম খাওয়া mail server-কে এক সেকেন্ডে আরও চারবার আঘাত করা হতো। অপেক্ষার সময় job `Running` থাকে, এই worker-এর lock-এ, এবং তার concurrency slot ধরে রাখে।
+**backoff সহ retry, আর একটি সীমা।** retry হয় worker-এর ভেতরে। `RetryPolicy::retries(max_attempts - 1)` ব্যর্থতার পর function আবার চালায়, আর `JitteredBackoff` চালানোগুলোর মাঝে অপেক্ষা করে। retry *n*-এর আগের অপেক্ষা হলো `backoff × 2^(n-1)` যোগ সর্বোচ্চ ততটুকুই একটি random অংশ, কখনও `64 × backoff`-এর বেশি নয়। default-এ সেটি 1–2 s, 2–4 s, 4–8 s ও 8–16 s। random অংশটি অনেক ব্যর্থ job-কে একই মুহূর্তে retry করা থেকে বিরত রাখে। এর জন্য প্রতিটি job-এর আলাদা random ক্রম দরকার: retry layer প্রতিটি job-এর জন্য backoff clone করে, আর tower-এর `ExponentialBackoff` clone-এ তার generator-এর seed ও অবস্থান কপি করে, ফলে একটি worker-এর প্রতিটি job একই অপেক্ষা পেত (`towers_backoff_clones_repeat_their_delays` তা দেখায়)। `JitteredBackoff` প্রতিটি clone-কে নতুন seed দেয় (`clones_draw_different_delays`)। সঙ্গে সঙ্গে retry করলে (backoff ছাড়া) হিমশিম খাওয়া mail server-কে এক সেকেন্ডে আরও চারবার আঘাত করা হতো। অপেক্ষার সময় job `Running` থাকে, এই worker-এর lock-এ, এবং তার concurrency slot ধরে রাখে।
 
 `max_attempts` retry নয়, চালানো গোনে: 5 মানে একবার চালানো আর চারবার retry। সীমাটি প্রয়োগ হয় `welcome`-এ। ব্যর্থ চালানোটি যখন `max_attempts` নম্বর বা তার পরের, error-টি `AbortError`-এ মোড়ানো হয়, যা retry policy retry করে না, আর apalis job-কে `Killed` হিসেবে রাখে। এই status গুরুত্বপূর্ণ। `Failed` হিসেবে রাখা job যেকোনো worker আবার তুলে নেয় যতক্ষণ তার row-তে `attempts < max_attempts`, আর `TaskBuilder`-এ না বসালে সেই column 25। আপনার `max_attempts` 25-এর বেশি হলে task-এও সেটি বসান, নইলে 25 attempts-এর একটি `Failed` job আর কখনও তোলা হয় না এবং কখনও মৃত চিহ্নিতও হয় না। `job_is_retried_until_success` (দুবার ব্যর্থ, তারপর `attempts = 3` সহ `Done`) ও `job_gives_up_after_max_attempts` (`attempts = 2` সহ `Killed`, এক সেকেন্ড পরেও 2) এটি যাচাই করে। যেসব error retry-তে কখনও সফল হবে না, যেমন "user পাওয়া যায়নি" বা ভুল গঠনের ঠিকানা, সেগুলো সরাসরি `AbortError` ফেরত দিতে পারে, যাতে অর্থহীন retry না হয়।
 
@@ -518,12 +631,12 @@ cargo run -p recipe-background-jobs --example worker   # terminal 2, after the A
 
 **Panic।** `catch_unwind` welcomer-এর panic-কে `AbortError`-এ পরিণত করে, ফলে job সঙ্গে সঙ্গে `Killed` হয় আর worker চলতে থাকে (`panicking_job_is_killed_and_the_worker_keeps_going`)। আমরা প্রথমে apalis-এর `catch_panic` layer চেষ্টা করেছিলাম। তাতে panic করা job `Running` অবস্থায় জীবিত worker-এর lock-এ থেকে যেত, এবং কখনও retry বা মৃত চিহ্নিত হতো না, কারণ status লেখে একটি wrapper যার মধ্য দিয়ে panic unwind হয়ে যায়। এর বদলে যা পুরো process-কে নামিয়ে দেয়, যেমন memory ফুরিয়ে যাওয়া বা `abort`, তা job-কে `Running` রেখে যায় যতক্ষণ না heartbeat check সেটিকে `Pending` হিসেবে ফেরায়। `Pending` job তোলা হয় তার `attempts` যা-ই হোক, তাই যে job প্রতিবার process crash করায় সেটি চিরকাল retry হয়, মিনিটে একবার। যেসব job-এর `attempts` আপনার `max_attempts`-এর বেশি, তার ওপর alert দিন।
 
-**Graceful shutdown।** `shutdown` resolve হলে worker job তোলা বন্ধ করে এবং তার চলমান job শেষ হওয়ার অপেক্ষা করে। যেসব job তুলেছিল কিন্তু শুরু করেনি সেগুলোকে আবার `Pending` করে (না চললেও `attempts`-এ এক যোগ করে), বাকি ফলাফল লেখে, তারপর ফেরে। `shutdown_waits_for_the_running_job` একটি job-এর মাঝখানে worker থামায় এবং যাচাই করে যে job `Done` হওয়ার পরেই কেবল `worker` ফেরে। shutdown-এর সময় নতুন কোনো retry শুরু হয় না: ব্যর্থ চালানো `Failed` হিসেবে থাকে আর অন্য worker সেটি আবার তোলে। worker-এর নিজের কোনো shutdown সময়সীমা নেই। সবচেয়ে লম্বা অপেক্ষা একটি `job_timeout`, আর কোনো retry আগেই অপেক্ষায় থাকলে তার backoff ও আরও একটি চালানো। process মেরে ফেলার আগে এর চেয়ে বেশি সময় দিন: Kubernetes `SIGTERM`-এর পর `terminationGracePeriodSeconds` (default 30 s) অপেক্ষা করে, আর 30 s `job_timeout`-এর জন্য সেটি যথেষ্ট নয়। তবুও process মেরে ফেলা হলে তার job heartbeat check দিয়ে ফিরে আসে। example শুধু Ctrl-C শোনে; production-এ `SIGTERM`-এও `shutdown` resolve করুন, যেমন [হেলথ চেক ও শাটডাউন](/docs/recipes/health-shutdown)-এর `shutdown_signal` করে।
+**Graceful shutdown।** `shutdown` resolve হলে worker job তোলা বন্ধ করে এবং তার চলমান job শেষ হওয়ার অপেক্ষা করে। যেসব job তুলেছিল কিন্তু শুরু করেনি সেগুলোকে আবার `Pending` করে (না চললেও `attempts`-এ এক যোগ করে), বাকি ফলাফল লেখে, তারপর ফেরে। `shutdown_waits_for_the_running_job` একটি job-এর মাঝখানে worker থামায় এবং যাচাই করে যে job `Done` হওয়ার পরেই কেবল `worker` ফেরে। shutdown-এর সময় নতুন কোনো retry শুরু হয় না: ব্যর্থ চালানো `Failed` হিসেবে থাকে (শেষ চেষ্টায় হলে `Killed`), আর অন্য worker `Failed` job আবার তোলে। worker-এর নিজের কোনো shutdown সময়সীমা নেই। সবচেয়ে লম্বা অপেক্ষা একটি `job_timeout`, আর কোনো retry আগেই অপেক্ষায় থাকলে তার backoff ও আরও একটি চালানো। process মেরে ফেলার আগে এর চেয়ে বেশি সময় দিন: Kubernetes `SIGTERM`-এর পর `terminationGracePeriodSeconds` (default 30 s) অপেক্ষা করে, আর 30 s `job_timeout`-এর জন্য সেটি যথেষ্ট নয়। তবুও process মেরে ফেলা হলে তার job heartbeat check দিয়ে ফিরে আসে। example শুধু Ctrl-C শোনে; production-এ `SIGTERM`-এও `shutdown` resolve করুন, যেমন [হেলথ চেক ও শাটডাউন](/docs/recipes/health-shutdown)-এর `shutdown_signal` করে।
 
 **worker আলাদা process হিসেবে চালান।** `examples/worker.rs` একটি নিজস্ব binary: এটি নিজে নিজে scale করে (queue বাড়লে বেশি replica), নিজে নিজে deploy হয়, আর এক ঝাঁক job request-এর CPU বা pool connection কেড়ে নেয় না। API process-এর ভেতরে `tokio::spawn(worker(...))` দিয়ে চালানোও কাজ করে, এবং ছোট app-এর জন্য ঠিক আছে, কিন্তু তখন প্রতিটি API deploy worker-কে restart করে এবং তার job drain করে। আরও দুটি সংখ্যা ঠিক করতে হবে:
 
 - `concurrency` হলো একটি worker একসঙ্গে কতগুলো job চালায়।
-- `storage_config`-এ `batch_size` (default 10) হলো প্রতিবার তোলায় সে কতগুলো job lock করে। তোলা কিন্তু অপেক্ষমাণ job `Queued` ও lock করা থাকে, তাই অন্য worker সেগুলো নিতে পারে না। একাধিক worker থাকলে `batch_size` `concurrency`-র কাছাকাছি রাখুন।
+- `storage_config`-এ `batch_size` হলো প্রতিবার তোলায় সে কতগুলো job lock করে (apalis-এর default 10)। তোলা কিন্তু অপেক্ষমাণ job `Queued` ও lock করা থাকে, তাই অন্য worker সেগুলো নিতে পারে না। `storage_config` এটিকে 4 করে, default `concurrency`-র সমান; দুটো একসঙ্গে বদলান।
 
 প্রতিটি worker যতক্ষণ চলে, `LISTEN`-এর জন্য একটি pool connection ধরে রাখে। job তোলা, heartbeat ও ফলাফল লেখা অল্প সময়ের জন্য আরেকটি ধার নেয়, আর database ব্যবহার করা প্রতিটি চলমান job-এর একটি লাগে। তাই প্রতি worker-এর জন্য pool অন্তত `concurrency + 2` রাখুন, সঙ্গে একই process-এ API-র যা লাগে। database অগম্য হলে worker-এর heartbeat বা তোলা ব্যর্থ হয় এবং `worker` error ফেরত দেয়। এর চলমান job-গুলোও সঙ্গে drop হয়ে যায় এবং heartbeat check দিয়ে ফিরে আসে। non-zero দিয়ে exit করুন আর process supervisor-কে restart করতে দিন।
 
@@ -551,7 +664,7 @@ WHERE job_type = 'welcome' AND status = 'Killed';
 
 টেস্ট চলে `docker-compose.yml`-এর Postgres service-এর বিরুদ্ধে। প্রতিটি টেস্ট `TestDb` থেকে নিজের database পায়, `migrate` চালায় (ফলে প্রতি টেস্টে apalis table থাকে), এবং shutdown signal হিসেবে একটি `oneshot` channel দিয়ে background task-এ worker চালু করে। `fast_storage` 4টি missed heartbeat সহ 250 ms heartbeat বসায়, ফলে crash করা worker প্রায় এক সেকেন্ডে ধরা পড়ে, আর `fast_config` 20 ms backoff ব্যবহার করে। প্রতিটি অপেক্ষা নির্দিষ্ট সময় ঘুমানোর বদলে 10 সেকেন্ডের deadline সহ poll করে। নকল welcomer-গুলো (`Flaky`, `Slow`, `PanicsFor`) শুধু side effect-এর জায়গা নেয়; queue, worker ও Postgres আসল।
 
-`tests/background_jobs.rs`-এ আছে `POST /users`-এর পর job চলা (`Done`, `attempts = 1`), অবৈধ email (`422`, কোনো user বা job নেই), শেয়ার্ড transaction (ব্যর্থ job insert কোনো user রাখে না), সফল না হওয়া পর্যন্ত retry (`attempts = 3`), হাল ছেড়ে দেওয়া (`attempts = 2` সহ `Killed`, `last_result`-এ শেষ error, আর কোনো চালানো নেই, এবং উপরের requeue statement), প্রতি চালানোর timeout, `DbWelcomer`-এর দ্বিতীয় চালানো, job-এর মাঝখানে shutdown, crash করা worker-এর job অন্য worker-এর চালানো, এবং panic করা job।
+`tests/background_jobs.rs`-এ আছে `POST /users`-এর পর job চলা (`Done`, `attempts = 1`), অবৈধ email (`422`, কোনো user বা job নেই), শেয়ার্ড transaction (ব্যর্থ job insert কোনো user রাখে না), সফল না হওয়া পর্যন্ত retry (`attempts = 3`), হাল ছেড়ে দেওয়া (`attempts = 2` সহ `Killed`, `last_result`-এ শেষ error, আর কোনো চালানো নেই, এবং উপরের requeue statement), প্রতি চালানোর timeout, `DbWelcomer`-এর দ্বিতীয় চালানো, job-এর মাঝখানে shutdown, crash করা worker-এর job অন্য worker-এর চালানো, এবং panic করা job। backoff-এর নিজস্ব unit test আছে `src/backoff.rs`-এর নিচে, worker ধাপে দেখানো; একই command সেগুলোও চালায়।
 
 ```rust title="tests/background_jobs.rs"
 use std::{

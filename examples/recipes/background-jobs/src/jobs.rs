@@ -52,6 +52,9 @@ impl Welcomer for DbWelcomer {
 pub fn storage_config() -> Config {
     Config::default()
         .queue(QUEUE)
+        // Jobs locked per fetch. Fetched jobs wait, locked, for a free slot, so keep this
+        // near `WorkerConfig::concurrency` or one worker hoards jobs others could run.
+        .batch_size(4)
         .heartbeat_interval(Duration::from_secs(15))
         .missed_heartbeats(4)
 }
