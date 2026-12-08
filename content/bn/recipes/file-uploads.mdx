@@ -1,0 +1,1414 @@
+---
+title: ফাইল আপলোড
+description: Axum 0.8 API-র জন্য multipart upload, যা object_store দিয়ে byte limit মেনে S3 বা local disk-এ stream হয়, magic byte দেখে type ঠিক হয়, server-এর বেছে নেওয়া key-তে store হয়, এবং শুধু তার owner-কে সরাসরি বা স্বল্পমেয়াদি presigned URL দিয়ে ফেরত দেওয়া হয়।
+level: intermediate
+prerequisites:
+  - শেয়ার্ড স্টেট
+  - ৩. অথেনটিকেশন
+  - অথরাইজেশন
+---
+
+## কখন এটা দরকার \{#when-you-need-this}
+
+avatar, রসিদ, attachment: আগে বা পরে user আপনাকে file পাঠাবেই। upload endpoint এমন একটি জায়গা যেখানে খুব সহজে বিপদে পড়া যায়। body buffer করলে একটি বড় request-ই আপনার memory ভরিয়ে দেয়। file name বিশ্বাস করলে client ঠিক করে দেয় file কোথায় বসবে। extension বা `Content-Type` বিশ্বাস করলে নাম বদলানো একটি executable "PNG" হিসেবে store হয়। file অসাবধানে ফেরত দিলে browser সেটি আপনার domain-এ চালিয়ে দেয়। এই রেসিপি প্রতিটি upload byte গুনতে গুনতে object storage-এ stream করে, file-এর নিজের প্রথম byte দেখে type ঠিক করে, server-এর বেছে নেওয়া key-তে store করে, এবং শুধু যে user upload করেছে তাকেই ফেরত দেয়।
+
+যা লাগবে:
+
+- `DatabaseConnection` সহ একটি `AppState` ([শেয়ার্ড স্টেট](/docs/axum/state))
+- Token authentication: core-এর `AuthUser` caller-এর id দেয়। token কীভাবে issue হয় তা [অথেনটিকেশন](/docs/tutorial/auth)-এ দেখানো আছে, আর [অথরাইজেশন](/docs/recipes/authorization) দেখায় `AuthUser` ও core-এর `AppPath`, এবং ব্যাখ্যা করে caller যে resource দেখতে পারে না তার উত্তর কেন `404`
+- `AppError` আসে শেয়ার্ড `recipes-core` crate থেকে; error envelope ব্যাখ্যা করা আছে [এরর হ্যান্ডলিং](/docs/axum/error-handling)-এ
+- S3 storage-এর জন্য: একটি bucket ও key, অথবা `examples/recipes/docker-compose.yml`-এর local SeaweedFS
+
+## কী বানাবেন \{#what-youll-build}
+
+তিনটি route, সবই authenticated user-এর জন্য:
+
+| Route | কাজ |
+| --- | --- |
+| `POST /uploads` | multipart field `file`: PNG, JPEG, WebP বা PDF, `max_bytes` পর্যন্ত; `201 { id, original_name, content_type, size }` |
+| `GET /uploads/{id}` | `content-type`, `content-disposition: attachment` ও `nosniff` সহ file stream করে ফেরত দেয়; শুধু owner |
+| `GET /uploads/{id}/url` | `{ url, expires_in: 300 }`, একটি presigned S3 URL; শুধু owner, আর local storage-এ `404` |
+
+```bash
+curl -s localhost:3000/uploads -H "authorization: Bearer $TOKEN" -F 'file=@cat.png'
+# 201  {"id":"30d68a5b-...","original_name":"cat.png","content_type":"image/png","size":48213}
+
+# .png নামে বদলানো একটি executable: নাম ও ঘোষিত type বলে PNG, byte বলে না
+curl -s localhost:3000/uploads -H "authorization: Bearer $TOKEN" -F 'file=@setup.exe;filename=cat.png;type=image/png'
+# 415  {"error":"only PNG, JPEG, WebP and PDF files are accepted"}
+
+curl -s localhost:3000/uploads/30d68a5b-.../url -H "authorization: Bearer $TOKEN"
+# 200  {"url":"http://localhost:8333/recipes-test/uploads/30d68a5b-....png?response-content-type=image%2Fpng&...&X-Amz-Signature=...","expires_in":300}
+```
+
+## Crate যোগ করুন \{#add-the-crates}
+
+```toml title="Cargo.toml"
+[dependencies]
+axum = { version = "0.8", features = ["macros", "multipart"] }
+sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-uuid"] }
+sea-orm-migration = { version = "2", features = ["runtime-tokio-rustls", "sqlx-postgres"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+anyhow = "1"
+async-trait = "0.1"
+object_store = { version = "0.14", features = ["aws"] }
+infer = "0.22"
+uuid = { version = "1", features = ["v4", "serde"] }
+```
+
+`object_store` হলো S3 (ও S3-compatible service), local directory, GCS ও Azure-এর ওপর একটি API; `aws` feature S3 যোগ করে, আর local file system তার default feature-এই আছে। `infer` file-এর প্রথম byte থেকে তার type পড়ে। `AppError`, `AppPath` ও `AuthUser` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে। টেস্ট dev-dependency হিসেবে `recipes-core`-এর `testing` feature, সঙ্গে `serde_json`, `reqwest`, `tempfile`, `regex` ও `futures-util` ব্যবহার করে।
+
+## ধাপগুলো \{#steps}
+
+এই ধাপগুলোর কোড হলো শেষ করা, টেস্ট করা crate। highlight করা লাইনগুলো hardening, যা [Production-ready করুন](#production-ready) ব্যাখ্যা করে; প্রথমবার পড়ার সময় ওই অংশ এড়িয়ে যেতে পারেন।
+
+<Steps>
+<Step title="table তৈরি করুন">
+
+প্রতিটি store করা file-এর জন্য একটি row। `id` একটি UUID যা server তৈরি করে, আর এটিই file-এর storage key-র অংশ, ফলে bucket-এর যেকোনো key সবসময় তার row-তে ফিরিয়ে নেয়। `key`, `content_type` ও `size` সবই server ঠিক করে; `original_name` একমাত্র মান যা client থেকে আসে, আর এটি দেখানোর জন্য একটি label মাত্র।
+
+```rust title="src/migration.rs"
+//! The `uploads` table: one row per stored object.
+
+use sea_orm_migration::prelude::*;
+
+pub struct Migrator;
+
+#[async_trait::async_trait]
+impl MigratorTrait for Migrator {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        vec![Box::new(CreateUploads)]
+    }
+}
+
+#[derive(DeriveMigrationName)]
+struct CreateUploads;
+
+#[async_trait::async_trait]
+impl MigrationTrait for CreateUploads {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_unprepared(
+            "CREATE TABLE uploads (
+                id uuid PRIMARY KEY,
+                owner_id integer NOT NULL,
+                key text NOT NULL,
+                original_name text NOT NULL,
+                content_type text NOT NULL,
+                size bigint NOT NULL,
+                created_at timestamptz NOT NULL DEFAULT now()
+            )",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_unprepared("DROP TABLE uploads").await?;
+        Ok(())
+    }
+}
+```
+
+```rust title="src/upload.rs"
+//! The `uploads` entity.
+
+use sea_orm::entity::prelude::*;
+
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "uploads")]
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub id: Uuid,
+    pub owner_id: i32,
+    /// `uploads/{id}.{ext}`, chosen by the server.
+    pub key: String,
+    /// The client's name, for display and `Content-Disposition` only.
+    pub original_name: String,
+    /// From the file's first bytes, not from the client.
+    pub content_type: String,
+    pub size: i64,
+    pub created_at: DateTimeWithTimeZone,
+}
+
+#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+pub enum Relation {}
+
+impl ActiveModelBehavior for ActiveModel {}
+```
+
+</Step>
+<Step title="storage বেছে নিন">
+
+`StorageConfig::from_env` পড়ে `STORAGE=local|s3` এবং সেই storage-এর যা লাগে: local-এর জন্য `LOCAL_STORAGE_DIR`, আর S3-এর জন্য `S3_BUCKET`, `S3_REGION`, ঐচ্ছিক `S3_ENDPOINT` (MinIO, SeaweedFS, R2 ও অন্য S3-compatible service-এর জন্য) এবং ঐচ্ছিক `AWS_ACCESS_KEY_ID` ও `AWS_SECRET_ACCESS_KEY`। আসল কাজ করে `from_lookup`, environment-এর বদলে একটি function নিয়ে, ফলে টেস্ট process-জুড়ে থাকা variable না ছুঁয়েই এটি যাচাই করে।
+
+`build_store` store ফেরত দেয়, আর backend-এর থাকলে তার পাশে presigned URL-এর জন্য একটি `Signer`। S3-এর আছে; local directory-র নেই। দুটি পাশাপাশি রাখায় handler-কে কখনো জিজ্ঞেস করতে হয় না কোন backend পেয়েছে। highlight করা লাইনগুলো hardening: secret key কখনো `Debug` print-এ (log-এ) আসে না, key pair-এর অর্ধেক দিলে পরে বিভ্রান্তিকর `403`-এর বদলে startup-এই error হয়, আর plain HTTP তখনই চলে যখন endpoint নিজেই `http://`।
+
+```rust title="src/storage.rs" {30-43,61-63,115}
+//! Where uploaded bytes live: a local directory or an S3-compatible bucket.
+
+use std::{fmt, path::PathBuf, sync::Arc};
+
+use anyhow::{Context, bail};
+use object_store::{
+    ObjectStore,
+    aws::{AmazonS3, AmazonS3Builder},
+    local::LocalFileSystem,
+    signer::Signer,
+};
+
+pub enum StorageConfig {
+    /// Files in a directory on this machine. Fine for development and a single server.
+    Local { dir: PathBuf },
+    /// An S3 bucket, or any S3-compatible service (MinIO, SeaweedFS, R2) via `endpoint`.
+    S3(S3Config),
+}
+
+pub struct S3Config {
+    pub bucket: String,
+    /// Only for self-hosted or non-AWS services; `None` means AWS itself.
+    pub endpoint: Option<String>,
+    pub region: String,
+    /// `None` for both keys: no static keys, use the role the platform provides.
+    pub access_key_id: Option<String>,
+    pub secret_access_key: Option<String>,
+}
+
+impl fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Config")
+            .field("bucket", &self.bucket)
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+impl StorageConfig {
+    /// Read `STORAGE=local|s3` and the settings that storage needs.
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Like `from_env`, with the variables supplied by `var` (handy in tests).
+    pub fn from_lookup(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let required = |key: &str| var(key).with_context(|| format!("{key} must be set"));
+        match var("STORAGE").as_deref() {
+            Some("local") => Ok(Self::Local {
+                dir: required("LOCAL_STORAGE_DIR")?.into(),
+            }),
+            Some("s3") => {
+                let access_key_id = var("AWS_ACCESS_KEY_ID");
+                let secret_access_key = var("AWS_SECRET_ACCESS_KEY");
+                if access_key_id.is_some() != secret_access_key.is_some() {
+                    bail!("set both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or neither");
+                }
+                Ok(Self::S3(S3Config {
+                    bucket: required("S3_BUCKET")?,
+                    endpoint: var("S3_ENDPOINT"),
+                    region: required("S3_REGION")?,
+                    access_key_id,
+                    secret_access_key,
+                }))
+            }
+            other => bail!("STORAGE must be `local` or `s3`, got {other:?}"),
+        }
+    }
+}
+
+/// The store, plus a signer for presigned URLs when the backend has one (S3 does,
+/// a local directory does not).
+pub struct Storage {
+    pub store: Arc<dyn ObjectStore>,
+    pub signer: Option<Arc<dyn Signer>>,
+}
+
+pub fn build_store(cfg: &StorageConfig) -> anyhow::Result<Storage> {
+    match cfg {
+        StorageConfig::Local { dir } => {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("create storage directory {}", dir.display()))?;
+            let store = LocalFileSystem::new_with_prefix(dir)?;
+            Ok(Storage {
+                store: Arc::new(store),
+                signer: None,
+            })
+        }
+        StorageConfig::S3(s3) => {
+            let store = Arc::new(s3_store(s3)?);
+            Ok(Storage {
+                store: store.clone(),
+                signer: Some(store),
+            })
+        }
+    }
+}
+
+pub fn s3_store(cfg: &S3Config) -> anyhow::Result<AmazonS3> {
+    // `from_env` picks up a role from the platform (EKS web identity, ECS task role,
+    // EC2 instance role) for when no keys are set; the settings below override it.
+    let mut builder = AmazonS3Builder::from_env()
+        .with_bucket_name(&cfg.bucket)
+        .with_region(&cfg.region);
+    if let Some(endpoint) = &cfg.endpoint {
+        // Plain HTTP only when the endpoint itself says so (a local SeaweedFS or MinIO).
+        builder = builder
+            .with_endpoint(endpoint)
+            .with_allow_http(endpoint.starts_with("http://"));
+    }
+    if let (Some(key), Some(secret)) = (&cfg.access_key_id, &cfg.secret_access_key) {
+        builder = builder
+            .with_access_key_id(key)
+            .with_secret_access_key(secret);
+    }
+    builder.build().context("configure S3 storage")
+}
+```
+
+</Step>
+<Step title="client-এর file name শুধু label হিসেবে রাখুন">
+
+client-এর file name store হয় দেখানোর জন্য এবং download-এর `Content-Disposition`-এর জন্য, আর কিছুর জন্য নয়। `original_name` রাখে path-এর শেষ অংশটুকু (`/` ও `\` দুটোতেই ভাগ করে, কারণ কিছু client পুরো Windows path পাঠায়), control character বাদ দেয় এবং দৈর্ঘ্য 255 character-এ সীমিত করে, ফলে `../../etc/passwd.png` হয়ে যায় `passwd.png`।
+
+`content_disposition` download-এর header বানায়। নামটি header-এর ভেতরে বসানো user input, তাই এটি যেন quoted string শেষ করতে (`"`), escape করতে (`\`) বা header শেষ করতে (CR, LF) না পারে। `filename` একটি ASCII fallback, যেখানে এমন প্রতিটি character এবং প্রতিটি non-ASCII character `_` দিয়ে বদলানো। `filename*` আসল নামটি UTF-8 হিসেবে percent-encode করে বহন করে (RFC 6266 ও RFC 5987), যা আধুনিক browser অগ্রাধিকার দেয়।
+
+```rust title="src/names.rs"
+//! The client's file name: kept for display, never used as a storage key.
+
+use axum::http::HeaderValue;
+
+const MAX_NAME_CHARS: usize = 255;
+
+/// The name to store and show: the last path segment, without control characters,
+/// at most 255 characters. It is a label only; the storage key is a fresh UUID.
+pub fn original_name(raw: &str) -> String {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name: String = last
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_NAME_CHARS)
+        .collect();
+    let name = name.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        "upload".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// `attachment; filename="..."; filename*=UTF-8''...` (RFC 6266).
+///
+/// `filename` is an ASCII fallback with anything that could end the quoted string or
+/// the header (`"`, `\`, control and non-ASCII characters) replaced by `_`.
+/// `filename*` carries the real name, percent-encoded, for every modern browser.
+pub fn content_disposition(name: &str) -> HeaderValue {
+    let fallback: String = name
+        .chars()
+        .map(|c| match c {
+            ' '..='~' if c != '"' && c != '\\' => c,
+            _ => '_',
+        })
+        .collect();
+    let mut encoded = String::new();
+    for byte in name.bytes() {
+        // RFC 5987 `attr-char`: these go through as they are, everything else is %XX.
+        if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    let value = format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}");
+    // Only printable ASCII is left, which is always a valid header value.
+    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+```
+
+</Step>
+<Step title="byte দেখে type ঠিক করুন">
+
+`infer` প্রথম byte-গুলো পরিচিত signature-এর সঙ্গে মেলায় (PNG file শুরু হয় `\x89PNG\r\n\x1a\n` দিয়ে, PDF `%PDF` দিয়ে, Windows executable `MZ` দিয়ে), আর `sniff` শুধু চারটি অনুমোদিত type গ্রহণ করে। file name-এর extension ও multipart part-এর `Content-Type` দেখাই হয় না।
+
+```rust title="src/sniff.rs"
+//! The file type, read from the file's first bytes.
+
+/// The types this endpoint accepts.
+const ALLOWED: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "application/pdf"];
+
+/// How many bytes to read before deciding. Every allowed signature fits in 12.
+pub const SNIFF_LEN: usize = 512;
+
+/// The detected type if it is allowed. The name and the client's `Content-Type`
+/// play no part: both are whatever the client chose to send.
+pub fn sniff(head: &[u8]) -> Option<infer::Type> {
+    infer::get(head).filter(|kind| ALLOWED.contains(&kind.mime_type()))
+}
+```
+
+</Step>
+<Step title="state ও router যোগ করুন">
+
+`UploadsState` বহন করে store, ঐচ্ছিক signer ও `max_bytes`, `FromRef` সহ, যাতে core-এর `AuthUser` অপরিবর্তিত কাজ করে। highlight করা লাইনগুলো `POST /uploads`-কে তার নিজের body limit দেয়: `max_bytes` যোগ file-এর চারপাশের multipart কাঠামোর (boundary ও part header) জন্য 64 KiB।
+
+```rust title="src/lib.rs" {39-40,43-44,48}
+//! File uploads: streamed to object storage, typed by their bytes, served to their owner.
+
+pub mod handlers;
+pub mod migration;
+mod names;
+mod sniff;
+mod storage;
+pub mod upload;
+
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    extract::{DefaultBodyLimit, FromRef},
+    routing::{get, post},
+};
+use object_store::{ObjectStore, signer::Signer};
+use recipes_core::AppState;
+
+pub use names::{content_disposition, original_name};
+pub use storage::{S3Config, Storage, StorageConfig, build_store, s3_store};
+
+#[derive(Clone)]
+pub struct UploadsState {
+    pub app: AppState,
+    pub store: Arc<dyn ObjectStore>,
+    /// `Some` when the store can presign URLs (S3), `None` for local storage.
+    pub signer: Option<Arc<dyn Signer>>,
+    /// The largest file accepted, in bytes.
+    pub max_bytes: u64,
+}
+
+impl FromRef<UploadsState> for AppState {
+    fn from_ref(state: &UploadsState) -> AppState {
+        state.app.clone()
+    }
+}
+
+/// Room for the multipart framing around the file: boundaries and part headers.
+const MULTIPART_OVERHEAD: u64 = 64 * 1024;
+
+pub fn router(state: UploadsState) -> Router {
+    let body_limit =
+        usize::try_from(state.max_bytes.saturating_add(MULTIPART_OVERHEAD)).unwrap_or(usize::MAX);
+    Router::new()
+        .route(
+            "/uploads",
+            post(handlers::create_upload).layer(DefaultBodyLimit::max(body_limit)),
+        )
+        .route("/uploads/{id}", get(handlers::download))
+        .route("/uploads/{id}/url", get(handlers::presigned_url))
+        .with_state(state)
+}
+```
+
+</Step>
+<Step title="upload storage-এ stream করুন">
+
+`create_upload` `Multipart` stream-টি একটি `Result` হিসেবে নেয়, তাই `multipart/form-data` নয় এমন request axum-এর plain-text rejection-এর বদলে JSON `400` পায়। এটি `file` নামের field খোঁজে; তার আগের যেকোনো field বাদ দেওয়া হয়, যা তবুও সেটি পড়ে, তাই body limit প্রযোজ্য থাকে।
+
+এরপর `store_file` এই ক্রমে কাজ করে:
+
+1. প্রথম 512 byte পড়ে (file ছোট হলে পুরো file) type যাচাই করে। তখনও কিছু store হয়নি, তাই প্রত্যাখ্যাত file পরিষ্কার করতে কোনো খরচ নেই।
+2. key বানায়: `uploads/{uuid}.{ext}`, শনাক্ত করা type-এর extension সহ।
+3. একটি multipart upload শুরু করে এবং field-এর বাকিটা byte গুনতে গুনতে তাতে stream করে। যে chunk `max_bytes` পার করত সেটি কখনো লেখা হয় না; upload abort হয় এবং উত্তর `413`।
+4. upload সম্পূর্ণ করে, তারপর row insert করে। insert ব্যর্থ হলে object delete করে।
+
+```rust title="src/handlers.rs" {57-64,104-106,108-110,123-126,133-139,154-163}
+//! `POST /uploads`, `GET /uploads/{id}` and `GET /uploads/{id}/url`.
+
+use std::time::Duration;
+
+use axum::{
+    Json,
+    body::{Body, Bytes},
+    extract::{
+        Multipart, State,
+        multipart::{Field, MultipartError, MultipartRejection},
+    },
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use object_store::{
+    ObjectStoreExt, WriteMultipart,
+    path::Path,
+    signer::{Method, SignedUrlOptions},
+};
+use recipes_core::{AppError, AppPath, AuthUser};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::{
+    UploadsState,
+    names::{content_disposition, original_name},
+    sniff::{SNIFF_LEN, sniff},
+    upload,
+};
+
+/// S3 needs every part except the last to be at least 5 MiB.
+const PART_SIZE: usize = 5 * 1024 * 1024;
+/// Parts uploading at once. With `PART_SIZE` this caps one upload's buffers.
+const MAX_PARTS_IN_FLIGHT: usize = 2;
+/// How long a presigned download URL works.
+const PRESIGNED_URL_SECS: u64 = 300;
+
+#[derive(Serialize)]
+pub struct UploadResponse {
+    id: Uuid,
+    original_name: String,
+    content_type: String,
+    size: i64,
+}
+
+#[derive(Serialize)]
+pub struct PresignedUrl {
+    url: String,
+    expires_in: u64,
+}
+
+fn storage_error(err: object_store::Error) -> AppError {
+    AppError::Internal(err.into())
+}
+
+/// The body limit trips inside the multipart stream, so its 413 arrives here.
+fn multipart_error(err: MultipartError) -> AppError {
+    if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        AppError::PayloadTooLarge
+    } else {
+        AppError::BadRequest(err.body_text())
+    }
+}
+
+pub async fn create_upload(
+    State(state): State<UploadsState>,
+    user: AuthUser,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Result<(StatusCode, Json<UploadResponse>), AppError> {
+    let mut multipart = multipart.map_err(|r| AppError::BadRequest(r.body_text()))?;
+    while let Some(field) = multipart.next_field().await.map_err(multipart_error)? {
+        if field.name() == Some("file") {
+            let row = store_file(&state, user.id, field).await?;
+            let body = UploadResponse {
+                id: row.id,
+                original_name: row.original_name,
+                content_type: row.content_type,
+                size: row.size,
+            };
+            return Ok((StatusCode::CREATED, Json(body)));
+        }
+    }
+    Err(AppError::BadRequest(
+        "multipart field `file` is required".into(),
+    ))
+}
+
+async fn store_file(
+    state: &UploadsState,
+    owner_id: i32,
+    mut field: Field<'_>,
+) -> Result<upload::Model, AppError> {
+    let original_name = original_name(field.file_name().unwrap_or_default());
+
+    // Read the first bytes and decide the type before anything is stored.
+    let mut head = Vec::with_capacity(SNIFF_LEN);
+    while head.len() < SNIFF_LEN {
+        match field.chunk().await.map_err(multipart_error)? {
+            Some(chunk) => head.extend_from_slice(&chunk),
+            None => break,
+        }
+    }
+    let kind = sniff(&head).ok_or_else(|| {
+        AppError::UnsupportedMediaType("only PNG, JPEG, WebP and PDF files are accepted".into())
+    })?;
+
+    // The key is ours: a fresh UUID plus the extension of the detected type.
+    let id = Uuid::new_v4();
+    let key = Path::from(format!("uploads/{id}.{}", kind.extension()));
+    let writer = state
+        .store
+        .put_multipart(&key)
+        .await
+        .map_err(storage_error)?;
+    let mut upload = PendingUpload(Some(WriteMultipart::new_with_chunk_size(writer, PART_SIZE)));
+
+    // Stream the file to storage, counting bytes as they arrive.
+    let copied = async {
+        let mut size = 0;
+        let mut next = Some(Bytes::from(head));
+        while let Some(chunk) = next {
+            size += chunk.len() as u64;
+            if size > state.max_bytes {
+                return Err(AppError::PayloadTooLarge);
+            }
+            upload.write(chunk).await?;
+            next = field.chunk().await.map_err(multipart_error)?;
+        }
+        Ok(size)
+    }
+    .await;
+    let size = match copied {
+        Ok(size) => size,
+        Err(err) => {
+            upload.abort().await;
+            return Err(err);
+        }
+    };
+    upload.finish().await?;
+
+    // The row is written only once the object is complete.
+    let row = upload::ActiveModel {
+        id: Set(id),
+        owner_id: Set(owner_id),
+        key: Set(key.to_string()),
+        original_name: Set(original_name),
+        content_type: Set(kind.mime_type().to_string()),
+        size: Set(i64::try_from(size).map_err(|_| AppError::PayloadTooLarge)?),
+        ..Default::default()
+    }
+    .insert(&state.app.db)
+    .await;
+    match row {
+        Ok(row) => Ok(row),
+        Err(err) => {
+            // Without a row nobody can reach the object, so remove it.
+            if let Err(delete_err) = state.store.delete(&key).await {
+                tracing::error!(error = %delete_err, %key, "orphaned object after a failed insert");
+            }
+            Err(err.into())
+        }
+    }
+}
+```
+
+</Step>
+<Step title="শেষ না হওয়া upload abort করুন">
+
+`src/handlers.rs` চলতে থাকে। `PendingUpload` `WriteMultipart` writer-কে মুড়ে রাখে, ফলে একটি upload হয় শেষ হয়, নয়তো abort হয়, কখনো খোলা পড়ে থাকে না। দুটি part ইতিমধ্যে upload হতে থাকলে `write` অপেক্ষা করে, ফলে handler client থেকে ঠিক ততটা দ্রুত পড়ে যতটা দ্রুত storage নেয়। উপরের error path-গুলোতে `abort` ডাকা হয়। যে ক্ষেত্র কোনো `match` দেখতে পায় না তা সামলায় `Drop`: client সংযোগ বিচ্ছিন্ন করলে axum handler-এর future-টি কোনো `.await`-এর মাঝখানে drop করে দেয়, আর সেই drop background-এ abort শুরু করে।
+
+```rust title="src/handlers.rs"
+/// A multipart upload that is aborted unless it finishes. Dropping it (an early
+/// return, or a client that disconnects and so cancels the handler) aborts it in
+/// the background; S3 would otherwise keep, and bill, the parts already sent.
+struct PendingUpload(Option<WriteMultipart>);
+
+impl PendingUpload {
+    async fn write(&mut self, chunk: Bytes) -> Result<(), AppError> {
+        if let Some(writer) = &mut self.0 {
+            // Wait while too many parts are in flight, so a fast client cannot make
+            // the server buffer a slow store's backlog.
+            writer
+                .wait_for_capacity(MAX_PARTS_IN_FLIGHT)
+                .await
+                .map_err(storage_error)?;
+            writer.put(chunk);
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self) -> Result<(), AppError> {
+        match self.0.take() {
+            // `finish` aborts the upload itself if completing it fails.
+            Some(writer) => writer.finish().await.map(drop).map_err(storage_error),
+            None => Ok(()),
+        }
+    }
+
+    async fn abort(mut self) {
+        if let Some(writer) = self.0.take() {
+            abort(writer).await;
+        }
+    }
+}
+
+impl Drop for PendingUpload {
+    fn drop(&mut self) {
+        if let (Some(writer), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current())
+        {
+            runtime.spawn(abort(writer));
+        }
+    }
+}
+
+async fn abort(writer: WriteMultipart) {
+    if let Err(err) = writer.abort().await {
+        tracing::warn!(error = %err, "could not abort a multipart upload");
+    }
+}
+```
+
+</Step>
+<Step title="file তার owner-কে ফেরত দিন">
+
+`src/handlers.rs`-এর বাকি অংশ। `owned_upload` row খোঁজে id **এবং** `owner_id` দিয়ে, তাই অন্য user-এর upload আর অস্তিত্বহীন upload একই `404`। `AppPath<Uuid>` UUID নয় এমন id-কে JSON `400`-এ পরিণত করে।
+
+`download` storage থেকে object-টি client-এ stream করে, store করা type, `Content-Disposition: attachment` ও `X-Content-Type-Options: nosniff` সহ। `presigned_url` একইভাবে ownership যাচাই করে, তারপর 300 সেকেন্ডের জন্য একটি `GET` URL sign করে। URL-এর signature `response-content-type` ও `response-content-disposition`-কেও ঢেকে রাখে, তাই S3 যাচাই করা type দিয়ে ও attachment হিসেবে উত্তর দেয়, আর signature না ভেঙে কেউ এই query parameter বদলাতে পারে না।
+
+```rust title="src/handlers.rs" {8,31-38,52-60}
+/// The caller's upload. Someone else's upload is the same 404 as a missing one.
+async fn owned_upload(
+    state: &UploadsState,
+    user: &AuthUser,
+    id: Uuid,
+) -> Result<upload::Model, AppError> {
+    upload::Entity::find_by_id(id)
+        .filter(upload::Column::OwnerId.eq(user.id))
+        .one(&state.app.db)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+pub async fn download(
+    State(state): State<UploadsState>,
+    user: AuthUser,
+    AppPath(id): AppPath<Uuid>,
+) -> Result<Response, AppError> {
+    let row = owned_upload(&state, &user, id).await?;
+    let object = state
+        .store
+        .get(&Path::from(row.key.as_str()))
+        .await
+        .map_err(storage_error)?;
+    let headers = [
+        (
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(&row.content_type).map_err(anyhow::Error::from)?,
+        ),
+        (header::CONTENT_LENGTH, HeaderValue::from(object.meta.size)),
+        (
+            header::CONTENT_DISPOSITION,
+            content_disposition(&row.original_name),
+        ),
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+    ];
+    // Stream the object through; it is never held in memory whole.
+    Ok((headers, Body::from_stream(object.into_stream())).into_response())
+}
+
+pub async fn presigned_url(
+    State(state): State<UploadsState>,
+    user: AuthUser,
+    AppPath(id): AppPath<Uuid>,
+) -> Result<Json<PresignedUrl>, AppError> {
+    // Local storage cannot sign URLs.
+    let signer = state.signer.as_ref().ok_or(AppError::NotFound)?;
+    let row = owned_upload(&state, &user, id).await?;
+    // Signed into the URL: the store answers with the checked type and as an attachment.
+    let disposition = content_disposition(&row.original_name);
+    let options = SignedUrlOptions::new().with_query([
+        ("response-content-type", row.content_type.as_str()),
+        (
+            "response-content-disposition",
+            disposition.to_str().unwrap_or("attachment"),
+        ),
+    ]);
+    let url = signer
+        .signed_url_opts(
+            Method::GET,
+            &Path::from(row.key.as_str()),
+            Duration::from_secs(PRESIGNED_URL_SECS),
+            &options,
+        )
+        .await
+        .map_err(storage_error)?;
+    Ok(Json(PresignedUrl {
+        url: url.to_string(),
+        expires_in: PRESIGNED_URL_SECS,
+    }))
+}
+```
+
+</Step>
+<Step title="চালিয়ে দেখুন">
+
+`router(UploadsState { ... })` দিয়ে router বানান এবং serve করার আগে `Migrator::up` চালান। example-টি `STORAGE` ও অন্যান্য setting environment থেকে পড়ে (`examples/recipes/.env.example`-এ তালিকা আছে):
+
+```rust title="examples/serve.rs"
+//! `cargo run -p recipe-file-uploads --example serve` (set `STORAGE` and friends in `.env`)
+use recipe_file_uploads::{StorageConfig, UploadsState, build_store, migration::Migrator, router};
+use recipes_core::{AppState, Config, init_tracing};
+use sea_orm::Database;
+use sea_orm_migration::MigratorTrait;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    init_tracing();
+    let config = Config::from_env()?;
+    let storage = build_store(&StorageConfig::from_env()?)?;
+    let db = Database::connect(&config.database_url).await?;
+    Migrator::up(&db, None).await?;
+    let addr = config.app_addr.clone();
+    let state = UploadsState {
+        app: AppState { db, config },
+        store: storage.store,
+        signer: storage.signer,
+        max_bytes: 10 * 1024 * 1024,
+    };
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!(%addr, "listening");
+    axum::serve(listener, router(state)).await?;
+    Ok(())
+}
+```
+
+</Step>
+</Steps>
+
+## Production-ready করুন \{#production-ready}
+
+উপরের কোডই ইতিমধ্যে hardened সংস্করণ। প্রথমবার পড়ার সময় এই অংশ এড়িয়ে যেতে পারেন, ship করার আগে ফিরে আসবেন। প্রতিটি পয়েন্ট বলে কেন এই সিদ্ধান্ত, আর তা না থাকলে কী ভাঙে।
+
+**stream করুন, কখনো buffer নয়।** `Bytes` বা `Json`-এর মতো extractor handler চলার আগে পুরো body memory-তে পড়ে নেয়: দশজন client প্রত্যেকে 100 MiB পাঠালে 1 GiB আটকে থাকে। এখানকার handler multipart field chunk ধরে ধরে পড়ে এবং প্রতিটি chunk `WriteMultipart`-কে দেয়, যা client পাঠাতে থাকার মধ্যেই 5 MiB-এর part পাঠায় (শেষটি বাদে প্রতিটি part-এর জন্য S3-এর ন্যূনতম আকার)। দুটি part চলমান থাকলে `write` অপেক্ষা করে, তাই file যত বড়ই হোক, একটি upload ধরে রাখে সর্বোচ্চ পাঠানো হতে থাকা দুটি part আর ভরতে থাকা একটি, মোট প্রায় 15 MiB, এবং কখনো `max_bytes`-এর বেশি নয়। download-ও একইভাবে `Body::from_stream` দিয়ে stream হয়।
+
+**byte গুনুন; `Content-Length` কখনো বিশ্বাস করবেন না।** `Content-Length` লেখে client, আর তা ভুল, অনুপস্থিত (chunked transfer encoding) বা মিথ্যা হতে পারে। handler এটি কখনো পড়ে না। সে আসলে যত byte পায় তা যোগ করে, আর যে chunk `max_bytes` পার করত তা কখনো লেখা হয় না। তারপর multipart upload abort হয়, তাই object কখনো সম্পূর্ণ হয় না এবং bucket-এ কিছুই দেখা যায় না (টেস্ট তার key prefix list করে খালি পায়)। ঠিক `max_bytes` আকারের upload গৃহীত হয়; এক byte বেশি হলে `413`।
+
+**দুটি limit, এবং global limit-এর সঙ্গে তাদের সম্পর্ক।** `max_bytes` file-কে সীমিত করে। route-এর `DefaultBodyLimit` (`max_bytes` + 64 KiB) পুরো multipart body-কে সীমিত করে: এটি না থাকলে client `file`-এর *আগে* বিশাল একটি field পাঠাতে পারত, আর সেই field বাদ দিতে গিয়ে পুরোটাই পড়া হতো। axum-এর `Multipart` extractor `DefaultBodyLimit` মানে, আর কোনো field পড়ার সময় limit পার হলে error আসে `413` হিসেবে, যা `multipart_error` JSON envelope-এ বদলে দেয়। [HTTP হার্ডেনিং](/docs/recipes/http-hardening) প্রতিটি route-এর সামনে global limit বসায়: একটি `DefaultBodyLimit` ও একটি `RequestBodyLimitLayer` (default 2 MiB)। এখানকার route-level `DefaultBodyLimit` এই route-এর জন্য global `DefaultBodyLimit`-কে প্রতিস্থাপন করে, কারণ handler-এর সবচেয়ে কাছের layer সেটি সবার শেষে সেট করে। তবে এটি বাইরের `RequestBodyLimitLayer`-কে বাড়াতে পারে না: ওই layer request আগে দেখে, আর `Content-Length` তার limit-এর বেশি হলে এই route চলার আগেই `413` দেয়। তাই upload router-কে hardened API router-এর ভেতরে nest করবেন না। নিজস্ব config দিয়ে আলাদাভাবে harden করে দুটি merge করুন, যেমন HTTP হার্ডেনিং সুপারিশ করে: `harden(api, &cfg).merge(harden(uploads, &upload_cfg))`, যেখানে `upload_cfg.body_limit` হলো `max_bytes` + 64 KiB। তখন বাইরের `RequestBodyLimitLayer` একটি সৎ কিন্তু অতিরিক্ত বড় `Content-Length` একটি byte-ও পড়ার আগেই প্রত্যাখ্যান করে, আর `upload_cfg.timeout`-এ এতটা সময় রাখা উচিত যাতে ধীর client সবচেয়ে বড় file পাঠাতে পারে।
+
+**magic byte, extension নয়, `Content-Type` নয়।** file name-এর extension ও part-এর `Content-Type` দুটোই client লেখে। browser extension দেখে `Content-Type` বসায়, আর একটি script যা খুশি পাঠায়, তাই `cat.png` নামে বদলানো `setup.exe` আসে `.png` নাম ও `image/png` নিয়ে। প্রথম byte-গুলো হলো file-এর format signature, যা দেখে file খোলার program চলে: executable-এর ক্ষেত্রে সেই byte হলো `MZ`, আর `sniff` তা `415` দিয়ে প্রত্যাখ্যান করে। store করা `content_type`, key-র extension এবং download-এ পাঠানো `Content-Type` সবই আসে এই যাচাই থেকে। এর সীমাটা জেনে রাখুন: এটি শুধু প্রমাণ করে file কীভাবে *শুরু* হয়। একটি file বৈধ PNG signature দিয়ে শুরু হয়ে পরে অন্য data বহন করতে পারে, বা image decoder-কে আক্রমণ করার জন্য বানানো হতে পারে। নিচের image re-encode ও malware scan সেই ফাঁকগুলো বন্ধ করে।
+
+**key বাছে server; client-এর নাম একটি label।** storage key হলো `uploads/{uuid}.{ext}`। client-এর file name থেকে কখনো key বা path বানাবেন না: local disk-এ `../../etc/passwd.png` হলো path traversal, দুজন user দুজনেই `avatar.png` upload করলে একে অন্যেরটা overwrite করে, আর `#`, `?`-এর মতো character বা খুব লম্বা নাম key ও URL ভেঙে দেয়। একটি random UUID অনন্য, নাম থেকে অনুমান করা যায় না, এবং এতে শুধু নিরাপদ character থাকে। নামটি পরিষ্কার করে `original_name`-এ রাখা হয়, আর তা আবার আসে শুধু `Content-Disposition`-এর ভেতরে, এমনভাবে encode করা যাতে header syntax inject করতে না পারে।
+
+**এমনভাবে serve করুন যাতে browser file চালিয়ে না দেয়।** `Content-Disposition: attachment` browser-কে file-টি আপনার domain-এর একটি page-এ দেখানোর বদলে download করায়; সেখানে একটি HTML বা SVG file আপনার user-দের cookie নিয়ে script চালাতে পারত (stored XSS)। `X-Content-Type-Options: nosniff` browser-কে content দেখে অন্য type অনুমান করা থেকে বিরত রাখে। allowlist আগেই HTML ও SVG বাদ রাখে, আর এই header দ্বিতীয় প্রতিরক্ষা, যেদিন allowlist বড় হবে সেদিনের জন্য।
+
+**private bucket, স্বল্পমেয়াদি presigned URL।** bucket-টি private: signature ছাড়া কোনো object পড়া যায় না, আর টেস্ট যাচাই করে যে query string বাদ দেওয়া presigned URL `403` পায়। app ownership যাচাই করে, তারপর 300 সেকেন্ড কাজ করে এমন একটি URL sign করে। presigned URL একটি bearer token: মেয়াদ শেষ না হওয়া পর্যন্ত যার কাছে এটি আছে সে-ই file download করতে পারে, আর তার আগে এটি revoke করা যায় না (signing key বদলানো ছাড়া)। তাই মেয়াদ ছোট রাখুন, একটি URL জমিয়ে না রেখে প্রতিবার নতুন চান, আর URL log-এর বাইরে রাখুন। download তখন storage থেকে সরাসরি client-এ যায়, ফলে বড় file আপনার app দিয়ে যায় না; URL-এর signed `response-content-type` ও `response-content-disposition` সেগুলোকে `GET /uploads/{id}`-এর মতো একই header দেয়।
+
+**আগে object store করুন, তারপর row।** অনুপস্থিত object-কে নির্দেশ করা row মানে ভাঙা download। তাই row insert হয় শুধু object সম্পূর্ণ হওয়ার পরে, আর insert ব্যর্থ হলে object delete হয় (`failed_insert_deletes_the_object` সেই path জোর করে চালাতে table-এর নাম বদলে দেয়)। একটি ফাঁক থেকে যায়: upload ও insert-এর মাঝে process মারা গেলে, বা delete নিজেই ব্যর্থ হলে (তা log হয় `orphaned object after a failed insert` হিসেবে), row ছাড়া একটি object bucket-এ থেকে যায়। কোনো user সেখানে পৌঁছাতে পারে না, কারণ প্রতিটি route row থেকে শুরু হয়, কিন্তু storage-এর খরচ হয়। একটি নিয়মিত job যা `uploads/` list করে এবং এক ঘণ্টার বেশি পুরোনো, মিলে যাওয়া row নেই এমন object delete করে, সেগুলো পরিষ্কার করে।
+
+**যা শেষ হয় না তা abort করুন, আর একটি lifecycle rule দিয়ে তা নিশ্চিত করুন।** অসম্পূর্ণ S3 multipart upload-এর part list-এ দেখা যায় না, কিন্তু upload abort না হওয়া পর্যন্ত store থাকে ও bill হয়। handler প্রতিটি error-এ abort করে, আর সংযোগ বিচ্ছিন্ন করা client handler cancel করলে `PendingUpload` abort করে। crash হলে তবুও একটি খোলা থেকে যেতে পারে, তাই bucket-এ এমন একটি lifecycle rule যোগ করুন যা একদিন পরে অসম্পূর্ণ multipart upload abort করে (AWS S3-এ `AbortIncompleteMultipartUpload`; আপনার provider-এর সমতুল্যটি দেখে নিন)।
+
+**পরের ধাপ: scan ও re-encode।** magic-byte যাচাই ন্যূনতম। যে file অন্য user খুলবে, সেগুলো malware-এর জন্য scan করুন (যেমন `clamd`-এর মাধ্যমে ClamAV): upload-টি pending হিসেবে store করুন এবং background job scan করার পরেই কেবল serve করুন। image-এর ক্ষেত্রে `image` crate দিয়ে decode করে আবার encode করুন: ফলাফলে শুধু pixel থাকে, তাই signature-এর পরে লুকানো যেকোনো কিছু এবং EXIF-এর GPS coordinate-এর মতো metadata বাদ পড়ে। decode করার আগে width ও height সীমিত করুন, কারণ ছোট একটি file বিশাল আকার দাবি করতে পারে (decompression bomb)।
+
+## টেস্ট করুন \{#test-it}
+
+টেস্ট চলে `docker-compose.yml`-এর SeaweedFS service-এর বিরুদ্ধে। প্রতিটি টেস্ট `TestDb` থেকে নিজের Postgres database পায় এবং `PrefixStore`-এর মাধ্যমে শেয়ার্ড `recipes-test` bucket-এ নিজের key prefix পায়, তাই সেগুলো সমান্তরালে চলে এবং `list` শুধু সেই টেস্টের object দেখে। দুটি টেস্ট `TempDir`-এ local storage ব্যবহার করে। request body পাঠানো হয় 64 KiB-এর chunk-এ, `Content-Length` ছাড়া, যেমন file stream করা একটি client পাঠাত, তাই অতিরিক্ত বড় body শুধু server-এর নিজের byte গণনাই থামাতে পারে।
+
+`tests/file_uploads.rs`-এ আছে S3 ও local storage-এ PNG-এর round trip, byte দেখে type পাওয়া `.txt` নামের একটি PDF, কিছু store না করে `413` (`max_bytes`-এর চেয়ে এক byte বড় file এবং route limit-এর চেয়ে বড় body, দুটোই), ঠিক `max_bytes` আকারের upload, `415` দিয়ে প্রত্যাখ্যাত ছদ্মবেশী executable, খালি file ও অচেনা byte, key না হওয়া একটি path-traversal নাম, inject করা যায় না এমন `Content-Disposition`, অন্য user-এর জন্য দুটি download route-এই অস্তিত্বহীন id-র একই body সহ `404`, `401` ও `400`, insert ব্যর্থ হলে object delete হওয়া, এবং একটি presigned URL যা signed header সহ একই byte download করে (আর signature ছাড়া `403`):
+
+```rust title="tests/file_uploads.rs"
+use std::{convert::Infallible, sync::Arc};
+
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    http::{Request, header},
+};
+use futures_util::{TryStreamExt, stream};
+use object_store::{ObjectStore, prefix::PrefixStore};
+use recipe_file_uploads::{
+    S3Config, StorageConfig, UploadsState, build_store, migration::Migrator, router, s3_store,
+    upload,
+};
+use recipes_core::testing::{TestDb, TestResponse, json_request, send, test_state, token_for};
+use sea_orm::{ConnectionTrait, EntityTrait, PaginatorTrait};
+use sea_orm_migration::MigratorTrait;
+use tempfile::TempDir;
+
+const MIB: usize = 1024 * 1024;
+const BOUNDARY: &str = "recipes-test-boundary";
+
+/// The SeaweedFS service from `docker-compose.yml`.
+fn s3_config() -> S3Config {
+    S3Config {
+        bucket: "recipes-test".into(),
+        endpoint: Some("http://localhost:8333".into()),
+        region: "us-east-1".into(),
+        access_key_id: Some("recipes".into()),
+        secret_access_key: Some("recipes-secret".into()),
+    }
+}
+
+struct Ctx {
+    app: Router,
+    db: TestDb,
+    state: UploadsState,
+    // Keeps the local storage directory alive for the test.
+    _dir: Option<TempDir>,
+}
+
+/// S3 storage. Each test gets its own key prefix in the shared bucket, so the tests
+/// run in parallel and `list` sees only this test's objects.
+async fn setup_s3(max_bytes: u64) -> Ctx {
+    let db = TestDb::new().await.unwrap();
+    Migrator::up(&db.db, None).await.unwrap();
+    let prefix = format!("test-{}", uuid::Uuid::new_v4());
+    let store = Arc::new(PrefixStore::new(s3_store(&s3_config()).unwrap(), prefix));
+    let state = UploadsState {
+        app: test_state(&db),
+        store: store.clone(),
+        signer: Some(store),
+        max_bytes,
+    };
+    Ctx {
+        app: router(state.clone()),
+        db,
+        state,
+        _dir: None,
+    }
+}
+
+async fn setup_local(max_bytes: u64) -> Ctx {
+    let db = TestDb::new().await.unwrap();
+    Migrator::up(&db.db, None).await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let storage = build_store(&StorageConfig::Local {
+        dir: dir.path().to_path_buf(),
+    })
+    .unwrap();
+    let state = UploadsState {
+        app: test_state(&db),
+        store: storage.store,
+        signer: storage.signer,
+        max_bytes,
+    };
+    Ctx {
+        app: router(state.clone()),
+        db,
+        state,
+        _dir: Some(dir),
+    }
+}
+
+impl Ctx {
+    fn token(&self, user_id: i32) -> String {
+        token_for(user_id, &self.state.app.config)
+    }
+
+    /// Every key under this test's prefix.
+    async fn stored_keys(&self) -> Vec<String> {
+        self.state
+            .store
+            .list(None)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .unwrap()
+    }
+
+    async fn row_count(&self) -> u64 {
+        upload::Entity::find().count(&self.db.db).await.unwrap()
+    }
+
+    async fn upload(&self, user_id: i32, name: &str, bytes: &[u8]) -> TestResponse {
+        send(
+            &self.app,
+            multipart(name, bytes, Some(&self.token(user_id))),
+        )
+        .await
+    }
+
+    async fn get(&self, user_id: i32, uri: &str) -> TestResponse {
+        send(
+            &self.app,
+            json_request("GET", uri, None, Some(&self.token(user_id))),
+        )
+        .await
+    }
+}
+
+/// A multipart body with one `file` field. The part's `Content-Type` always claims
+/// `image/png`: the server must ignore it, as a client can send anything there.
+fn multipart_body(fields: &[(&str, &str, &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (field, name, bytes) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{name}\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+    body
+}
+
+/// Send the body in 64 KiB chunks, as it would arrive over a connection, and without
+/// a `Content-Length` header, so only the server's own byte count can stop it.
+fn request(body: Vec<u8>, token: Option<&str>) -> Request<Body> {
+    let chunks: Vec<Result<Bytes, Infallible>> = body
+        .chunks(64 * 1024)
+        .map(|c| Ok(Bytes::copy_from_slice(c)))
+        .collect();
+    let mut builder = Request::builder().method("POST").uri("/uploads").header(
+        header::CONTENT_TYPE,
+        format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    if let Some(t) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    builder
+        .body(Body::from_stream(stream::iter(chunks)))
+        .unwrap()
+}
+
+fn multipart(name: &str, bytes: &[u8], token: Option<&str>) -> Request<Body> {
+    request(multipart_body(&[("file", name, bytes)]), token)
+}
+
+/// The PNG signature followed by filler bytes. The type check reads only the signature.
+fn png(len: usize) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend((0..len.saturating_sub(8)).map(|i| (i % 251) as u8));
+    bytes
+}
+
+#[tokio::test]
+async fn png_upload_roundtrip_s3() {
+    let ctx = setup_s3(MIB as u64).await;
+    let bytes = png(300 * 1024);
+
+    let res = ctx.upload(1, "cat.png", &bytes).await;
+    assert_eq!(res.status, 201, "{:?}", res.json);
+    assert_eq!(res.json["original_name"], "cat.png");
+    assert_eq!(res.json["content_type"], "image/png");
+    assert_eq!(res.json["size"], bytes.len());
+    let id = res.json["id"].as_str().unwrap();
+
+    let res = ctx.get(1, &format!("/uploads/{id}")).await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(
+        res.headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"cat.png\"; filename*=UTF-8''cat.png"
+    );
+    assert_eq!(res.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(res.bytes.as_ref(), bytes.as_slice());
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn png_upload_roundtrip_local() {
+    let ctx = setup_local(MIB as u64).await;
+    let bytes = png(300 * 1024);
+
+    let res = ctx.upload(1, "cat.png", &bytes).await;
+    assert_eq!(res.status, 201, "{:?}", res.json);
+    let id = res.json["id"].as_str().unwrap();
+
+    let res = ctx.get(1, &format!("/uploads/{id}")).await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(res.bytes.as_ref(), bytes.as_slice());
+    assert_eq!(ctx.stored_keys().await.len(), 1);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn pdf_is_accepted_and_typed_from_its_bytes() {
+    let ctx = setup_s3(MIB as u64).await;
+    let res = ctx
+        .upload(1, "notes.txt", b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n")
+        .await;
+    assert_eq!(res.status, 201, "{:?}", res.json);
+    // The name says text, the client said image/png; the bytes say PDF.
+    assert_eq!(res.json["content_type"], "application/pdf");
+    let row = upload::Entity::find()
+        .one(&ctx.db.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.key.ends_with(".pdf"), "{}", row.key);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn oversized_upload_is_413_and_nothing_stored() {
+    let ctx = setup_s3(MIB as u64).await;
+    let res = ctx.upload(1, "big.png", &png(MIB + MIB / 2)).await;
+    assert_eq!(res.status, 413);
+    assert_eq!(res.json["error"], "payload too large");
+    assert!(ctx.stored_keys().await.is_empty());
+
+    // One byte over fits in the route's body limit, so only the byte count stops it.
+    let res = ctx.upload(1, "big.png", &png(MIB + 1)).await;
+    assert_eq!(res.status, 413);
+    assert!(ctx.stored_keys().await.is_empty());
+    assert_eq!(ctx.row_count().await, 0);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn upload_of_exactly_max_bytes_is_accepted() {
+    let ctx = setup_s3(MIB as u64).await;
+    let res = ctx.upload(1, "edge.png", &png(MIB)).await;
+    assert_eq!(res.status, 201, "{:?}", res.json);
+    assert_eq!(res.json["size"], MIB);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn body_over_the_route_limit_is_413_json() {
+    let ctx = setup_s3(MIB as u64).await;
+    // Another field before `file` that is bigger than the whole route limit: the
+    // body limit stops it while it is skipped.
+    let padding = vec![b'a'; 2 * MIB];
+    let body = multipart_body(&[
+        ("padding", "pad.bin", &padding),
+        ("file", "a.png", &png(64)),
+    ]);
+    let res = send(&ctx.app, request(body, Some(&ctx.token(1)))).await;
+    assert_eq!(res.status, 413);
+    assert_eq!(res.json["error"], "payload too large");
+    assert!(ctx.stored_keys().await.is_empty());
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn disguised_executable_is_rejected() {
+    let ctx = setup_s3(MIB as u64).await;
+    // A Windows executable starts with `MZ`; the name and the declared type say PNG.
+    let mut exe = b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00".to_vec();
+    exe.resize(4096, 0);
+
+    let res = ctx.upload(1, "x.png", &exe).await;
+    assert_eq!(res.status, 415);
+    assert!(res.json["error"].is_string());
+    assert!(ctx.stored_keys().await.is_empty());
+    assert_eq!(ctx.row_count().await, 0);
+
+    // Unknown bytes and an empty file are refused the same way.
+    assert_eq!(ctx.upload(1, "y.png", b"just some text").await.status, 415);
+    assert_eq!(ctx.upload(1, "z.png", b"").await.status, 415);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn path_traversal_name_is_not_used_as_key() {
+    let ctx = setup_s3(MIB as u64).await;
+    let res = ctx.upload(1, "../../etc/passwd.png", &png(1024)).await;
+    assert_eq!(res.status, 201, "{:?}", res.json);
+    assert_eq!(res.json["original_name"], "passwd.png");
+
+    let row = upload::Entity::find()
+        .one(&ctx.db.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let key_pattern = regex::Regex::new(r"^uploads/[0-9a-f-]{36}\.png$").unwrap();
+    assert!(key_pattern.is_match(&row.key), "{}", row.key);
+    assert_eq!(row.key, format!("uploads/{}.png", row.id));
+    assert_eq!(ctx.stored_keys().await, vec![row.key]);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn content_disposition_cannot_inject_header_syntax() {
+    let ctx = setup_s3(MIB as u64).await;
+    let res = ctx.upload(1, "résumé; x=1.pdf", b"%PDF-1.7\n").await;
+    assert_eq!(res.status, 201, "{:?}", res.json);
+    assert_eq!(res.json["original_name"], "résumé; x=1.pdf");
+    let id = res.json["id"].as_str().unwrap();
+
+    let res = ctx.get(1, &format!("/uploads/{id}")).await;
+    assert_eq!(
+        res.headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"r_sum_; x=1.pdf\"; filename*=UTF-8''r%C3%A9sum%C3%A9%3B%20x%3D1.pdf"
+    );
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn other_user_gets_404() {
+    let ctx = setup_s3(MIB as u64).await;
+    let res = ctx.upload(1, "mine.png", &png(1024)).await;
+    let id = res.json["id"].as_str().unwrap();
+
+    let missing = ctx
+        .get(2, &format!("/uploads/{}", uuid::Uuid::new_v4()))
+        .await;
+    assert_eq!(missing.status, 404);
+    for uri in [format!("/uploads/{id}"), format!("/uploads/{id}/url")] {
+        let res = ctx.get(2, &uri).await;
+        assert_eq!(res.status, 404, "{uri}");
+        // Identical to an id that does not exist, so ids cannot be probed.
+        assert_eq!(res.json, missing.json, "{uri}");
+    }
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn no_token_is_401_and_bad_id_is_400() {
+    let ctx = setup_s3(MIB as u64).await;
+    let res = send(&ctx.app, multipart("a.png", &png(64), None)).await;
+    assert_eq!(res.status, 401);
+    let res = send(&ctx.app, json_request("GET", "/uploads/abc", None, None)).await;
+    assert_eq!(res.status, 401);
+    let res = ctx.get(1, "/uploads/not-a-uuid").await;
+    assert_eq!(res.status, 400);
+    assert!(res.json["error"].is_string());
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn missing_file_field_is_400() {
+    let ctx = setup_s3(MIB as u64).await;
+    let body = multipart_body(&[("avatar", "a.png", &png(64))]);
+    let res = send(&ctx.app, request(body, Some(&ctx.token(1)))).await;
+    assert_eq!(res.status, 400);
+    assert!(res.json["error"].is_string());
+
+    // Not multipart at all.
+    let res = send(
+        &ctx.app,
+        json_request(
+            "POST",
+            "/uploads",
+            Some(serde_json::json!({})),
+            Some(&ctx.token(1)),
+        ),
+    )
+    .await;
+    assert_eq!(res.status, 400);
+    assert!(res.json["error"].is_string());
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn failed_insert_deletes_the_object() {
+    let ctx = setup_s3(MIB as u64).await;
+    // Make the insert fail after the object is stored.
+    ctx.db
+        .db
+        .execute_unprepared("ALTER TABLE uploads RENAME TO uploads_gone")
+        .await
+        .unwrap();
+
+    let res = ctx.upload(1, "a.png", &png(1024)).await;
+    assert_eq!(res.status, 500);
+    assert_eq!(res.json["error"], "internal server error");
+    assert!(ctx.stored_keys().await.is_empty());
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn presigned_url_downloads() {
+    let ctx = setup_s3(MIB as u64).await;
+    let bytes = png(200 * 1024);
+    let res = ctx.upload(1, "cat.png", &bytes).await;
+    let id = res.json["id"].as_str().unwrap();
+
+    let res = ctx.get(1, &format!("/uploads/{id}/url")).await;
+    assert_eq!(res.status, 200, "{:?}", res.json);
+    assert_eq!(res.json["expires_in"], 300);
+    let url = res.json["url"].as_str().unwrap();
+    assert!(url.contains("X-Amz-Signature="), "{url}");
+
+    let download = reqwest::get(url).await.unwrap();
+    assert_eq!(download.status(), 200);
+    let headers = download.headers().clone();
+    assert_eq!(download.bytes().await.unwrap().as_ref(), bytes.as_slice());
+    // The signed URL asks the store to send these headers back.
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"cat.png\"; filename*=UTF-8''cat.png"
+    );
+
+    // Without a valid signature the private bucket refuses the same object.
+    let unsigned = url.split('?').next().unwrap();
+    assert_eq!(reqwest::get(unsigned).await.unwrap().status(), 403);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn presigned_url_is_404_with_local_storage() {
+    let ctx = setup_local(MIB as u64).await;
+    let res = ctx.upload(1, "cat.png", &png(1024)).await;
+    let id = res.json["id"].as_str().unwrap();
+    let res = ctx.get(1, &format!("/uploads/{id}/url")).await;
+    assert_eq!(res.status, 404);
+    assert!(res.json["error"].is_string());
+    ctx.db.teardown().await;
+}
+```
+
+`tests/names.rs` নাম পরিষ্কার করা ও header encoding যাচাই করে, আর `tests/storage_config.rs` environment variable না ছুঁয়ে configuration যাচাই করে:
+
+```rust title="tests/names.rs"
+use recipe_file_uploads::{content_disposition, original_name};
+
+#[test]
+fn original_name_keeps_only_the_last_path_segment() {
+    assert_eq!(original_name("../../etc/passwd.png"), "passwd.png");
+    assert_eq!(original_name("C:\\Users\\me\\cat.png"), "cat.png");
+    assert_eq!(original_name("/abs/path/"), "upload");
+    assert_eq!(original_name(".."), "upload");
+    assert_eq!(original_name(""), "upload");
+}
+
+#[test]
+fn original_name_strips_control_characters_and_is_capped() {
+    assert_eq!(original_name("a\r\nb\u{0}c\u{7f}.png"), "abc.png");
+    let long = format!("{}.png", "é".repeat(300));
+    let name = original_name(&long);
+    assert_eq!(name.chars().count(), 255);
+    assert!(name.chars().all(|c| c == 'é'));
+}
+
+#[test]
+fn content_disposition_is_one_safe_header_value() {
+    let value = content_disposition("a\"b\\c\r\nSet-Cookie: x=1.png");
+    let text = value.to_str().unwrap();
+    assert_eq!(
+        text,
+        "attachment; filename=\"a_b_c__Set-Cookie: x=1.png\"; \
+         filename*=UTF-8''a%22b%5Cc%0D%0ASet-Cookie%3A%20x%3D1.png"
+    );
+    assert!(!text.contains(['\r', '\n']));
+}
+
+#[test]
+fn content_disposition_encodes_non_ascii() {
+    let value = content_disposition("отчёт.pdf");
+    assert_eq!(
+        value.to_str().unwrap(),
+        "attachment; filename=\"_____.pdf\"; \
+         filename*=UTF-8''%D0%BE%D1%82%D1%87%D1%91%D1%82.pdf"
+    );
+}
+```
+
+```rust title="tests/storage_config.rs"
+use std::collections::HashMap;
+
+use recipe_file_uploads::{S3Config, StorageConfig};
+
+fn lookup(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    let map: HashMap<String, String> = vars
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    move |key| map.get(key).cloned()
+}
+
+#[test]
+fn local_storage() {
+    let cfg = StorageConfig::from_lookup(lookup(&[
+        ("STORAGE", "local"),
+        ("LOCAL_STORAGE_DIR", "/var/lib/app/uploads"),
+    ]))
+    .unwrap();
+    assert!(
+        matches!(cfg, StorageConfig::Local { dir } if dir.to_str() == Some("/var/lib/app/uploads"))
+    );
+}
+
+#[test]
+fn s3_storage_with_endpoint_and_keys() {
+    let cfg = StorageConfig::from_lookup(lookup(&[
+        ("STORAGE", "s3"),
+        ("S3_BUCKET", "uploads"),
+        ("S3_ENDPOINT", "http://localhost:8333"),
+        ("S3_REGION", "us-east-1"),
+        ("AWS_ACCESS_KEY_ID", "key"),
+        ("AWS_SECRET_ACCESS_KEY", "secret"),
+    ]))
+    .unwrap();
+    let StorageConfig::S3(s3) = cfg else {
+        panic!("expected S3");
+    };
+    assert_eq!(s3.bucket, "uploads");
+    assert_eq!(s3.endpoint.as_deref(), Some("http://localhost:8333"));
+    assert_eq!(s3.access_key_id.as_deref(), Some("key"));
+    // The secret never shows up in logs.
+    let debug = format!("{s3:?}");
+    assert!(!debug.contains("secret\""), "{debug}");
+    assert!(debug.contains("[redacted]"), "{debug}");
+}
+
+#[test]
+fn s3_without_keys_uses_the_platform_role() {
+    let cfg = StorageConfig::from_lookup(lookup(&[
+        ("STORAGE", "s3"),
+        ("S3_BUCKET", "uploads"),
+        ("S3_REGION", "eu-west-1"),
+    ]))
+    .unwrap();
+    assert!(matches!(
+        cfg,
+        StorageConfig::S3(S3Config {
+            endpoint: None,
+            access_key_id: None,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn missing_or_unknown_settings_are_errors() {
+    for vars in [
+        vec![],
+        vec![("STORAGE", "ftp")],
+        vec![("STORAGE", "local")],
+        vec![("STORAGE", "s3"), ("S3_REGION", "us-east-1")],
+        vec![("STORAGE", "s3"), ("S3_BUCKET", "b")],
+        // One key without the other is a typo, not a choice.
+        vec![
+            ("STORAGE", "s3"),
+            ("S3_BUCKET", "b"),
+            ("S3_REGION", "r"),
+            ("AWS_ACCESS_KEY_ID", "key"),
+        ],
+    ] {
+        assert!(
+            StorageConfig::from_lookup(lookup(&vars)).is_err(),
+            "{vars:?}"
+        );
+    }
+}
+```
+
+service চালু করে টেস্ট চালান:
+
+```bash
+cd examples/recipes
+docker compose up -d --wait && docker compose wait s3-init
+cargo test -p recipe-file-uploads --all-features
+```
+
+## Production নোট \{#production-notes}
+
+- upload storage-এ stream করুন; কখনো পুরো file memory-তে পড়বেন না।
+- যত byte পান তা গুনুন এবং `max_bytes`-এ upload abort করুন; `Content-Length` কখনো বিশ্বাস করবেন না।
+- upload route-কে তার নিজের body limit ও নিজের hardened router দিন, যাতে global limit ছোট রাখা যায়।
+- একটি allowlist-এর বিপরীতে প্রথম byte দেখে type ঠিক করুন; extension ও client-এর `Content-Type` উপেক্ষা করুন।
+- storage key server-এ তৈরি করুন; client-এর নাম শুধু পরিষ্কার করা label হিসেবে রাখুন।
+- `Content-Disposition: attachment`, যাচাই করা `Content-Type` ও `nosniff` দিয়ে serve করুন।
+- bucket private রাখুন এবং কয়েক মিনিটে মেয়াদ শেষ হয় এমন presigned URL দিন।
+- object store হওয়ার পরে row insert করুন, insert ব্যর্থ হলে object delete করুন, এবং orphan খুঁজে পরিষ্কার করুন।
+- bucket-এ অসম্পূর্ণ multipart upload abort করার একটি lifecycle rule যোগ করুন।
+
+<Callout type="danger" title="client-এর file name থেকে কখনো key বা path বানাবেন না">
+নামটি client যা টাইপ করেছে তা-ই: `../../etc/passwd.png`, অন্য user-এর আগে থেকে থাকা একটি নাম, বা URL ভেঙে দেয় এমন character-এ ভরা নাম। key হিসেবে server-এ তৈরি id ব্যবহার করুন এবং নামটি শুধু দেখানোর জন্য রাখুন।
+</Callout>
+
+<Callout type="warning" title="presigned URL যার কাছে আছে তার জন্যই কাজ করে">
+মেয়াদ শেষ না হওয়া পর্যন্ত URL-টিই অনুমতি: এটি যে user চেয়েছিল তার সঙ্গে বাঁধা নয়, আর আগেভাগে revoke করা যায় না। মেয়াদ ছোট রাখুন, URL log বা cache করবেন না, এবং প্রতিটি download-এর জন্য নতুন একটি বানান।
+</Callout>
+
+<Callout type="note" title="magic byte দেখে file কীভাবে শুরু হয়, ভেতরে কী আছে তা নয়">
+বৈধ signature থাকলেই file খোলা নিরাপদ হয় না। image re-encode করুন এবং অন্য user download করবে এমন file scan করুন।
+</Callout>
+
+## বিকল্প \{#alternatives}
+
+- **presigned `PUT` upload (browser থেকে সরাসরি bucket-এ)**: app একটি upload URL sign করে এবং byte কখনো দেখে না, যা বড় file-এর bandwidth বাঁচায়; তখন file ব্যবহারযোগ্য চিহ্নিত করার আগে upload-এর পরে আকার ও type যাচাই করতে হয় (একটি `HEAD` এবং প্রথম byte-গুলোর একটি ranged read)।
+- **`aws-sdk-s3`**: পুরো S3 API সহ AWS-এর official SDK (lifecycle rule, tagging, object lock); object পড়া, লেখা ও sign করার বেশি কিছু লাগলে এটি বাছুন।
+- **`opendal`**: S3 ও GCS থেকে শুরু করে FTP ও WebDAV পর্যন্ত কয়েক ডজন storage service-এর ওপর একটি API; `object_store` সমর্থন করে না এমন backend লাগলে এটি বাছুন।
+- **`axum_typed_multipart`**: multipart form থেকে একটি struct derive করে, কয়েকটি text field ও ছোট file সহ form-এর জন্য সুবিধাজনক; এটি storage-এ stream না করে handler চলার আগেই প্রতিটি field memory-তে বা একটি temporary file-এ পড়ে নেয়।

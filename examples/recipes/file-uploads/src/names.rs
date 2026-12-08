@@ -1,0 +1,49 @@
+//! The client's file name: kept for display, never used as a storage key.
+
+use axum::http::HeaderValue;
+
+const MAX_NAME_CHARS: usize = 255;
+
+/// The name to store and show: the last path segment, without control characters,
+/// at most 255 characters. It is a label only; the storage key is a fresh UUID.
+pub fn original_name(raw: &str) -> String {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name: String = last
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_NAME_CHARS)
+        .collect();
+    let name = name.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        "upload".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// `attachment; filename="..."; filename*=UTF-8''...` (RFC 6266).
+///
+/// `filename` is an ASCII fallback with anything that could end the quoted string or
+/// the header (`"`, `\`, control and non-ASCII characters) replaced by `_`.
+/// `filename*` carries the real name, percent-encoded, for every modern browser.
+pub fn content_disposition(name: &str) -> HeaderValue {
+    let fallback: String = name
+        .chars()
+        .map(|c| match c {
+            ' '..='~' if c != '"' && c != '\\' => c,
+            _ => '_',
+        })
+        .collect();
+    let mut encoded = String::new();
+    for byte in name.bytes() {
+        // RFC 5987 `attr-char`: these go through as they are, everything else is %XX.
+        if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    let value = format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}");
+    // Only printable ASCII is left, which is always a valid header value.
+    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
