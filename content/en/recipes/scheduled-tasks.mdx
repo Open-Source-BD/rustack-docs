@@ -249,7 +249,7 @@ The lock stops two runs overlapping, but that is not enough to run a tick once. 
 
 So each run also *claims* its tick. `current_tick` works out which tick a run belongs to: the latest time matching the cron expression, at or before now. `claim_tick` stores that tick in `scheduled_runs` with one `INSERT ... ON CONFLICT DO UPDATE ... WHERE last_tick < new tick`, which returns a row only if the stored tick was older. Two replicas claiming the same tick at once cannot both get a row back: the second waits for the first one's row lock, and then its `WHERE` is false. `run_once_per_tick` combines the two: it takes the lock, claims the tick, and only then runs the job. `TickOutcome` says what happened, so the log can tell "another replica is running it" from "it already ran". The claim's SQL is one constant with two callers: `claim_tick` runs it through SeaORM, and `claim_tick_in` runs it on a sqlx connection, for the case at the end of Make it production-ready.
 
-```rust title="src/tick.rs" {42-44,72-87}
+```rust title="src/tick.rs" {42-44,73-87}
 //! Once per tick: each replica's scheduler fires; only the first to claim the tick runs it.
 
 use std::future::Future;

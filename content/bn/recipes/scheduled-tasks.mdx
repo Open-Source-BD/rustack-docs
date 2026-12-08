@@ -249,7 +249,7 @@ lock দুটি চালানোকে একসাথে চলতে দ�
 
 তাই প্রতিটি চালানো তার tick *claim*-ও করে। `current_tick` বের করে একটি চালানো কোন tick-এর: cron expression-এর সাথে মেলা সর্বশেষ সময়, এখন বা তার আগে। `claim_tick` সেই tick `scheduled_runs`-এ রাখে একটি `INSERT ... ON CONFLICT DO UPDATE ... WHERE last_tick < new tick` দিয়ে, যা row ফেরায় শুধু তখন, যখন রাখা tick পুরনো ছিল। একই tick একসাথে claim করা দুটি replica দুজনেই row পেতে পারে না: দ্বিতীয়টি প্রথমটির row lock-এর অপেক্ষা করে, তারপর তার `WHERE` মিথ্যা হয়। `run_once_per_tick` দুটোকে মেলায়: lock নেয়, tick claim করে, আর তারপরই job চালায়। `TickOutcome` বলে কী হলো, যাতে log "অন্য replica এটা চালাচ্ছে" আর "এটা আগেই চলেছে" আলাদা করতে পারে। claim-এর SQL একটি constant, যার দুজন caller: `claim_tick` এটি SeaORM দিয়ে চালায়, আর `claim_tick_in` চালায় একটি sqlx connection-এ, Production-ready করুন-এর শেষের ঘটনার জন্য।
 
-```rust title="src/tick.rs" {42-44,72-87}
+```rust title="src/tick.rs" {42-44,73-87}
 //! Once per tick: each replica's scheduler fires; only the first to claim the tick runs it.
 
 use std::future::Future;
