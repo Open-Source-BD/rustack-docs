@@ -8,12 +8,12 @@ pub mod user;
 
 use axum::{
     Json, Router,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::StatusCode,
     routing::get,
 };
-use recipes_core::{AppError, AppJson, AppState};
-use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use recipes_core::{AppError, AppJson, AppPath, AppState};
+use sea_orm::{ActiveModelTrait, DbErr, EntityTrait, QueryOrder, Set};
 use serde::Deserialize;
 use validator::Validate;
 
@@ -61,7 +61,7 @@ async fn visible_post(
 async fn get_post(
     State(state): State<AuthorizationState>,
     user: CurrentUser,
-    Path(id): Path<i32>,
+    AppPath(id): AppPath<i32>,
 ) -> Result<Json<post::Model>, AppError> {
     Ok(Json(visible_post(&state, &user, id).await?))
 }
@@ -77,7 +77,7 @@ struct UpdatePost {
 async fn update_post(
     State(state): State<AuthorizationState>,
     user: CurrentUser,
-    Path(id): Path<i32>,
+    AppPath(id): AppPath<i32>,
     AppJson(input): AppJson<UpdatePost>,
 ) -> Result<Json<post::Model>, AppError> {
     let post = visible_post(&state, &user, id).await?;
@@ -87,13 +87,18 @@ async fn update_post(
 
     let mut active: post::ActiveModel = post.into();
     active.title = Set(input.title);
-    Ok(Json(active.update(&state.app.db).await?))
+    // The post can vanish between the load and the update (a concurrent DELETE).
+    let updated = active.update(&state.app.db).await.map_err(|e| match e {
+        DbErr::RecordNotUpdated => AppError::NotFound,
+        other => other.into(),
+    })?;
+    Ok(Json(updated))
 }
 
 async fn delete_post(
     State(state): State<AuthorizationState>,
     user: CurrentUser,
-    Path(id): Path<i32>,
+    AppPath(id): AppPath<i32>,
 ) -> Result<StatusCode, AppError> {
     let post = visible_post(&state, &user, id).await?;
     authorize(policy::can_delete(&user, &post))?;

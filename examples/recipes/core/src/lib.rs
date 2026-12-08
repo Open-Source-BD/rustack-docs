@@ -12,6 +12,6 @@ pub mod testing;
 pub use auth::AuthUser;
 pub use config::Config;
 pub use error::AppError;
-pub use extract::{AppJson, AppQuery};
+pub use extract::{AppJson, AppPath, AppQuery};
 pub use state::AppState;
 pub use telemetry::init_tracing;

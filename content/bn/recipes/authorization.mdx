@@ -324,12 +324,12 @@ pub mod user;
 
 use axum::{
     Json, Router,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::StatusCode,
     routing::get,
 };
-use recipes_core::{AppError, AppJson, AppState};
-use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use recipes_core::{AppError, AppJson, AppPath, AppState};
+use sea_orm::{ActiveModelTrait, DbErr, EntityTrait, QueryOrder, Set};
 use serde::Deserialize;
 use validator::Validate;
 
@@ -378,13 +378,22 @@ async fn visible_post(
 </Step>
 <Step title="handler ও router লিখুন">
 
-প্রতিটি handler একই দুটি ধাপে শুরু হয়: `visible_post` (caller দেখতে না পেলে 404), তারপর `authorize(policy::can_...)` (দেখতে পায় কিন্তু এই কাজ করতে পারে না, তাহলে 403)। `UpdatePost` একটি dedicated input type যাতে শুধু `title` আছে, তাই client এই route দিয়ে `author_id` বা `published` সেট করতে পারে না, আর `deny_unknown_fields` এমন চেষ্টাকে চুপচাপ উপেক্ষা না করে `400` দিয়ে ব্যর্থ করে। highlight করা লাইনগুলো hardening: ওই input type, permission check, এবং permission check-এর পরে বসানো `validate()`।
+path-এর id-তে core-এর `AppPath` ব্যবহার হয়, যা `AppJson` ও `AppQuery`-এর `Path`-সংস্করণ: সংখ্যা নয় এমন id (`/posts/abc`, বা `i32`-এ ধরে না এমন সংখ্যা) axum-এর plain-text rejection-এর বদলে JSON `400` envelope পায়।
 
-```rust title="src/lib.rs" {9-15,24-26,39}
+```rust title="core/src/extract.rs"
+/// Like `axum::extract::Path`, but rejections become `AppError`.
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Path), rejection(AppError))]
+pub struct AppPath<T>(pub T);
+```
+
+প্রতিটি handler একই দুটি ধাপে শুরু হয়: `visible_post` (caller দেখতে না পেলে 404), তারপর `authorize(policy::can_...)` (দেখতে পায় কিন্তু এই কাজ করতে পারে না, তাহলে 403)। `UpdatePost` একটি dedicated input type যাতে শুধু `title` আছে, তাই client এই route দিয়ে `author_id` বা `published` সেট করতে পারে না, আর `deny_unknown_fields` এমন চেষ্টাকে চুপচাপ উপেক্ষা না করে `400` দিয়ে ব্যর্থ করে। highlight করা লাইনগুলো hardening: ওই input type, permission check, permission check-এর পরে বসানো `validate()`, এবং `RecordNotUpdated`-কে (load করার পর post delete হয়ে গেছে) `404`-এ map করা।
+
+```rust title="src/lib.rs" {9-15,24-26,30-34,44}
 async fn get_post(
     State(state): State<AuthorizationState>,
     user: CurrentUser,
-    Path(id): Path<i32>,
+    AppPath(id): AppPath<i32>,
 ) -> Result<Json<post::Model>, AppError> {
     Ok(Json(visible_post(&state, &user, id).await?))
 }
@@ -400,7 +409,7 @@ struct UpdatePost {
 async fn update_post(
     State(state): State<AuthorizationState>,
     user: CurrentUser,
-    Path(id): Path<i32>,
+    AppPath(id): AppPath<i32>,
     AppJson(input): AppJson<UpdatePost>,
 ) -> Result<Json<post::Model>, AppError> {
     let post = visible_post(&state, &user, id).await?;
@@ -410,13 +419,18 @@ async fn update_post(
 
     let mut active: post::ActiveModel = post.into();
     active.title = Set(input.title);
-    Ok(Json(active.update(&state.app.db).await?))
+    // The post can vanish between the load and the update (a concurrent DELETE).
+    let updated = active.update(&state.app.db).await.map_err(|e| match e {
+        DbErr::RecordNotUpdated => AppError::NotFound,
+        other => other.into(),
+    })?;
+    Ok(Json(updated))
 }
 
 async fn delete_post(
     State(state): State<AuthorizationState>,
     user: CurrentUser,
-    Path(id): Path<i32>,
+    AppPath(id): AppPath<i32>,
 ) -> Result<StatusCode, AppError> {
     let post = visible_post(&state, &user, id).await?;
     authorize(policy::can_delete(&user, &post))?;
@@ -441,11 +455,6 @@ pub fn router(state: AuthorizationState) -> Router {
     Router::new()
         .route(
             "/posts/{id}",
-            get(get_post).patch(update_post).delete(delete_post),
-        )
-        .route("/admin/users", get(list_users))
-        .with_state(state)
-}
 ```
 
 `router(AuthorizationState { app })` দিয়ে router বানিয়ে আপনার application-এ merge করুন, অথবা `.nest(...)` ব্যবহার করুন। serve করার আগে `Migrator::up` চালান।
@@ -461,7 +470,7 @@ pub fn router(state: AuthorizationState) -> Router {
 
 **প্রতিটি নিয়ম policy function-এ রাখুন।** handler ডাকে `policy::can_edit(&user, &post)`; সে নিজে কখনো `user.role` দেখে না। কোনো নিয়ম বদলালে (ধরুন editor draft-ও delete করতে পারবে) আপনি একটি function ও তার টেস্ট বদলান, কোনো handler খুঁজে বদলাতে হয় না। কোনো security reviewer জানতে চাইলে editor কী করতে পারে, `src/policy.rs` মাত্র 26 লাইন।
 
-**404 না 403: সঠিক নিয়ম।** caller যে post দেখতে পায় না, `GET`, `PATCH` ও `DELETE`-এ তার উত্তর `404`: response-টি অস্তিত্বহীন post-এর response-এর হুবহু একই (`hidden_draft_is_404` টেস্ট দুটি body তুলনা করে), তাই id অনুমান করে কোন draft আছে তা জানা যায় না। caller যে post দেখতে পায় কিন্তু edit বা delete করতে পারে না, তার উত্তর `403`: তার কাছে এটি গোপন নয়, আর `403` সত্যি করে বলে কেন কাজটি ব্যর্থ হলো। মূল্য হলো, যে বৈধ user-এর শুধু access নেই তার কাছে `404` কম সহায়ক; আসল কারণ (`user_id`, `post_id`, কোন policy প্রত্যাখ্যান করল) server-এ log করুন, যাতে support উত্তর দিতে পারে।
+**404 না 403: সঠিক নিয়ম।** caller যে post দেখতে পায় না, `GET`, `PATCH` ও `DELETE`-এ তার উত্তর `404`: response-টি অস্তিত্বহীন post-এর response-এর হুবহু একই (`hidden_draft_is_404` টেস্ট দুটি body তুলনা করে), তাই id অনুমান করে কোন draft আছে তা জানা যায় না। (পরপর সাজানো id হলে অনুমান সহজ, তাই এই নিয়ম জরুরি; UUID-র মতো অনুমান-অযোগ্য public id কাজটি কঠিন করে, কিন্তু নিয়মের বিকল্প নয়।) caller যে post দেখতে পায় কিন্তু edit বা delete করতে পারে না, তার উত্তর `403`: তার কাছে এটি গোপন নয়, আর `403` সত্যি করে বলে কেন কাজটি ব্যর্থ হলো। মূল্য হলো, যে বৈধ user-এর শুধু access নেই তার কাছে `404` কম সহায়ক; আসল কারণ (`user_id`, `post_id`, কোন policy প্রত্যাখ্যান করল) server-এ log করুন, যাতে support উত্তর দিতে পারে।
 
 **validate করার আগে permission দেখুন।** `update_post`-এ ক্রম হলো `visible_post`, তারপর `authorize`, তারপর `validate()`। যে caller post edit করতে পারে না সে যা-ই পাঠাক `403` পায়, এবং এমন কোনো validation বার্তা দেখে না যা field-এর নিয়ম বা post-টি edit করা যায় বলে ইঙ্গিত দেয়। `empty_title_is_422_after_the_permission_check` টেস্ট দুই দিকই যাচাই করে। খেয়াল করুন, handler চালানোর আগেই `AppJson` body parse করে, তাই ভুল JSON permission check-এর আগেই `400` পায়; `CurrentUser` extractor আগে চলে, তাই authenticate না করা caller তবুও `401` পায়।
 
@@ -469,11 +478,11 @@ pub fn router(state: AuthorizationState) -> Router {
 
 **role প্রতিটি request-এ load হয়, এবং এই সিদ্ধান্তের একটি মূল্য আছে।** বিকল্প হলো role-কে JWT claims-এ রাখা। তাতে database query বাঁচে, কিন্তু token একটি signed snapshot: claims-এর role token-এর মেয়াদ শেষ হওয়া পর্যন্ত বৈধ থাকে। কোনো admin-কে demote করলে বা user-এর access সরালে তার আগে issue করা token-এ পুরোনো role মেয়াদ শেষ হওয়া পর্যন্ত থেকে যায়, তাই এক ঘণ্টার token হলে demote হওয়া admin এক ঘণ্টা পর্যন্ত admin access রাখে। database থেকে role পড়লে পরিবর্তন পরের request-এই কার্যকর হয়, আর `demoted_user_loses_access_immediately` তা প্রমাণ করে: যে token দিয়ে user list পাওয়া গিয়েছিল, role update-এর পর সেই একই token `403` পায়। মূল্য হলো প্রতিটি authenticated request-এ একটি primary-key lookup। এটি সস্তা query, তবু query: এটি pool-এর একটি connection নেয় ও প্রতিটি call-এ latency যোগ করে, এবং pool bottleneck হলে প্রথমে এটিই দেখার জিনিস।
 
-cache দিয়ে (যেমন user id অনুযায়ী role কয়েক সেকেন্ড) মূল্য কমানো যায়, কিন্তু তখন demotion cache-এর সময় পর্যন্ত দেরিতে কার্যকর হয়, যা একই trade-off ছোট আকারে। আপনার product-এ পুরোনো role কতক্ষণ সহনীয় তা ঠিক করুন এবং ঝুঁকি যতটুকু দাবি করে ততটা ছোট রাখুন। Phase 2-এ caching রেসিপি আছে; সেটি না আসা পর্যন্ত এখানে যেকোনো cache-কে সচেতন, সময়-সীমিত ব্যতিক্রম ভাবুন। role-in-token পছন্দ করলে token-এর মেয়াদ ছোট (কয়েক মিনিট) রাখুন এবং আগেভাগে revoke করার উপায় যোগ করুন, যেমন প্রতি request-এ যাচাই করা per-user token version, যা আবার একটি lookup।
+cache দিয়ে (যেমন user id অনুযায়ী role কয়েক সেকেন্ড) মূল্য কমানো যায়, কিন্তু তখন demotion cache-এর সময় পর্যন্ত দেরিতে কার্যকর হয়, যা একই trade-off ছোট আকারে। আপনার product-এ পুরোনো role কতক্ষণ সহনীয় তা ঠিক করুন এবং ঝুঁকি যতটুকু দাবি করে ততটা ছোট রাখুন। একটি caching রেসিপি পরিকল্পনায় আছে। তার আগে পর্যন্ত role-এর যেকোনো cache-কে সচেতন, সময়-সীমিত ব্যতিক্রম ভাবুন। role-in-token পছন্দ করলে token-এর মেয়াদ ছোট (কয়েক মিনিট) রাখুন এবং আগেভাগে revoke করার উপায় যোগ করুন, যেমন প্রতি request-এ যাচাই করা per-user token version, যা আবার একটি lookup।
 
 **list-এর filter query-তেই দিতে হবে।** `can_view` কাজ করে এমন একটি post-এ যা আপনি আগেই load করেছেন। list endpoint-এ সব load করে Rust-এ filter করবেন না: page ও total ভুল হবে এবং caller কখনো দেখতে পাবে না এমন row-ও আপনি পড়বেন। একই নিয়ম `WHERE` clause-এ দিন (`published OR author_id = $1`, staff role-গুলো filter এড়িয়ে), এবং এমন একটি টেস্ট যোগ করুন যা একই row-এর ওপর list-কে `can_view`-এর সঙ্গে মেলায়, যাতে SQL ও policy আলাদা হয়ে না যায়।
 
-**check-then-act-এ একটি ফাঁক আছে।** handler post load করে, policy দেখে, তারপর update বা delete করে। এর মাঝে অন্য request post বদলে দিতে পারে (unpublish করা, বা অন্য author-কে দেওয়া)। title-এর ক্ষেত্রে এটি নির্দোষ। যেখানে গুরুত্বপূর্ণ, শর্তটি statement-এই রাখুন (`UPDATE ... WHERE id = $1 AND author_id = $2`) অথবা transaction-এর ভেতরে row lock করুন, এবং প্রভাবিত row-এর সংখ্যা দেখুন।
+**check-then-act-এ একটি ফাঁক আছে।** handler post load করে, policy দেখে, তারপর update বা delete করে। এর মাঝে অন্য request post বদলে দিতে পারে (unpublish করা, বা অন্য author-কে দেওয়া)। মাঝখানে post delete হয়ে গেলে update কোনো row পায় না এবং handler `404` দেয় (`RecordNotUpdated` map করা হয়েছে `NotFound`-এ); title বদলানোর ক্ষেত্রে অন্য যেকোনো interleaving নির্দোষ। যেখানে গুরুত্বপূর্ণ, শর্তটি statement-এই রাখুন (`UPDATE ... WHERE id = $1 AND author_id = $2`) অথবা transaction-এর ভেতরে row lock করুন, এবং প্রভাবিত row-এর সংখ্যা দেখুন।
 
 **প্রতিটি policy টেস্ট করুন।** policy টেস্ট তিনটি function-এর প্রতিটির জন্য role, owner ও published-এর পুরো matrix (3 x 2 x 2 = 12 সমন্বয়) চালায়। HTTP টেস্ট তারপর দেখে handler policy ব্যবহার করছে এবং সঠিক status code-এ map করছে। নতুন role বা নিয়ম নির্ভর করে এমন নতুন field যোগ করলে matrix-এ সারি যোগ করুন।
 
@@ -563,7 +572,7 @@ fn authorize_maps_false_to_forbidden() {
 }
 ```
 
-`tests/authorization.rs` router ডাকে। এতে আছে token না থাকা ও delete হওয়া user-এর `401`, প্রতিটি role-এর নিজের ও অন্যের post, তিনটি method-এই লুকানো draft-এর `404` (অস্তিত্বহীন post-এর একই body সহ), permission check-এর পরের `422`, row না বদলে অতিরিক্ত field-এর `400`, এবং পরের request-এই কার্যকর হওয়া demotion:
+`tests/authorization.rs` router ডাকে। এতে আছে token না থাকা ও delete হওয়া user-এর `401`, ভুল post id-র `400`, প্রতিটি role-এর নিজের ও অন্যের post, তিনটি method-এই লুকানো draft-এর `404` (অস্তিত্বহীন post-এর একই body সহ), permission check-এর পরের `422`, row না বদলে অতিরিক্ত field-এর `400`, এবং পরের request-এই কার্যকর হওয়া demotion:
 
 ```rust title="tests/authorization.rs"
 use axum::Router;
@@ -644,8 +653,10 @@ async fn no_token_is_401() {
     )
     .await;
     assert_eq!(res.status, 401);
+    assert!(res.json["error"].is_string());
     let res = send(&ctx.app, json_request("GET", "/admin/users", None, None)).await;
     assert_eq!(res.status, 401);
+    assert!(res.json["error"].is_string());
     ctx.db.teardown().await;
 }
 
@@ -824,6 +835,8 @@ async fn hidden_draft_is_404() {
     .await;
     assert_eq!(missing.status, 404);
     assert_eq!(get.json, missing.json);
+    assert_eq!(patch.json, missing.json);
+    assert_eq!(delete.json, missing.json);
 
     // The author, and an editor, can still see it.
     let own = send(
@@ -832,6 +845,13 @@ async fn hidden_draft_is_404() {
     )
     .await;
     assert_eq!(own.status, 200);
+    let editor = ctx.user("e@example.com", Role::Editor).await;
+    let seen = send(
+        &ctx.app,
+        json_request("GET", &uri, None, Some(&ctx.token(editor))),
+    )
+    .await;
+    assert_eq!(seen.status, 200);
     ctx.db.teardown().await;
 }
 
@@ -927,6 +947,21 @@ async fn unknown_fields_are_rejected_and_nothing_changes() {
     );
     ctx.db.teardown().await;
 }
+
+#[tokio::test]
+async fn bad_post_id_is_a_json_400() {
+    let ctx = setup().await;
+    let user = ctx.user("a@example.com", Role::Member).await;
+    let token = ctx.token(user);
+
+    for id in ["abc", "99999999999"] {
+        let uri = format!("/posts/{id}");
+        let res = send(&ctx.app, json_request("GET", &uri, None, Some(&token))).await;
+        assert_eq!(res.status, 400, "{id}");
+        assert!(res.json["error"].is_string(), "{id}: {:?}", res.json);
+    }
+    ctx.db.teardown().await;
+}
 ```
 
 Postgres চালু করে টেস্ট চালান:
@@ -959,5 +994,5 @@ UI-তে admin link লুকানো একটি সুবিধা, নি�
 
 - **`casbin`**: নিয়মগুলো model ও policy file-এ থাকে (RBAC, ABAC, per-resource) এবং rebuild ছাড়াই বদলানো যায়; নিয়ম অনেক হলে, বা যারা Rust লেখেন না তাঁরা সম্পাদনা করলে এটি বাছুন।
 - **Cedar (`cedar-policy`)**: বিশ্লেষণ-সরঞ্জাম সহ একটি declarative policy ভাষা; একাধিক service জুড়ে audit করা যায় ও কেন্দ্রীয়ভাবে পরিচালিত নিয়ম চাইলে এটি বাছুন।
-- **JWT claims-এ role**: প্রতি request-এ একটি query কম, কিন্তু মেয়াদ শেষ না হওয়া পর্যন্ত পুরোনো role; ছোট মেয়াদের token সহ মোটা role-এর জন্য ঠিক আছে।
+- **JWT claims-এ role**: প্রতি request-এ একটি query কম, কিন্তু মেয়াদ শেষ না হওয়া পর্যন্ত পুরোনো role; ছোট মেয়াদের token সহ মোটা দাগের role-এর জন্য ঠিক আছে।
 - **Postgres-এর row-level security**: কোন user কোন row দেখবে তা database নিজে প্রয়োগ করে, ফলে database-এর প্রতিটি client সুরক্ষিত, বিনিময়ে প্রতিটি connection-এ user সেট করতে হয় ও policy SQL-এ লিখতে হয়।

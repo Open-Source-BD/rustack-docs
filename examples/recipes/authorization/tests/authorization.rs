@@ -76,8 +76,10 @@ async fn no_token_is_401() {
     )
     .await;
     assert_eq!(res.status, 401);
+    assert!(res.json["error"].is_string());
     let res = send(&ctx.app, json_request("GET", "/admin/users", None, None)).await;
     assert_eq!(res.status, 401);
+    assert!(res.json["error"].is_string());
     ctx.db.teardown().await;
 }
 
@@ -256,6 +258,8 @@ async fn hidden_draft_is_404() {
     .await;
     assert_eq!(missing.status, 404);
     assert_eq!(get.json, missing.json);
+    assert_eq!(patch.json, missing.json);
+    assert_eq!(delete.json, missing.json);
 
     // The author, and an editor, can still see it.
     let own = send(
@@ -264,6 +268,13 @@ async fn hidden_draft_is_404() {
     )
     .await;
     assert_eq!(own.status, 200);
+    let editor = ctx.user("e@example.com", Role::Editor).await;
+    let seen = send(
+        &ctx.app,
+        json_request("GET", &uri, None, Some(&ctx.token(editor))),
+    )
+    .await;
+    assert_eq!(seen.status, 200);
     ctx.db.teardown().await;
 }
 
@@ -357,5 +368,20 @@ async fn unknown_fields_are_rejected_and_nothing_changes() {
         (row.title.as_str(), row.author_id, row.published),
         ("old", author, false)
     );
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn bad_post_id_is_a_json_400() {
+    let ctx = setup().await;
+    let user = ctx.user("a@example.com", Role::Member).await;
+    let token = ctx.token(user);
+
+    for id in ["abc", "99999999999"] {
+        let uri = format!("/posts/{id}");
+        let res = send(&ctx.app, json_request("GET", &uri, None, Some(&token))).await;
+        assert_eq!(res.status, 400, "{id}");
+        assert!(res.json["error"].is_string(), "{id}: {:?}", res.json);
+    }
     ctx.db.teardown().await;
 }

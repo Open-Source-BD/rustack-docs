@@ -5,7 +5,7 @@ use axum::{
 };
 use chrono::Duration;
 use recipes_core::{
-    AppError, AppJson, AppQuery, AppState, AuthUser, auth,
+    AppError, AppJson, AppPath, AppQuery, AppState, AuthUser, auth,
     testing::{TestDb, json_request, send, test_state, token_for},
 };
 use sea_orm::{ConnectionTrait, DbErr, Statement};
@@ -100,6 +100,8 @@ struct Page {
 
 async fn query_handler(AppQuery(_): AppQuery<Page>) {}
 
+async fn path_handler(AppPath(_): AppPath<i32>) {}
+
 async fn db_handler() -> Result<(), AppError> {
     Err(DbErr::Custom("secret sql".into()).into())
 }
@@ -116,6 +118,7 @@ async fn app() -> (Router, TestDb, AppState) {
         .route("/json", post(json_handler))
         .route("/db", get(db_handler))
         .route("/query", get(query_handler))
+        .route("/x/{id}", get(path_handler))
         .layer(DefaultBodyLimit::max(64))
         .route("/me", get(me))
         .with_state(state.clone());
@@ -247,5 +250,16 @@ async fn app_json_success_passes_through() {
     .await;
     assert_eq!(res.status, 200);
     assert_eq!(res.json["ok"], true);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn bad_path_param_is_a_json_400() {
+    let (app, db, _) = app().await;
+    let res = send(&app, json_request("GET", "/x/abc", None, None)).await;
+    assert_eq!(res.status, 400);
+    assert!(res.json["error"].is_string(), "{:?}", res.json);
+    let ok = send(&app, json_request("GET", "/x/7", None, None)).await;
+    assert_eq!(ok.status, 200);
     db.teardown().await;
 }

@@ -324,12 +324,12 @@ pub mod user;
 
 use axum::{
     Json, Router,
-    extract::{FromRef, Path, State},
+    extract::{FromRef, State},
     http::StatusCode,
     routing::get,
 };
-use recipes_core::{AppError, AppJson, AppState};
-use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use recipes_core::{AppError, AppJson, AppPath, AppState};
+use sea_orm::{ActiveModelTrait, DbErr, EntityTrait, QueryOrder, Set};
 use serde::Deserialize;
 use validator::Validate;
 
@@ -378,13 +378,22 @@ async fn visible_post(
 </Step>
 <Step title="Write the handlers and the router">
 
-Every handler starts with the same two moves: `visible_post` (404 if the caller cannot see it) and then `authorize(policy::can_...)` (403 if they can see it but not do this). `UpdatePost` is a dedicated input type with only `title`, so a client cannot set `author_id` or `published` through this route, and `deny_unknown_fields` makes a request that tries fail with a `400` instead of being silently ignored. The highlighted lines are the hardening: that input type, the permission checks, and `validate()` placed after the permission check.
+Path ids use core's `AppPath`, the `Path` counterpart of `AppJson` and `AppQuery`: an id that is not a number (`/posts/abc`, or one that overflows an `i32`) gets the JSON `400` envelope instead of axum's plain-text rejection.
 
-```rust title="src/lib.rs" {9-15,24-26,39}
+```rust title="core/src/extract.rs"
+/// Like `axum::extract::Path`, but rejections become `AppError`.
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Path), rejection(AppError))]
+pub struct AppPath<T>(pub T);
+```
+
+Every handler starts with the same two moves: `visible_post` (404 if the caller cannot see it) and then `authorize(policy::can_...)` (403 if they can see it but not do this). `UpdatePost` is a dedicated input type with only `title`, so a client cannot set `author_id` or `published` through this route, and `deny_unknown_fields` makes a request that tries fail with a `400` instead of being silently ignored. The highlighted lines are the hardening: that input type, the permission checks, `validate()` placed after the permission check, and the mapping of `RecordNotUpdated` (the post was deleted after it was loaded) to `404`.
+
+```rust title="src/lib.rs" {9-15,24-26,30-34,44}
 async fn get_post(
     State(state): State<AuthorizationState>,
     user: CurrentUser,
-    Path(id): Path<i32>,
+    AppPath(id): AppPath<i32>,
 ) -> Result<Json<post::Model>, AppError> {
     Ok(Json(visible_post(&state, &user, id).await?))
 }
@@ -400,7 +409,7 @@ struct UpdatePost {
 async fn update_post(
     State(state): State<AuthorizationState>,
     user: CurrentUser,
-    Path(id): Path<i32>,
+    AppPath(id): AppPath<i32>,
     AppJson(input): AppJson<UpdatePost>,
 ) -> Result<Json<post::Model>, AppError> {
     let post = visible_post(&state, &user, id).await?;
@@ -410,13 +419,18 @@ async fn update_post(
 
     let mut active: post::ActiveModel = post.into();
     active.title = Set(input.title);
-    Ok(Json(active.update(&state.app.db).await?))
+    // The post can vanish between the load and the update (a concurrent DELETE).
+    let updated = active.update(&state.app.db).await.map_err(|e| match e {
+        DbErr::RecordNotUpdated => AppError::NotFound,
+        other => other.into(),
+    })?;
+    Ok(Json(updated))
 }
 
 async fn delete_post(
     State(state): State<AuthorizationState>,
     user: CurrentUser,
-    Path(id): Path<i32>,
+    AppPath(id): AppPath<i32>,
 ) -> Result<StatusCode, AppError> {
     let post = visible_post(&state, &user, id).await?;
     authorize(policy::can_delete(&user, &post))?;
@@ -441,11 +455,6 @@ pub fn router(state: AuthorizationState) -> Router {
     Router::new()
         .route(
             "/posts/{id}",
-            get(get_post).patch(update_post).delete(delete_post),
-        )
-        .route("/admin/users", get(list_users))
-        .with_state(state)
-}
 ```
 
 Build the router with `router(AuthorizationState { app })` and merge it into your application, or use `.nest(...)`. Run `Migrator::up` before serving.
@@ -461,7 +470,7 @@ The code above is already the hardened version. You can skim this section on a f
 
 **Keep every rule in the policy functions.** Handlers call `policy::can_edit(&user, &post)`; they never look at `user.role` themselves. When a rule changes (say editors may also delete drafts), you edit one function and its tests, and no handler needs to be found and changed. When a security reviewer asks what an editor can do, `src/policy.rs` is 26 lines.
 
-**404 or 403: the exact rule.** A post the caller cannot view is `404` on `GET`, `PATCH` and `DELETE`: the response is identical to the one for a post that does not exist (the test `hidden_draft_is_404` compares the two bodies), so a caller cannot probe ids to learn which drafts exist. A post the caller can view but cannot edit or delete is `403`: it is not secret to them, and `403` tells them truthfully why the action failed. The cost is that a `404` is less helpful to a legitimate user who simply lacks access; log the real reason (`user_id`, `post_id`, which policy refused) on the server so support can answer.
+**404 or 403: the exact rule.** A post the caller cannot view is `404` on `GET`, `PATCH` and `DELETE`: the response is identical to the one for a post that does not exist (the test `hidden_draft_is_404` compares the two bodies), so a caller cannot probe ids to learn which drafts exist. (Sequential ids make probing easy, which is why this matters; non-sequential public ids such as UUIDs make it harder but are not a substitute for the rule.) A post the caller can view but cannot edit or delete is `403`: it is not secret to them, and `403` tells them truthfully why the action failed. The cost is that a `404` is less helpful to a legitimate user who simply lacks access; log the real reason (`user_id`, `post_id`, which policy refused) on the server so support can answer.
 
 **Check permission before you validate.** In `update_post` the order is `visible_post`, then `authorize`, then `validate()`. A caller who may not edit the post gets `403` whatever they sent, and never sees a validation message that describes the field rules or hints that the post is editable. The test `empty_title_is_422_after_the_permission_check` checks both sides. Note that `AppJson` parses the body before the handler runs, so malformed JSON is a `400` before the permission check; the `CurrentUser` extractor runs first, so an unauthenticated caller still gets `401`.
 
@@ -469,11 +478,11 @@ The code above is already the hardened version. You can skim this section on a f
 
 **Roles are loaded on every request, and that is a choice with a cost.** The alternative is to put the role in the JWT claims. That saves the database query, but the token is a signed snapshot: a role in the claims stays valid until the token expires. If you demote an admin or remove a user's access, their existing tokens keep the old role until expiry, so with a one hour token a demoted admin keeps admin access for up to an hour. Reading the role from the database means the change applies on the next request, and `demoted_user_loses_access_immediately` proves it: the same token that listed users gets `403` after the role is updated. The price is one primary-key lookup per authenticated request. That is a cheap query, but it is a query: it uses a pooled connection and adds latency to every call, and it is the first thing to look at if the pool becomes a bottleneck.
 
-You can reduce the price with a cache (for example the role per user id for a few seconds), but then a demotion is delayed by up to the cache time, which is the same trade-off in a smaller size. Decide how long a stale role is acceptable for your product, and keep it as short as the risk requires. Phase 2 has a caching recipe; until it exists, treat any cache here as a deliberate, time-limited exception. If you prefer role-in-token, keep the token lifetime short (minutes) and add a way to revoke early, such as a per-user token version checked on each request, which is again a lookup.
+You can reduce the price with a cache (for example the role per user id for a few seconds), but then a demotion is delayed by up to the cache time, which is the same trade-off in a smaller size. Decide how long a stale role is acceptable for your product, and keep it as short as the risk requires. A caching recipe is planned. Until then, treat any role cache as a deliberate, time-limited exception. If you prefer role-in-token, keep the token lifetime short (minutes) and add a way to revoke early, such as a per-user token version checked on each request, which is again a lookup.
 
 **Lists must be filtered in the query.** `can_view` works on one post you already loaded. For a list endpoint, do not load everything and filter in Rust: pages and totals would be wrong and you would read rows the caller can never see. Put the same rule in the `WHERE` clause (`published OR author_id = $1`, with the staff roles skipping the filter), and add a test that compares the list with `can_view` over the same rows, so the SQL and the policy cannot drift apart.
 
-**Check-then-act has a gap.** The handler loads the post, checks the policy and then updates or deletes it. Another request can change the post in between (unpublish it, or hand it to another author). For titles that is harmless. When it matters, move the condition into the statement (`UPDATE ... WHERE id = $1 AND author_id = $2`) or lock the row inside a transaction, and check the number of affected rows.
+**Check-then-act has a gap.** The handler loads the post, checks the policy and then updates or deletes it. Another request can change the post in between (unpublish it, or hand it to another author). If the post is deleted in between, the update finds no row and the handler answers `404` (`RecordNotUpdated` is mapped to `NotFound`); for a title change, any other interleaving is harmless. When it matters, move the condition into the statement (`UPDATE ... WHERE id = $1 AND author_id = $2`) or lock the row inside a transaction, and check the number of affected rows.
 
 **Test every policy.** The policy tests walk the full matrix of role, owner and published (3 x 2 x 2 = 12 combinations) for each of the three functions. The HTTP tests then check that the handlers use the policies and map them to the right status codes. Add a row to the matrix whenever you add a role or a field the rules depend on.
 
@@ -563,7 +572,7 @@ fn authorize_maps_false_to_forbidden() {
 }
 ```
 
-`tests/authorization.rs` calls the router. It covers `401` for no token and for a deleted user, own and others' posts for each role, `404` for a hidden draft on all three methods (with the same body as a missing post), the `422` after the permission check, extra fields rejected with `400` without changing the row, and a demotion applied on the next request:
+`tests/authorization.rs` calls the router. It covers `401` for no token and for a deleted user, `400` for a malformed post id, own and others' posts for each role, `404` for a hidden draft on all three methods (with the same body as a missing post), the `422` after the permission check, extra fields rejected with `400` without changing the row, and a demotion applied on the next request:
 
 ```rust title="tests/authorization.rs"
 use axum::Router;
@@ -644,8 +653,10 @@ async fn no_token_is_401() {
     )
     .await;
     assert_eq!(res.status, 401);
+    assert!(res.json["error"].is_string());
     let res = send(&ctx.app, json_request("GET", "/admin/users", None, None)).await;
     assert_eq!(res.status, 401);
+    assert!(res.json["error"].is_string());
     ctx.db.teardown().await;
 }
 
@@ -824,6 +835,8 @@ async fn hidden_draft_is_404() {
     .await;
     assert_eq!(missing.status, 404);
     assert_eq!(get.json, missing.json);
+    assert_eq!(patch.json, missing.json);
+    assert_eq!(delete.json, missing.json);
 
     // The author, and an editor, can still see it.
     let own = send(
@@ -832,6 +845,13 @@ async fn hidden_draft_is_404() {
     )
     .await;
     assert_eq!(own.status, 200);
+    let editor = ctx.user("e@example.com", Role::Editor).await;
+    let seen = send(
+        &ctx.app,
+        json_request("GET", &uri, None, Some(&ctx.token(editor))),
+    )
+    .await;
+    assert_eq!(seen.status, 200);
     ctx.db.teardown().await;
 }
 
@@ -925,6 +945,21 @@ async fn unknown_fields_are_rejected_and_nothing_changes() {
         (row.title.as_str(), row.author_id, row.published),
         ("old", author, false)
     );
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn bad_post_id_is_a_json_400() {
+    let ctx = setup().await;
+    let user = ctx.user("a@example.com", Role::Member).await;
+    let token = ctx.token(user);
+
+    for id in ["abc", "99999999999"] {
+        let uri = format!("/posts/{id}");
+        let res = send(&ctx.app, json_request("GET", &uri, None, Some(&token))).await;
+        assert_eq!(res.status, 400, "{id}");
+        assert!(res.json["error"].is_string(), "{id}: {:?}", res.json);
+    }
     ctx.db.teardown().await;
 }
 ```
