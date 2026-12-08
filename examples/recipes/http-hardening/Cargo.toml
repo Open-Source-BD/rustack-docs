@@ -1,0 +1,29 @@
+[package]
+name = "recipe-http-hardening"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+# Demo routes `GET /slow` and `GET /boom`, used to show the timeout and the panic handler.
+demo = ["dep:tokio"]
+
+[dependencies]
+recipes-core = { path = "../core" }
+axum.workspace = true
+tower-http.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, optional = true }
+
+[[example]]
+name = "serve"
+required-features = ["demo"]
+
+[dev-dependencies]
+sea-orm.workspace = true
+recipes-core = { path = "../core", features = ["testing"] }
+tokio.workspace = true
+flate2.workspace = true

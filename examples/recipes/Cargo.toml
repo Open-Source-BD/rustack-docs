@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "validation", "pagination"]
+members = ["core", "validation", "pagination", "http-hardening"]
 
 [workspace.package]
 edition = "2024"
@@ -20,7 +20,7 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["trace", "cors", "timeout"] }
+tower-http = { version = "0.7", features = ["trace", "cors", "timeout", "catch-panic", "compression-gzip", "compression-br", "limit", "request-id", "set-header"] }
 validator = { version = "0.21", features = ["derive"] }
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -41,3 +41,4 @@ base64 = "0.22"
 dotenvy = "0.15"
 regex = "1"
 async-trait = "0.1"
+flate2 = "1"
