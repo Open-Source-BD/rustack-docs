@@ -1,0 +1,982 @@
+---
+title: শিডিউলড টাস্ক
+description: tokio-cron-scheduler দিয়ে Axum 0.8 app-এ রাতের পরিষ্কারের job চালান, UTC-তে, প্রতিটি tick-এ একবার, এমনকি প্রতিটি replica scheduler চালালেও। একটি Postgres advisory lock দুটি চালানোকে একসাথে চলতে দেয় না, claim করা tick-এর একটি table দ্বিতীয় replica-কে একই tick আবার চালাতে দেয় না, আর startup-এ একটি চালানো app বন্ধ থাকার সময় বাদ পড়া tick পুষিয়ে নেয়।
+level: intermediate
+prerequisites:
+  - শেয়ার্ড স্টেট
+  - এরর হ্যান্ডলিং
+---
+
+## কখন এটা দরকার \{#when-you-need-this}
+
+কিছু কাজ request থেকে আসে না, আসে ঘড়ি থেকে: প্রতি রাতে মেয়াদোত্তীর্ণ session মুছে ফেলা, দৈনিক digest পাঠানো, প্রতি ঘণ্টায় cache করা report নতুন করা। সহজ উত্তর হলো app-এর ভেতরে একটি scheduler, আর [tokio-cron-scheduler](https://docs.rs/tokio-cron-scheduler) সেটাই দেয়: একটি cron expression আর একটি async function। সমস্যা দেখা দেয় যখন আপনি একাধিক replica চালান। প্রতিটি replica-র নিজের scheduler আছে, তাই 03:00-এ প্রতিটি replica job শুরু করে। এই recipe scheduler-কে app-এর ভেতরেই রাখে, আর আপনার আগে থেকে চলা PostgreSQL database দিয়ে প্রতিটি tick একবার চালায়। উদাহরণের job একটি `sessions` table থেকে পুরনো row মুছে ফেলে।
+
+যা লাগবে:
+
+- `DatabaseConnection` সহ একটি `AppState` ([শেয়ার্ড স্টেট](/docs/axum/state)); scheduler-এর শুধু `DatabaseConnection` লাগে
+- `AppError` আসে শেয়ার্ড `recipes-core` crate থেকে; error envelope ব্যাখ্যা করা আছে [এরর হ্যান্ডলিং](/docs/axum/error-handling)-এ
+- PostgreSQL। `examples/recipes/docker-compose.yml` port 55433-এ একটি চালু করে
+
+## কী বানাবেন \{#what-youll-build}
+
+একটি scheduler, যা প্রতিদিন 03:00:00 UTC-তে `purge_expired_sessions` চালায়। এটি এক দিনের বেশি আগে মেয়াদ শেষ হওয়া session মুছে ফেলে, 5,000-এর batch-এ, আর log করে কতগুলো row মুছল ও কত সময় লাগল। তিনটি replica চালালে প্রতিটি tick-এ তাদের একটি purge চালায়, আর বাকি দুটি log করে যে তারা বাদ দিয়েছে। সারা রাত বন্ধ থাকার পর 10:00-এ app চালু করলে, বাদ পড়া 03:00-এর purge সে সঙ্গে সঙ্গে চালায়।
+
+```bash
+cd examples/recipes && docker compose up -d --wait
+export DATABASE_URL=postgres://postgres:postgres@localhost:55433/recipes JWT_SECRET=dev-secret   # in both terminals
+PURGE_CRON='*/2 * * * * *' cargo run -p recipe-scheduled-tasks --example scheduler   # terminal 1
+PURGE_CRON='*/2 * * * * *' cargo run -p recipe-scheduled-tasks --example scheduler   # terminal 2, once 1 is up
+# each tick, one terminal logs:    purge finished  deleted=0 elapsed_ms=28  tick=2026-12-08 16:48:34 UTC
+# and the other one logs one of:   skipped: another run holds the lock      tick=2026-12-08 16:48:34 UTC
+#                                  skipped: this tick already ran           tick=2026-12-08 16:48:34 UTC
+```
+
+log line-গুলো ছোট করে দেখানো। `PURGE_CRON='*/2 * * * * *'` (প্রতি দুই সেকেন্ডে) আছে শুধু যাতে আপনি চলতে দেখতে পারেন; এটি ছাড়া job চলে 03:00 UTC-তে। প্রথম process তার migration চালানোর পর দ্বিতীয়টি শুরু করুন: নতুন database-এ একই মুহূর্তে দুটি process migration চালালে ব্যর্থ হতে পারে।
+
+## Crate যোগ করুন \{#add-the-crates}
+
+```toml title="Cargo.toml"
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+sea-orm = { version = "2", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono"] }
+sea-orm-migration = { version = "2", features = ["runtime-tokio-rustls", "sqlx-postgres"] }
+tokio-cron-scheduler = "0.15"
+croner = "3"
+chrono = { version = "0.4", features = ["serde"] }
+async-trait = "0.1"
+tracing = "0.1"
+anyhow = "1"
+```
+
+`tokio-cron-scheduler` (0.15) আপনার Tokio runtime-এর ভেতরে cron schedule ধরে async function চালায়। এটি cron expression parse করে `croner` (3) দিয়ে, যা এই recipe সরাসরিও ব্যবহার করে, কোনো চালানো কোন tick-এর তা বের করতে। `chrono` সময় সামলায়, আর সেগুলো query parameter হিসেবে পাঠাতে SeaORM-এর `with-chrono` feature লাগে। `AppError` আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে, আর টেস্টগুলো dev-dependency হিসেবে `testing` feature সহ `recipes-core` যোগ করে।
+
+## ধাপগুলো \{#steps}
+
+এই ধাপগুলোর কোড হলো সম্পূর্ণ, টেস্ট করা crate। হাইলাইট করা লাইনগুলো হলো hardening, যা [Production-ready করুন](#production-ready) ব্যাখ্যা করে; প্রথমবার পড়ার সময় সেই অংশ চোখ বুলিয়ে যেতে পারেন।
+
+<Steps>
+<Step title="table বানান">
+
+`sessions` হলো সেই table যা job পরিষ্কার করে। আপনার app-এ এটি আগে থেকেই আছে; এখানে এটি একটি সাধারণ migration, যাতে recipe নিজে নিজে চলে। `scheduled_runs`-এ প্রতিটি scheduled job-এর জন্য একটি row থাকে: সেই job শেষ কোন tick-এর জন্য চলেছে। "প্রতিটি tick একবার চালান" ধাপ এটি ব্যবহার করে। দুটো migration-এরই স্পষ্ট, তারিখসহ নাম আছে: `DeriveMigrationName` এদের নাম দিত file-এর নামে (`migration`), আর দুটি crate একই database migrate করলে একই নামের দুটি ভিন্ন migration হয়ে যেত।
+
+```rust title="src/migration.rs" {34-36}
+//! The `sessions` table the job cleans up, and `scheduled_runs`, one row per job.
+
+use sea_orm_migration::prelude::*;
+
+pub struct Migrator;
+
+#[async_trait::async_trait]
+impl MigratorTrait for Migrator {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        vec![Box::new(CreateSessions), Box::new(CreateScheduledRuns)]
+    }
+}
+
+struct CreateSessions;
+
+impl MigrationName for CreateSessions {
+    fn name(&self) -> &str {
+        "m20261208_000002_create_sessions"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for CreateSessions {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_unprepared(
+            "CREATE TABLE sessions (
+                id uuid PRIMARY KEY,
+                user_id integer NOT NULL,
+                expires_at timestamptz NOT NULL
+            )",
+        )
+        .await?;
+        // The purge looks rows up by `expires_at`; without this it scans the whole table.
+        db.execute_unprepared("CREATE INDEX sessions_expires_at_idx ON sessions (expires_at)")
+            .await?;
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_unprepared("DROP TABLE sessions").await?;
+        Ok(())
+    }
+}
+
+struct CreateScheduledRuns;
+
+impl MigrationName for CreateScheduledRuns {
+    fn name(&self) -> &str {
+        "m20261208_000003_create_scheduled_runs"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for CreateScheduledRuns {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_unprepared(
+            "CREATE TABLE scheduled_runs (
+                job text PRIMARY KEY,
+                last_tick timestamptz NOT NULL
+            )",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let db = manager.get_connection();
+        db.execute_unprepared("DROP TABLE scheduled_runs").await?;
+        Ok(())
+    }
+}
+```
+
+</Step>
+<Step title="job লিখুন">
+
+job একটি সাধারণ async function, scheduler-এর কোনো চিহ্ন নেই, তাই এটি টেস্ট থেকে, admin endpoint থেকে বা scheduler থেকে ডাকা যায়। এটি `Utc::now()` ডাকার বদলে `now` parameter হিসেবে নেয়, যাতে টেস্ট সময় ঠিক করে দিতে পারে। `GRACE` মেয়াদোত্তীর্ণ session আরও এক দিন রেখে দেয়, যেমন যাতে আপনার app "unknown session"-এর বদলে "আপনার session-এর মেয়াদ শেষ" বলতে পারে। পরপর দুবার চালালে দ্বিতীয়বার কিছুই মোছে না, যা পরে কাজে লাগে।
+
+```rust title="src/purge.rs" {10-12,24-39}
+//! The work itself: delete sessions that expired more than a day ago.
+
+use chrono::{DateTime, TimeDelta, Utc};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, Statement};
+
+/// How long an expired session is kept, e.g. so "your session expired" can still be told
+/// apart from "unknown session".
+pub const GRACE: TimeDelta = TimeDelta::days(1);
+
+/// Rows deleted per statement. Small batches keep each transaction short, so a big
+/// backlog does not hold locks or bloat the WAL in one go.
+pub const BATCH_SIZE: u64 = 5_000;
+
+/// Delete sessions whose `expires_at` is older than `now - GRACE`; returns how many.
+///
+/// `now` is a parameter, not `Utc::now()`, so tests (and a catch-up run) can pick it.
+/// Running it twice deletes nothing the second time: it is safe to repeat.
+pub async fn purge_expired_sessions(
+    db: &DatabaseConnection,
+    now: DateTime<Utc>,
+) -> Result<u64, DbErr> {
+    let cutoff = now - GRACE;
+    let mut total = 0;
+    loop {
+        let deleted = db
+            .execute_raw(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                "DELETE FROM sessions WHERE id IN (
+                    SELECT id FROM sessions WHERE expires_at < $1 LIMIT $2
+                )",
+                [cutoff.into(), (BATCH_SIZE as i64).into()],
+            ))
+            .await?
+            .rows_affected();
+        total += deleted;
+        if deleted < BATCH_SIZE {
+            return Ok(total);
+        }
+    }
+}
+```
+
+</Step>
+<Step title="একবারে একটি instance-এ চালান">
+
+`run_exclusive` একটি function চালায় শুধু তখন, যখন আর কেউ সেটি চালাচ্ছে না। এটি PostgreSQL advisory lock ব্যবহার করে: row-এর বদলে একটি সংখ্যার (`lock_key`) ওপর lock, যা একই database-এ যুক্ত প্রতিটি replica দেখতে পায়। `pg_try_advisory_xact_lock` অপেক্ষা করে না। lock নিতে পারলে `true` ফেরায়, অন্য কোনো session ধরে রাখলে `false`, আর তখন `run_exclusive` সঙ্গে সঙ্গে `Ok(None)` ফেরায়।
+
+lock-টি একটি transaction-এর। `run_exclusive` সেটি খোলে, lock নেয়, `f` চালায় এবং rollback করে, আর transaction শেষ হলে lock ছেড়ে যায়। transaction কিছু লেখে না; শুধু lock ধরে রাখে। কেন এটি transaction lock আর বেশি প্রচলিত session lock নয়, তা [Production-ready করুন](#production-ready) ব্যাখ্যা করে।
+
+```rust title="src/lock.rs" {41-45}
+//! Run a piece of work on at most one instance at a time, using a Postgres advisory lock.
+
+use std::future::Future;
+
+use recipes_core::AppError;
+use sea_orm::{ConnectionTrait, DatabaseConnection, Statement, TransactionTrait};
+
+/// Run `f` only if no other holder of `lock_key` is running; `Ok(None)` means it was skipped.
+///
+/// The lock is `pg_try_advisory_xact_lock`, taken in a transaction on one pooled
+/// connection that stays open while `f` runs. Ending the transaction releases it, on
+/// every path: success, error, panic or cancellation (the dropped transaction is rolled
+/// back), and a crashed process (Postgres ends the session when the connection drops).
+/// `f` runs its queries on the pool, so this needs two connections while it runs.
+pub async fn run_exclusive<F, Fut, T>(
+    db: &DatabaseConnection,
+    lock_key: i64,
+    f: F,
+) -> Result<Option<T>, AppError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, AppError>>,
+{
+    let txn = db.begin().await?;
+    let locked: bool = txn
+        .query_one_raw(Statement::from_sql_and_values(
+            txn.get_database_backend(),
+            "SELECT pg_try_advisory_xact_lock($1) AS locked",
+            [lock_key.into()],
+        ))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("pg_try_advisory_xact_lock returned no row"))?
+        .try_get("", "locked")?;
+    if !locked {
+        txn.rollback().await?;
+        return Ok(None);
+    }
+
+    let result = f().await;
+
+    // The transaction wrote nothing; ending it only releases the lock. If the rollback
+    // fails the connection is broken, and Postgres releases the lock when it closes.
+    if let Err(error) = txn.rollback().await {
+        tracing::warn!(%error, lock_key, "could not release the advisory lock cleanly");
+    }
+    result.map(Some)
+}
+```
+
+</Step>
+<Step title="প্রতিটি tick একবার চালান">
+
+lock দুটি চালানোকে একসাথে চলতে দেয় না, কিন্তু একটি tick একবার চালাতে সেটা যথেষ্ট নয়। replica-গুলোর scheduler ঠিক একই মুহূর্তে চলে না, আর মোছার কিছু না পাওয়া একটি purge কয়েক millisecond নেয়। replica A, replica B চলার আগেই শেষ করে ফেলতে পারে; তখন B lock খালি পায় এবং একই tick আবার চালায়।
+
+তাই প্রতিটি চালানো তার tick *claim*-ও করে। `current_tick` বের করে একটি চালানো কোন tick-এর: cron expression-এর সাথে মেলা সর্বশেষ সময়, এখন বা তার আগে। `claim_tick` সেই tick `scheduled_runs`-এ রাখে একটি `INSERT ... ON CONFLICT DO UPDATE ... WHERE last_tick < new tick` দিয়ে, যা row ফেরায় শুধু তখন, যখন রাখা tick পুরনো ছিল। একই tick একসাথে claim করা দুটি replica দুজনেই row পেতে পারে না: দ্বিতীয়টি প্রথমটির row lock-এর অপেক্ষা করে, তারপর তার `WHERE` মিথ্যা হয়। `run_once_per_tick` দুটোকে মেলায়: lock নেয়, tick claim করে, আর তারপরই job চালায়। `TickOutcome` বলে কী হলো, যাতে log "অন্য replica এটা চালাচ্ছে" আর "এটা আগেই চলেছে" আলাদা করতে পারে।
+
+```rust title="src/tick.rs" {41-43}
+//! Once per tick: each replica's scheduler fires; only the first to claim the tick runs it.
+
+use std::future::Future;
+
+use chrono::{DateTime, SubsecRound, Utc};
+use croner::{
+    Cron,
+    parser::{CronParser, Seconds},
+};
+use recipes_core::AppError;
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, Statement};
+
+use crate::lock::run_exclusive;
+
+/// What happened when a replica's scheduler fired.
+#[derive(Debug)]
+pub enum TickOutcome<T> {
+    /// This replica ran the job for the tick.
+    Ran(T),
+    /// Another run holds the lock: this tick on another replica, or an earlier tick
+    /// that is still going.
+    Locked,
+    /// The tick was already run, by this replica or another one.
+    AlreadyRan,
+}
+
+/// Parse a cron expression with the settings tokio-cron-scheduler uses (seconds field
+/// required; day of month and day of week must both match), so both see the same ticks.
+pub fn parse_schedule(cron: &str) -> anyhow::Result<Cron> {
+    let schedule = CronParser::builder()
+        .seconds(Seconds::Required)
+        .dom_and_dow(true)
+        .build()
+        .parse(cron)?;
+    Ok(schedule)
+}
+
+/// The tick a run belongs to: the latest occurrence at or before `now`. The scheduler
+/// starts a run up to half a second after its tick, so `now` is a little past it.
+pub fn current_tick(schedule: &Cron, now: DateTime<Utc>) -> anyhow::Result<DateTime<Utc>> {
+    // croner keeps the fraction of a second it was given; drop it, or every replica
+    // would get its own "tick" (03:00:00.120, 03:00:00.480) and each would run.
+    Ok(schedule.find_previous_occurrence(&now.trunc_subsecs(0), true)?)
+}
+
+/// Record `tick` as run for `job`. `false` if this tick (or a later one) is already recorded.
+/// One statement, so two replicas claiming at once cannot both win.
+pub async fn claim_tick(
+    db: &DatabaseConnection,
+    job: &str,
+    tick: DateTime<Utc>,
+) -> Result<bool, DbErr> {
+    let claimed = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "INSERT INTO scheduled_runs (job, last_tick) VALUES ($1, $2)
+             ON CONFLICT (job) DO UPDATE SET last_tick = excluded.last_tick
+             WHERE scheduled_runs.last_tick < excluded.last_tick
+             RETURNING job",
+            [job.into(), tick.into()],
+        ))
+        .await?;
+    Ok(claimed.is_some())
+}
+
+/// Run `f` for `tick` unless another run holds `lock_key` or the tick was already run.
+///
+/// The lock stops two runs overlapping; the claim stops a second replica, whose scheduler
+/// fires a moment later, from running the same tick again after the first one finished.
+pub async fn run_once_per_tick<F, Fut, T>(
+    db: &DatabaseConnection,
+    job: &str,
+    lock_key: i64,
+    tick: DateTime<Utc>,
+    f: F,
+) -> Result<TickOutcome<T>, AppError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, AppError>>,
+{
+    let outcome = run_exclusive(db, lock_key, || async {
+        if !claim_tick(db, job, tick).await? {
+            return Ok(TickOutcome::AlreadyRan);
+        }
+        f().await.map(TickOutcome::Ran)
+    })
+    .await?;
+    Ok(outcome.unwrap_or(TickOutcome::Locked))
+}
+```
+
+</Step>
+<Step title="schedule করুন">
+
+`build_scheduler` একটি `JobScheduler` বানায় এবং একটি cron job যোগ করে। `Job::new_async_tz(cron, Utc, ...)` প্রতিটি tick-এ closure চালায়, UTC-তে। closure connection pool আর parse করা schedule একটি async block-এ clone করে, কারণ scheduler প্রতি tick-এ এটি একবার ডাকে আর প্রতিটি চালানোর নিজের copy লাগে।
+
+`purge_tick` হলো একটি tick: tick বের করা, `run_once_per_tick` দিয়ে purge চালানো, ফলাফল log করা। এটি public, কারণ উদাহরণ startup-এ এটি একবার ডাকে।
+
+```rust title="src/scheduler.rs" {44,49,52,58-64}
+//! The scheduler: one cron job that purges expired sessions, once per tick across replicas.
+
+use std::time::Instant;
+
+use chrono::Utc;
+use croner::Cron;
+use recipes_core::AppError;
+use sea_orm::DatabaseConnection;
+use tokio_cron_scheduler::{Job, JobScheduler};
+
+use crate::{
+    purge::purge_expired_sessions,
+    tick::{TickOutcome, current_tick, parse_schedule, run_once_per_tick},
+};
+
+/// Every day at 03:00:00 UTC. Six fields: second, minute, hour, day of month, month,
+/// day of week.
+pub const DEFAULT_CRON: &str = "0 0 3 * * *";
+
+/// The job's name in `scheduled_runs`.
+pub const PURGE_JOB: &str = "purge_expired_sessions";
+
+/// The advisory lock key for this job. Every job needs its own key, the same in
+/// every replica.
+pub const PURGE_LOCK_KEY: i64 = 7_001;
+
+/// Build a scheduler with the purge job registered. Call `start()` on it to begin ticking.
+pub async fn build_scheduler(db: DatabaseConnection, cron: &str) -> anyhow::Result<JobScheduler> {
+    let schedule = parse_schedule(cron)?;
+    let scheduler = JobScheduler::new().await?;
+    let job = Job::new_async_tz(cron, Utc, move |_id, _scheduler| {
+        let (db, schedule) = (db.clone(), schedule.clone());
+        Box::pin(async move {
+            // The outcome is already logged; the scheduler has no one to return it to.
+            let _ = purge_tick(&db, &schedule).await;
+        })
+    })?;
+    scheduler.add(job).await?;
+    Ok(scheduler)
+}
+
+/// One tick: claim the latest tick, purge, log the outcome. Called by the scheduler, and
+/// once at startup to catch up a tick that was missed while every replica was down.
+#[tracing::instrument(name = "purge_expired_sessions", skip_all, fields(tick))]
+pub async fn purge_tick(
+    db: &DatabaseConnection,
+    schedule: &Cron,
+) -> Result<TickOutcome<u64>, AppError> {
+    let started = Instant::now();
+    let now = Utc::now();
+    let tick = current_tick(schedule, now)?;
+    tracing::Span::current().record("tick", tracing::field::display(tick));
+
+    let outcome = run_once_per_tick(db, PURGE_JOB, PURGE_LOCK_KEY, tick, || async {
+        Ok::<_, AppError>(purge_expired_sessions(db, now).await?)
+    })
+    .await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match &outcome {
+        Ok(TickOutcome::Ran(deleted)) => tracing::info!(deleted, elapsed_ms, "purge finished"),
+        Ok(TickOutcome::Locked) => tracing::info!("skipped: another run holds the lock"),
+        Ok(TickOutcome::AlreadyRan) => tracing::info!("skipped: this tick already ran"),
+        Err(error) => tracing::error!(%error, elapsed_ms, "purge failed"),
+    }
+    outcome
+}
+```
+
+`DEFAULT_CRON`-এ ছয়টি field, classic crontab-এর পাঁচটি নয়: tokio-cron-scheduler শুরুতে একটি seconds field চায়। `0 0 3 * * *` মানে second 0, minute 0, hour 3, প্রতিদিন।
+
+</Step>
+<Step title="app-এর সাথে চালু করুন">
+
+`lib.rs` অংশগুলো export করে, আর `migrate` migration চালায়:
+
+```rust title="src/lib.rs"
+//! Scheduled tasks with tokio-cron-scheduler: a nightly purge of expired sessions that
+//! runs once per tick even when every replica runs the scheduler.
+
+mod lock;
+pub mod migration;
+mod purge;
+mod scheduler;
+mod tick;
+
+use sea_orm::DatabaseConnection;
+use sea_orm_migration::MigratorTrait;
+
+pub use lock::run_exclusive;
+pub use purge::{BATCH_SIZE, GRACE, purge_expired_sessions};
+pub use scheduler::{DEFAULT_CRON, PURGE_JOB, PURGE_LOCK_KEY, build_scheduler, purge_tick};
+pub use tick::{TickOutcome, claim_tick, current_tick, parse_schedule, run_once_per_tick};
+
+pub async fn migrate(db: &DatabaseConnection) -> anyhow::Result<()> {
+    migration::Migrator::up(db, None).await?;
+    Ok(())
+}
+```
+
+উদাহরণ scheduler-কে আলাদাভাবে চালায়। আপনার app-এ একই লাইনগুলো API-র `main`-এ রাখুন, database connection তৈরির পরে: scheduler বানান, `start()` ডাকুন, আর server থামলে `shutdown()` ডাকুন। `start()` সঙ্গে সঙ্গে ফেরে; scheduler আপনার Tokio runtime-এর background task-এ চলে। চালু করার আগে উদাহরণ একবার `purge_tick` ডাকে, app বন্ধ থাকার সময় বাদ পড়া tick পুষিয়ে নিতে।
+
+```rust title="examples/scheduler.rs" {17-19}
+//! Run the scheduler on its own: `cargo run -p recipe-scheduled-tasks --example scheduler`
+//! It migrates at startup to be self-contained. In your app, run migrations where they
+//! already run (once per deploy), and start the scheduler in the API process: every
+//! replica can run it.
+use recipe_scheduled_tasks::{DEFAULT_CRON, build_scheduler, migrate, parse_schedule, purge_tick};
+use recipes_core::{Config, init_tracing};
+use sea_orm::Database;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    init_tracing();
+    let config = Config::from_env()?;
+    let db = Database::connect(&config.database_url).await?;
+    migrate(&db).await?;
+
+    let cron = std::env::var("PURGE_CRON").unwrap_or_else(|_| DEFAULT_CRON.to_string());
+    // Catch up: run the latest tick now if no replica ran it (say, all were down at 03:00).
+    // If it already ran, this only logs "skipped". A failure is logged too; keep starting.
+    purge_tick(&db, &parse_schedule(&cron)?).await.ok();
+    let mut scheduler = build_scheduler(db, &cron).await?;
+    scheduler.start().await?;
+
+    tokio::signal::ctrl_c().await?;
+    // Stops new ticks. It does not wait for a run in progress.
+    scheduler.shutdown().await?;
+    Ok(())
+}
+```
+
+```bash
+cd examples/recipes
+docker compose up -d --wait
+export DATABASE_URL=postgres://postgres:postgres@localhost:55433/recipes JWT_SECRET=dev-secret
+cargo run -p recipe-scheduled-tasks --example scheduler
+```
+
+</Step>
+</Steps>
+
+## Production-ready করুন \{#production-ready}
+
+উপরের কোড ইতিমধ্যেই hardened ভার্সন। প্রথমবার পড়ার সময় এই অংশ এড়িয়ে যেতে পারেন, আর ship করার আগে ফিরে আসুন। প্রতিটি পয়েন্ট বলে কেন এই সিদ্ধান্ত, আর এটি না থাকলে কী ভাঙে। tokio-cron-scheduler সম্পর্কে দাবিগুলো version 0.15.1-এর source পড়ে করা (আর `croner` 3.0.1-এর, যা এর cron expression parse করে), আর গুরুত্বপূর্ণগুলো টেস্ট দিয়ে নিশ্চিত করা।
+
+**প্রতিটি replica scheduler চালায়, তাই lock নিন।** load balancer-এর পেছনে তিনটি replica থাকলে 03:00-এ তিনটি scheduler চলে। purge-এর জন্য এটা শুধু অপচয় (একই row-এর ওপর তিনটি `DELETE`-এর দৌড়)। "দৈনিক digest পাঠান" job-এর জন্য এর মানে তিনটি ইমেইল। `run_exclusive` নিশ্চিত করে যে সব replica মিলিয়ে একবারে একটিই চালানো হয়। `only_one_instance_runs` দুটি আলাদা connection pool দিয়ে দুটি চালানো শুরু করে, যেমন দুটি process-এর থাকত, আর যাচাই করে যে ঠিক একটি `Some` ফেরায়।
+
+**কেন নিজের connection-এ transaction lock।** Postgres-এ দুই রকম advisory lock আছে। session lock (`pg_try_advisory_lock`) ধরা থাকে যতক্ষণ না একই connection-এ `pg_advisory_unlock` ডাকেন, বা connection বন্ধ হয়। transaction lock (`pg_try_advisory_xact_lock`) ধরা থাকে transaction শেষ হওয়া পর্যন্ত। connection pool-এর সাথে session lock একটি পরিচিত bug। আপনি pool-এর একটি connection-এ lock নেন, unlock-এর আগে কাজ ব্যর্থ হয় বা panic করে, আর connection lock ধরে রেখেই pool-এ ফিরে যায়। এখন বাকি সব replica job বাদ দেয়, যতক্ষণ না সেই অলস connection কোনো এক সময় বন্ধ হয়। আরও খারাপ, session lock re-entrant: একই replica পরে pool থেকে সেই connection-টিই পেলে আবার lock নেয় এবং চালায়, ফলে job মাঝে মাঝে তবু চলে আর সমস্যাটা ধরা কঠিন হয়। transaction lock এভাবে ফসকাতে পারে না:
+
+- সফল বা error হলে `run_exclusive` transaction rollback করে, যা lock ছেড়ে দেয়। `lock_released_after_panic_or_error` job থেকে error ফেরায়, তারপর *অন্য* একটি pool থেকে lock নেয়। আমরা যাচাই করেছি যে এই টেস্ট bug-টা ধরে: `pg_try_advisory_lock` দিয়ে, unlock ছাড়া, এটি ব্যর্থ হয়।
+- panic বা বাতিল হওয়া future-এ `DatabaseTransaction` `rollback()` ছাড়াই drop হয়। SeaORM তার connection-এ একটি `ROLLBACK` queue করে, আর connection pool-এ ফেরার সময় sqlx সেটি পাঠায় (ফেরত আসা প্রতিটি connection সে ping করে)। একই টেস্ট job-এর ভেতরে panic করে এবং ঠিক পরেই অন্য pool থেকে lock পায়।
+- process crash করলে তার connection বন্ধ হয়, Postgres সেই session-গুলো শেষ করে আর তাদের lock-ও চলে যায়। `crashed_holder_does_not_block_the_next_tick` তৃতীয় একটি connection থেকে lock নেয়, যাচাই করে যে `run_exclusive` বাদ দেয়, `pg_terminate_backend` দিয়ে সেই connection-এর backend শেষ করে (client হারিয়ে গেলে Postgres যা করে), আর যাচাই করে যে পরের ডাক চলে।
+
+খরচ হলো একটি দ্বিতীয় connection: `f` যখন pool দিয়ে অন্য connection-এ query চালায়, transaction তখন একটি pool connection ধরে রাখে। pool সেই হিসেবে বড় করুন। দুটি প্রান্তিক ঘটনা থেকে যায়:
+
+- যে holder আটকে যায় (deadlock হওয়া task, কখনও না ফেরা query), সে lock ধরে রাখে, আর প্রতিটি replica-র প্রতিটি tick বাদ পড়ে। নিচের run log দিয়ে আপনি এটা টের পান।
+- network থেকে বিচ্ছিন্ন (crash নয়) একটি replica তার session রাখে, যতক্ষণ না Postgres মৃত connection টের পায়। সেটা নির্ভর করে TCP keepalive-এর ওপর, আর Linux-এর default-এ দুই ঘণ্টার বেশি লাগে। এটা গুরুত্বপূর্ণ হলে server-এ `tcp_keepalives_idle` বসান।
+
+আটকে যাওয়া "ঠিক" করতে আপনার দীর্ঘতম চালানোর চেয়ে ছোট `idle_in_transaction_session_timeout` দেবেন না। job যখন অন্য connection-এ কাজ করে, lock-এর transaction তখন অলস থাকে, তাই Postgres চালানোর মাঝখানে সেটি শেষ করে দিত, lock ছেড়ে দিত, আর অন্য একটি replica-কে পাশাপাশি শুরু করতে দিত।
+
+**lock যথেষ্ট নয়: tick claim করুন।** প্রতিটি scheduler প্রতি 500 ms-এ বাকি job খোঁজে, গোনা শুরু হয় *সেই* scheduler চালু হওয়ার সময় থেকে, তাই replica-গুলো আধা সেকেন্ড পর্যন্ত আগে-পরে চলে, সাথে তাদের ঘড়ির পার্থক্য। `two_schedulers_run_each_tick_once` দুটি pool-এ দুটি আসল scheduler প্রতি সেকেন্ডের cron দিয়ে তিন সেকেন্ড চালায়, আর যাচাই করে যে কোনো tick দুবার চলেনি। claim ছাড়া এটি ব্যর্থ হয়: প্রতিটি tick দুটোতেই চলেছিল। claim-এর প্রথম ভার্সনে আরও সূক্ষ্ম একটি bug ছিল, যা একই টেস্ট ধরেছে। `croner` তাকে দেওয়া সেকেন্ডের ভগ্নাংশ রেখে দেয়, তাই `03:00:00.480`-এ বা তার আগের occurrence ফিরল `03:00:00.480` হিসেবে, `03:00:00` নয়। প্রতিটি replica নিজের "tick" বের করল, প্রতিটি claim সফল হলো, আর প্রতিটি replica চালাল। `current_tick` আগে ভগ্নাংশটি বাদ দেয়, আর `current_tick_is_the_latest_occurrence_at_or_before_now` সেটি নিশ্চিত করে।
+
+claim-এর তিনটি বৈশিষ্ট্য জেনে রাখুন:
+
+- এটি লেখা হয় কাজ চলার *আগে*, তাই একটি tick সর্বোচ্চ একবার চলে। claim-এর পর purge ব্যর্থ হলে অন্য কোনো replica সেই tick আবার চেষ্টা করে না; কাজটা করে পরের tick (বা পরের startup)। purge-এর জন্য এটা ঠিক আছে, কারণ সে নিজেই পিছিয়ে পড়া কাজ সেরে নেয়। যখন একটি tick-এর কাজ সফল হতেই হবে, tick-কে একটি job enqueue করতে দিন আর worker-কে retry করতে দিন (শেষ পয়েন্ট দেখুন)।
+- প্রতিটি replica tick বের করে নিজের ঘড়ি থেকে। replica-গুলোর ঘড়ির পার্থক্য এক interval-এর কম থাকলে এটা নিরাপদ: দৈনিক job-এর জন্য সবসময়; প্রতি সেকেন্ডের job-এর জন্য শুধু NTP থাকলে।
+- `scheduled_runs` row এমন একটি রেকর্ডও, যার ওপর alert দেওয়া যায় (নিচে)।
+
+**UTC-তে cron।** `Job::new_async_tz(cron, Utc, ...)` time zone স্পষ্ট করে (`Job::new_async` একই জিনিস, UTC আগে থেকে বসানো)। UTC-তে daylight saving নেই: local zone-এ 02:30-এর একটি job ঘড়ি বদলানোর দিনগুলোতে দুবার চলে, বা একবারও না। tokio-cron-scheduler 0.15-এ নামওয়ালা zone নিয়ে আরও একটি ফাঁদ আছে: `new_async_tz` job তৈরির সময় zone-টিকে একটি স্থির UTC offset বানিয়ে ফেলে এবং পরের প্রতিটি tick সেই offset দিয়ে হিসাব করে, তাই daylight saving বদলের পর process restart না হওয়া পর্যন্ত job এক ঘণ্টা সরে চলে। আপনার user-দের "local সময়ে রাত 3টা" লাগলে নিজে সেটাকে UTC-তে রূপান্তর করুন। syntax নিয়ে আরও তিনটি কথা:
+
+- tokio-cron-scheduler শুরুতে একটি seconds field চায়, তাই expression-এ ছয়টি field (year সহ সাতটি)। `0 3 * * *`-এর মতো পাঁচ field-এর crontab line বাতিল হয় (`invalid_cron_is_rejected`)।
+- day of month আর day of week দুটোই দেওয়া থাকলে *দুটোই* মিলতে হবে। `0 0 3 1 * MON` চলে শুধু সেই 1 তারিখে যা সোমবার, যেখানে classic crontab প্রতিটি 1 তারিখে আর প্রতিটি সোমবারে চলত (`day_of_month_and_day_of_week_must_both_match`)।
+- `parse_schedule` tokio-cron-scheduler-এর মতো একই parser setting ব্যবহার করে, তাই scheduler যে tick-গুলোতে চলে, `current_tick` সেগুলোই দেখে।
+
+**interval-এর চেয়ে বেশি সময় নেওয়া চালানো।** tokio-cron-scheduler প্রতিটি চালানো নিজের task-এ শুরু করে এবং আগের চালানো শেষ হওয়ার অপেক্ষা করে না। প্রতি মিনিটে চলা কিন্তু 90 সেকেন্ড নেওয়া একটি job চালানো জমিয়ে ফেলত। `run_exclusive` একসাথে পড়া চালানোকে `TickOutcome::Locked` বানায় ("skipped: another run holds the lock" হিসেবে log হয়), তাই সেই tick বাদ যায়, queue-তে জমে না। `a_run_still_going_makes_the_next_tick_skip` এটা যাচাই করে। tick নিয়মিত বাদ পড়লে কাজের তুলনায় interval খুব ছোট, বা কাজটা ভাগ করা উচিত (শেষ পয়েন্ট দেখুন)।
+
+**বাদ পড়া tick পুষিয়ে নেওয়া হয় না, আপনি না করলে।** scheduler restart পেরিয়ে কিছুই মনে রাখে না। একটি নতুন scheduler তার প্রথম tick হিসাব করে job তৈরির মুহূর্তের পরের মিল হিসেবে। প্রতিটি replica বন্ধ থাকার সময় পড়া tick চালানো হয় না। চলমান process-এর ভেতরে, একসাথে কয়েকটি tick বাকি পড়ে গেলে (runtime আটকে ছিল), job একবার চলে আর পরের tick হিসাব হয় এখন থেকে। উদাহরণ restart-এর ঘটনা সামলায় scheduler চালুর আগে একবার `purge_tick` ডেকে। `current_tick` তখন সর্বশেষ 03:00 (গত রাতের) ফেরায়, আর claim সেটি চালায় শুধু যদি `scheduled_runs`-এ পুরনো tick থাকে। একই দিনে পরে চালু হওয়া replica শুধু "skipped: this tick already ran" log করে। `startup_run_catches_up_a_missed_tick` দুটো ঘটনাই যাচাই করে, আর দুই দিন পুরনো একটি রেকর্ডও। সর্বশেষটির আগের tick-গুলো একটা একটা করে আবার চালানো হয় না; purge-এর জন্য বর্তমান সময় দিয়ে একটি চালানোই সবগুলো ঢেকে দেয়।
+
+**batch আর একটি index।** তিরিশ লাখ row-এর একটি `DELETE` একটি লম্বা transaction: মোছা প্রতিটি row-এ lock ধরে রাখে, আর replica ও backup-কে সেটা এক টুকরোয় হজম করতে হয়। `purge_expired_sessions` প্রতি statement-এ 5,000 row মোছে, যতক্ষণ না কোনো statement তার চেয়ে কম মোছে। প্রতিটি statement নিজে commit হয়, তাই মাঝপথে কেটে যাওয়া চালানো (deploy, crash) শেষ করা batch-গুলো রেখে দেয়, আর পরের চালানো বাকিটা মোছে। `purges_more_rows_than_one_batch` 12,345টি row মোছে, যাতে তিনটি statement লাগে। `expires_at`-এর index প্রতিটি batch-কে পুরো table না পড়েই তার row খুঁজে পেতে দেয়।
+
+**প্রতিটি চালানো log করুন।** `purge_tick` চলে একটি `purge_expired_sessions` span-এ, field হিসেবে `tick` সহ। চললে `deleted` আর `elapsed_ms` log করে, বাদ দিলে কোন ফলাফল, আর ব্যর্থ হলে error। scheduler-এর error ফেরত দেওয়ার কোনো জায়গা নেই, তাই log না করা ব্যর্থতা হারিয়ে যেত। যে চালানো কখনও হয়নি (সব replica বন্ধ, আটকে থাকা lock), log সেটার কথা বলে না। `scheduled_runs` বলে। কোনো job-এর শেষ tick তার interval আর কিছুটা বাড়তি সময়ের চেয়ে পুরনো হলে alert দিন:
+
+```sql
+SELECT job, last_tick
+FROM scheduled_runs
+WHERE job = 'purge_expired_sessions' AND last_tick < now() - interval '25 hours';
+```
+
+**shutdown।** `shutdown()` একটি flag বসায়, আর scheduler-এর loop তার পরের যাচাইয়ে থামে, তাই প্রায় 500 ms-এর মধ্যে আরও একটি tick তবু চলতে পারে (আর কোনো চালানো হচ্ছে না, তা যাচাইয়ের আগে `scheduler_fires` 700 ms অপেক্ষা করে)। চলমান চালানোর জন্য এটি অপেক্ষা করে না। এরপর process বের হলে চালানোটি যেখানে ছিল সেখানেই থামে। এই purge-এর জন্য তা ক্ষতিহীন: শেষ হওয়া batch মোছাই থাকে, lock connection-এর সাথে চলে যায়, আর পরের tick বাকিটা মোছে। আপনার app-এর shutdown-এর শুরুতেই, server থামানোর পাশে, `shutdown()` ডাকুন, যেমন [হেলথ চেক ও শাটডাউন](/docs/recipes/health-shutdown)-এ।
+
+**কখন কাজটা background job-এ সরাবেন।** ভারী বা ভঙ্গুর কাজের জন্য scheduled tick ভালো জায়গা নয়। এতে retry নেই, ব্যর্থতা পরের tick-এর অপেক্ষা করে, একটি লম্বা চালানো পরের প্রতিটি tick আটকে দেয়, আর কাজ চলে আপনার API process-এর ভেতরে। কাজটা একটি দ্রুত SQL statement-এর বেশি হলেই tick-কে শুধু ঠিক করতে দিন কী করতে হবে, আর সেটা enqueue করতে দিন: প্রতিটি digest ইমেইল, প্রতিটি report, প্রতিটি customer-এর জন্য একটি করে job। [ব্যাকগ্রাউন্ড জব](/docs/recipes/background-jobs)-এর worker-রা তখন প্রতিটি job backoff সহ retry করে, সেগুলো সমান্তরালে চালায়, আর restart পেরিয়ে টিকে থাকে। claim enqueue করাটা প্রতি tick-এ একবারে রাখে। job অন্তত একবার পৌঁছায়, তাই সেগুলোকে idempotent বানান, যেমন সেই recipe ব্যাখ্যা করে।
+
+## টেস্ট করুন \{#test-it}
+
+টেস্ট চলে `docker-compose.yml`-এর Postgres service-এর বিরুদ্ধে। প্রতিটি টেস্ট `TestDb` থেকে নিজের database পায় এবং `migrate` চালায়। "অন্য replica" হলো `Database::connect(&db.url)` থেকে পাওয়া দ্বিতীয় একটি connection pool, যেমন আলাদা process-এর থাকত। কোনো টেস্ট আসল cron minute-এর অপেক্ষা করে না: lock ও claim-এর টেস্ট স্থির tick দিয়ে সরাসরি `run_exclusive` আর `run_once_per_tick` ডাকে, আর scheduler-এর দুটি টেস্ট প্রতি সেকেন্ডের cron (`*/1 * * * * *`) ব্যবহার করে। পুরো suite-এ প্রায় 6 সেকেন্ড লাগে।
+
+`tests/scheduled_tasks.rs`-এ আছে purge (শুধু এক দিনের বেশি পুরনো session মোছা, আর এক batch-এর চেয়ে বড় জমা কাজ), lock (একসাথে দুটি চালানোর একটি, error ও panic-এর পর ছেড়ে দেওয়া, crash করা holder), tick claim (দুটি pool মিলিয়ে একবার, পরের tick আবার চলে, চলমান চালানো পরের tick বাদ দেওয়ায়), সেকেন্ডের ভগ্নাংশসহ tick হিসাব, day of month আর day of week কীভাবে মেলে, startup-এর পুষিয়ে নেওয়া, scheduler চলা ও থামা, দুটি scheduler-এর প্রতিটি tick একবার চালানো, আর পাঁচ field-এর cron বাতিল হওয়া।
+
+```rust title="tests/scheduled_tasks.rs"
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+
+use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+use recipe_scheduled_tasks::{
+    TickOutcome, build_scheduler, current_tick, migrate, parse_schedule, purge_expired_sessions,
+    purge_tick, run_exclusive, run_once_per_tick,
+};
+use recipes_core::{AppError, testing::TestDb};
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement, TransactionTrait};
+use tokio_cron_scheduler::Job;
+
+const KEY: i64 = 42;
+
+async fn setup() -> TestDb {
+    let db = TestDb::new().await.unwrap();
+    migrate(&db.db).await.unwrap();
+    db
+}
+
+async fn insert_session(db: &DatabaseConnection, expires_at: DateTime<Utc>) {
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "INSERT INTO sessions (id, user_id, expires_at) VALUES (gen_random_uuid(), 1, $1)",
+        [expires_at.into()],
+    ))
+    .await
+    .unwrap();
+}
+
+async fn count_sessions(db: &DatabaseConnection) -> i64 {
+    let row = db
+        .query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT count(*) AS n FROM sessions",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    row.try_get("", "n").unwrap()
+}
+
+#[tokio::test]
+async fn purges_only_old_sessions() {
+    let db = setup().await;
+    let now = Utc::now();
+    insert_session(&db.db, now - TimeDelta::days(2)).await;
+    insert_session(&db.db, now - TimeDelta::hours(1)).await;
+    insert_session(&db.db, now + TimeDelta::days(1)).await;
+
+    let deleted = purge_expired_sessions(&db.db, now).await.unwrap();
+
+    assert_eq!(deleted, 1);
+    assert_eq!(count_sessions(&db.db).await, 2);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn purges_more_rows_than_one_batch() {
+    let db = setup().await;
+    let now = Utc::now();
+    db.db
+        .execute_raw(Statement::from_sql_and_values(
+            db.db.get_database_backend(),
+            "INSERT INTO sessions (id, user_id, expires_at)
+             SELECT gen_random_uuid(), 1, $1 FROM generate_series(1, 12345)",
+            [(now - TimeDelta::days(3)).into()],
+        ))
+        .await
+        .unwrap();
+    insert_session(&db.db, now + TimeDelta::days(1)).await;
+
+    let deleted = purge_expired_sessions(&db.db, now).await.unwrap();
+
+    assert_eq!(deleted, 12345);
+    assert_eq!(count_sessions(&db.db).await, 1);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn only_one_instance_runs() {
+    let db = setup().await;
+    // Two "instances": two separate connection pools on the same database.
+    let other = Database::connect(&db.url).await.unwrap();
+    let body = || async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Ok::<_, AppError>(())
+    };
+
+    let (a, b) = tokio::join!(
+        run_exclusive(&db.db, KEY, body),
+        run_exclusive(&other, KEY, body)
+    );
+
+    let ran = [a.unwrap(), b.unwrap()];
+    assert_eq!(ran.iter().filter(|r| r.is_some()).count(), 1);
+    // A different key is a different lock.
+    assert!(
+        run_exclusive(&other, KEY + 1, || async { Ok::<_, AppError>(()) })
+            .await
+            .unwrap()
+            .is_some()
+    );
+    other.close().await.ok();
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn lock_released_after_panic_or_error() {
+    let db = setup().await;
+    // The next tick may run on another instance, so check from another pool: a session
+    // lock left on a pooled connection would still let that same connection back in.
+    let other = Database::connect(&db.url).await.unwrap();
+
+    let failed = run_exclusive(&db.db, KEY, || async {
+        Err::<(), _>(AppError::Internal(anyhow::anyhow!("boom")))
+    })
+    .await;
+    assert!(failed.is_err());
+    let next = run_exclusive(&other, KEY, || async { Ok::<_, AppError>(1) }).await;
+    assert_eq!(next.unwrap(), Some(1));
+
+    // A panic unwinds through `run_exclusive` and drops its transaction.
+    let pool = db.db.clone();
+    let panicked = tokio::spawn(async move {
+        run_exclusive(&pool, KEY, || async {
+            if true {
+                panic!("job panicked");
+            }
+            Ok::<_, AppError>(())
+        })
+        .await
+    })
+    .await;
+    assert!(panicked.is_err());
+    // The rollback is queued on drop and sent when the connection goes back to the pool.
+    let mut got = None;
+    for _ in 0..50 {
+        got = run_exclusive(&other, KEY, || async { Ok::<_, AppError>(2) })
+            .await
+            .unwrap();
+        if got.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(got, Some(2));
+    other.close().await.ok();
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn crashed_holder_does_not_block_the_next_tick() {
+    let db = setup().await;
+    // Another instance takes the lock and then dies without releasing it.
+    let crashed = Database::connect(&db.url).await.unwrap();
+    let txn = crashed.begin().await.unwrap();
+    let row = txn
+        .query_one_raw(Statement::from_sql_and_values(
+            txn.get_database_backend(),
+            "SELECT pg_backend_pid() AS pid, pg_try_advisory_xact_lock($1) AS locked",
+            [KEY.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let pid: i32 = row.try_get("", "pid").unwrap();
+    assert!(row.try_get::<bool>("", "locked").unwrap());
+
+    let blocked = run_exclusive(&db.db, KEY, || async { Ok::<_, AppError>(()) }).await;
+    assert_eq!(blocked.unwrap(), None);
+
+    // Kill its backend, as Postgres does when the client's connection drops,
+    // and wait (up to 5 s) until it has exited.
+    let killed = db
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.db.get_database_backend(),
+            "SELECT pg_terminate_backend($1, 5000) AS killed",
+            [pid.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(killed.try_get::<bool>("", "killed").unwrap());
+
+    let next = run_exclusive(&db.db, KEY, || async { Ok::<_, AppError>(()) }).await;
+    assert_eq!(next.unwrap(), Some(()));
+    drop(txn);
+    crashed.close().await.ok();
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn scheduler_fires() {
+    let db = setup().await;
+    insert_session(&db.db, Utc::now() - TimeDelta::days(2)).await;
+
+    let mut scheduler = build_scheduler(db.db.clone(), "*/1 * * * * *")
+        .await
+        .unwrap();
+    let counter = Arc::new(AtomicU32::new(0));
+    let c = counter.clone();
+    scheduler
+        .add(
+            Job::new_async("*/1 * * * * *", move |_id, _scheduler| {
+                let c = c.clone();
+                Box::pin(async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    scheduler.start().await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while (counter.load(Ordering::SeqCst) == 0 || count_sessions(&db.db).await > 0)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(counter.load(Ordering::SeqCst) >= 1);
+    assert_eq!(count_sessions(&db.db).await, 0, "the purge job ran");
+
+    scheduler.shutdown().await.unwrap();
+    // The ticker checks the flag every 500 ms, so one more tick can still fire.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let after_shutdown = counter.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(counter.load(Ordering::SeqCst), after_shutdown);
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn invalid_cron_is_rejected() {
+    let db = setup().await;
+    // Five fields: classic crontab syntax has no seconds field, this crate requires one.
+    assert!(build_scheduler(db.db.clone(), "0 3 * * *").await.is_err());
+    db.teardown().await;
+}
+
+#[test]
+fn current_tick_is_the_latest_occurrence_at_or_before_now() {
+    let daily = parse_schedule("0 0 3 * * *").unwrap();
+    let at = |h, m, s| Utc.with_ymd_and_hms(2026, 12, 8, h, m, s).unwrap();
+    let three = at(3, 0, 0);
+    assert_eq!(current_tick(&daily, three).unwrap(), three);
+    // A run starts a little after its tick: it still belongs to that tick.
+    let late = three + TimeDelta::milliseconds(450);
+    assert_eq!(current_tick(&daily, late).unwrap(), three);
+    assert_eq!(
+        current_tick(&daily, at(2, 59, 59)).unwrap(),
+        three - TimeDelta::days(1)
+    );
+}
+
+#[test]
+fn day_of_month_and_day_of_week_must_both_match() {
+    // Classic crontab would run on every 1st and every Monday; this runs on a Monday the 1st.
+    let schedule = parse_schedule("0 0 3 1 * MON").unwrap();
+    let from = Utc.with_ymd_and_hms(2026, 12, 8, 0, 0, 0).unwrap();
+    let next = schedule.find_next_occurrence(&from, false).unwrap();
+    assert_eq!(next, Utc.with_ymd_and_hms(2027, 2, 1, 3, 0, 0).unwrap());
+}
+
+#[tokio::test]
+async fn each_tick_runs_once_across_instances() {
+    let db = setup().await;
+    let other = Database::connect(&db.url).await.unwrap();
+    let tick = Utc.with_ymd_and_hms(2026, 12, 8, 3, 0, 0).unwrap();
+    let work = || async { Ok::<_, AppError>(()) };
+
+    // Instance A runs the tick and finishes before instance B's scheduler fires.
+    let a = run_once_per_tick(&db.db, "test", KEY, tick, work)
+        .await
+        .unwrap();
+    let b = run_once_per_tick(&other, "test", KEY, tick, work)
+        .await
+        .unwrap();
+    assert!(matches!(a, TickOutcome::Ran(())));
+    assert!(matches!(b, TickOutcome::AlreadyRan));
+
+    // The next tick runs again, on whichever instance gets there first.
+    let next = tick + TimeDelta::days(1);
+    let b = run_once_per_tick(&other, "test", KEY, next, work)
+        .await
+        .unwrap();
+    assert!(matches!(b, TickOutcome::Ran(())));
+    // Another job name has its own record.
+    let c = run_once_per_tick(&db.db, "other", KEY + 1, tick, work)
+        .await
+        .unwrap();
+    assert!(matches!(c, TickOutcome::Ran(())));
+    other.close().await.ok();
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn a_run_still_going_makes_the_next_tick_skip() {
+    let db = setup().await;
+    let tick = Utc.with_ymd_and_hms(2026, 12, 8, 3, 0, 0).unwrap();
+    let slow = || async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok::<_, AppError>(())
+    };
+    let fast = || async { Ok::<_, AppError>(()) };
+    let (first, second) = tokio::join!(run_once_per_tick(&db.db, "test", KEY, tick, slow), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        run_once_per_tick(&db.db, "test", KEY, tick + TimeDelta::seconds(1), fast).await
+    });
+    assert!(matches!(first.unwrap(), TickOutcome::Ran(())));
+    assert!(matches!(second.unwrap(), TickOutcome::Locked));
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn two_schedulers_run_each_tick_once() {
+    let db = setup().await;
+    let schedule = parse_schedule("*/1 * * * * *").unwrap();
+    let runs = Arc::new(Mutex::new(Vec::new()));
+    let mut schedulers = Vec::new();
+    for _ in 0..2 {
+        // Each instance has its own pool, as separate processes would.
+        let pool = Database::connect(&db.url).await.unwrap();
+        let scheduler = build_scheduler(pool.clone(), "*/1 * * * * *")
+            .await
+            .unwrap();
+        let (runs, schedule) = (runs.clone(), schedule.clone());
+        let job = Job::new_async("*/1 * * * * *", move |_id, _scheduler| {
+            let (pool, runs, schedule) = (pool.clone(), runs.clone(), schedule.clone());
+            Box::pin(async move {
+                let tick = current_tick(&schedule, Utc::now()).unwrap();
+                let outcome = run_once_per_tick(&pool, "counter", KEY, tick, || async {
+                    // Whole seconds, so two runs of one tick count as the same tick.
+                    runs.lock().unwrap().push(tick.timestamp());
+                    Ok::<_, AppError>(())
+                })
+                .await;
+                assert!(outcome.is_ok());
+            })
+        })
+        .unwrap();
+        scheduler.add(job).await.unwrap();
+        scheduler.start().await.unwrap();
+        schedulers.push(scheduler);
+    }
+
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+    for scheduler in &mut schedulers {
+        scheduler.shutdown().await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    let runs = runs.lock().unwrap().clone();
+    let distinct: HashSet<_> = runs.iter().collect();
+    assert!(runs.len() >= 2, "ticks ran: {runs:?}");
+    assert_eq!(runs.len(), distinct.len(), "a tick ran twice: {runs:?}");
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn startup_run_catches_up_a_missed_tick() {
+    let db = setup().await;
+    let daily = parse_schedule("0 0 3 * * *").unwrap();
+    insert_session(&db.db, Utc::now() - TimeDelta::days(5)).await;
+
+    // Nothing recorded yet: the latest 03:00 tick was missed, so it runs now.
+    let first = purge_tick(&db.db, &daily).await.unwrap();
+    assert!(matches!(first, TickOutcome::Ran(1)));
+    // A restart (or a second replica starting) later the same day skips it.
+    insert_session(&db.db, Utc::now() - TimeDelta::days(5)).await;
+    let again = purge_tick(&db.db, &daily).await.unwrap();
+    assert!(matches!(again, TickOutcome::AlreadyRan));
+    assert_eq!(count_sessions(&db.db).await, 1);
+
+    // Down for two nights: the record is older than the latest tick, so it runs.
+    db.db
+        .execute_unprepared("UPDATE scheduled_runs SET last_tick = last_tick - interval '2 days'")
+        .await
+        .unwrap();
+    let caught_up = purge_tick(&db.db, &daily).await.unwrap();
+    assert!(matches!(caught_up, TickOutcome::Ran(1)));
+    db.teardown().await;
+}
+```
+
+service চালু করে টেস্ট চালান:
+
+```bash
+cd examples/recipes
+docker compose up -d --wait
+cargo test -p recipe-scheduled-tasks --all-features
+```
+
+## Production নোট \{#production-notes}
+
+- প্রতিটি replica scheduler চালায়। প্রতিটি job-কে একটি lock (একসাথে নয়) আর একটি claim করা tick (পুনরাবৃত্তি নয়) দিয়ে পাহারা দিন।
+- transaction-scoped advisory lock ব্যবহার করুন, বা প্রতিটি পথে স্পষ্ট unlock সহ একটি নিজস্ব connection; pool-এর connection-এ session lock কখনও নয়।
+- প্রতিটি job-কে নিজের lock key আর job name দিন, প্রতিটি replica-তে একই। advisory lock key database-এর সবকিছুর মধ্যে ভাগ করা।
+- cron expression লিখুন UTC-তে, ছয়টি field সহ (প্রথমে seconds)।
+- কাজটাকে আবার চালানো আর মাঝপথে কেটে দেওয়ার জন্য নিরাপদ রাখুন: batch, parameter হিসেবে `now`, নিজে নিজে পুষিয়ে নেওয়া।
+- tick বাদ পড়া গুরুত্বপূর্ণ হলে startup-এ সর্বশেষ tick একবার চালান।
+- প্রতিটি ফলাফল log করুন, আর `scheduled_runs.last_tick` পিছিয়ে পড়লে alert দিন।
+- প্রতিটি চলমান job-এর জন্য দুটি connection, সাথে app-এর যা লাগে, সেই হিসেবে pool-এর আকার ঠিক করুন।
+- ভারী বা অবশ্যই-সফল-হতে-হবে এমন কাজ background job-এ সরান; tick-কে সেগুলো enqueue করতে দিন।
+
+<Callout type="warning" title="pool-এর connection-এ session lock ফসকে যায়">
+একই connection-এ, panic সহ প্রতিটি পথে, মিলিয়ে `pg_advisory_unlock` ছাড়া `pg_try_advisory_lock` এমন একটি connection-এ lock রেখে দেয় যা pool-এ ফিরে যায়। তখন বাকি replica-রা সেই connection বন্ধ না হওয়া পর্যন্ত job বাদ দেয়, অথচ যে replica-র সেটি, সে তবু আবার নিতে পারে। `run_exclusive`-এর মতো transaction-এর ভেতরে `pg_try_advisory_xact_lock` ব্যবহার করুন।
+</Callout>
+
+<Callout type="note" title="বাদ পড়া tick হারিয়ে যায়">
+tokio-cron-scheduler কোনো ইতিহাস রাখে না। app বন্ধ থাকার সময় পড়া tick ফিরে আসার পর চালানো হয় না, আর কয়েকটি tick ধরে আটকে থাকা scheduler একবার চলে। এটা গুরুত্বপূর্ণ হলে startup-এ tick function ডাকুন আর claim-কে সিদ্ধান্ত নিতে দিন, যেমন উদাহরণ করে।
+</Callout>
+
+<Callout type="danger" title="retry-র ব্যবস্থা নয়">
+claim নেওয়া হয় কাজের আগে। যে tick-এর কাজ ব্যর্থ হয়, অন্য কোনো replica সেটি আবার চেষ্টা করে না। যে কাজ সফল হতেই হবে, tick থেকে তার জন্য একটি background job enqueue করুন।
+</Callout>
+
+## বিকল্প \{#alternatives}
+
+- **একটি `tokio::time::interval` loop**: cron syntax নেই, বাড়তি crate নেই; "প্রতি 5 মিনিটে"-র জন্য যথেষ্ট, আর replica চালালে একই lock ও claim লাগে।
+- **`apalis-cron`**: apalis backend হিসেবে একটি cron schedule, ফলে প্রতিটি tick একটি apalis worker আর তার middleware (retry, timeout) দিয়ে চলে; আগে থেকেই apalis চালালে আর প্রতিটি tick একটি job হোক চাইলে এটি বেছে নিন।
+- **Kubernetes `CronJob` (বা systemd timer, সাধারণ cron)**: platform schedule ধরে একটি one-shot binary চালু করে, একসাথে চলা ঠেকাতে `concurrencyPolicy: Forbid` সহ; scheduling-কে API process-এর বাইরে রাখতে এটি বেছে নিন।
+- **`pg_cron`**: একটি Postgres extension, যা database-এর ভেতরে schedule ধরে SQL চালায়; job শুধু SQL হলে, যেমন এই purge, আর আপনার Postgres host extension চালাতে দিলে এটি বেছে নিন।
+- **Leader election**: একটি replica একটি lease ধরে রাখে এবং প্রতিটি scheduled job চালায়; অনেক job থাকলে আর প্রতিটিকে আলাদা পাহারা না দিতে চাইলে এটি বেছে নিন।

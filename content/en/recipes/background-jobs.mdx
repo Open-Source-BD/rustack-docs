@@ -1249,4 +1249,4 @@ Starting `PostgresStorage::setup` and the SeaORM migrations from several process
 - **`underway`**: Postgres-backed jobs and workflows built on `sqlx`, with transactional enqueue; choose it if you want multi-step jobs with state between steps.
 - **apalis with Redis (`apalis-redis`)**: the same worker code over Redis; choose it for very high job rates when you can give up transactional enqueue.
 - **A cloud queue (SQS, Pub/Sub) with an outbox**: choose it when producers and consumers are separate services in different languages, or the queue must outlive the database.
-- **`tokio-cron-scheduler`**: for work that runs on a timetable, not in response to a request; see the scheduled tasks recipe, planned for this section.
+- **`tokio-cron-scheduler`**: for work that runs on a timetable, not in response to a request; see [Scheduled Tasks](/docs/recipes/scheduled-tasks).

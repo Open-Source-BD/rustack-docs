@@ -1249,4 +1249,4 @@ heartbeat check শুধু থেমে যাওয়া worker-এর job �
 - **`underway`**: `sqlx`-এর ওপর বানানো Postgres-ভিত্তিক job ও workflow, transactional enqueue সহ; ধাপগুলোর মাঝে state সহ বহু-ধাপের job চাইলে এটি বেছে নিন।
 - **Redis সহ apalis (`apalis-redis`)**: Redis-এর ওপর একই worker কোড; transactional enqueue ছেড়ে দিতে পারলে খুব বেশি job rate-এর জন্য এটি বেছে নিন।
 - **outbox সহ cloud queue (SQS, Pub/Sub)**: producer ও consumer যখন ভিন্ন ভাষার আলাদা service, বা queue-কে database-এর চেয়ে বেশি দিন টিকতে হবে, তখন এটি বেছে নিন।
-- **`tokio-cron-scheduler`**: request-এর জবাবে নয়, সময়সূচি ধরে চলা কাজের জন্য; scheduled tasks recipe দেখুন, যা এই section-এর জন্য পরিকল্পিত।
+- **`tokio-cron-scheduler`**: request-এর জবাবে নয়, সময়সূচি ধরে চলা কাজের জন্য; [শিডিউলড টাস্ক](/docs/recipes/scheduled-tasks) দেখুন।
