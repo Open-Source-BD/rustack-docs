@@ -9,7 +9,7 @@ prerequisites:
 
 ## কখন এটা দরকার \{#when-you-need-this}
 
-handler সহ একটি router আপনার ল্যাপটপে চলে। production-এ সেই router-এর সামনে আসে এমন ক্লায়েন্ট যে 2 GB আপলোড করে, এমন handler যা ধীর query-তে আটকে থাকে, এমন bug যা panic করে, অন্য ডোমেইনের ব্রাউজার অ্যাপ, আর এমন bug report যেখানে লেখা "দুপুরের দিকে ফেইল করেছিল"। এর কোনোটিই handler-এর লজিক নয়, অথচ প্রতিটি service-এ প্রতিটির একই উত্তর লাগে: একটি limit, একটি timeout, একটি JSON error, একটি allowlist, আর লগে খুঁজে পাওয়ার মতো একটি id। এই রেসিপি আপনাকে দেয় একটি `harden(router, &cfg)` function, যা এই সবকিছু যোগ করে, টেস্ট করা ক্রমে, ফলে প্রতিটি error এখনো JSON `{ "error": ... }` আকারে ফেরে।
+handler সহ একটি router আপনার ল্যাপটপে চলে। production-এ সেই router-এর সামনে আসে এমন ক্লায়েন্ট যে 2 GB আপলোড করে, এমন handler যা ধীর query-তে আটকে থাকে, এমন bug যা panic করে, অন্য ডোমেইনের ব্রাউজার অ্যাপ, আর এমন bug report যেখানে লেখা "দুপুরের দিকে ফেইল করেছিল"। এর কোনোটিই handler-এর লজিক নয়, অথচ প্রতিটি service-এ প্রতিটির একই উত্তর লাগে: একটি limit, একটি timeout, একটি JSON error, একটি allowlist, আর লগে খুঁজে পাওয়ার মতো একটি id। এই রেসিপি আপনাকে দেয় একটি `harden(router, &cfg)` function, যা এই সবকিছু যোগ করে, টেস্ট করা ক্রমে, ফলে প্রতিটি error, এমনকি অচেনা path বা ভুল method-ও, এখনো JSON `{ "error": ... }` আকারে ফেরে।
 
 যা লাগবে:
 
@@ -224,8 +224,8 @@ pub fn harden(router: Router, cfg: &HttpConfig) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             cfg.timeout,
         ))
-        // The timeout and body-limit layers answer with an empty or plain-text body;
-        // this gives their 408 and 413 the same JSON envelope as every other error.
+        // Axum's 404/405, the timeout's 408 and the body limit's 413 have an empty or
+        // plain-text body; this gives them the same JSON envelope as every other error.
         .layer(middleware::map_response(json_for_bare_errors))
         .layer(CatchPanicLayer::custom(panic_response))
         // CORS and security headers sit outside the layers that make errors, so
@@ -270,9 +270,9 @@ pub fn harden(router: Router, cfg: &HttpConfig) -> Router {
 </Step>
 <Step title="helper যোগ করুন">
 
-`cors` allowlist বানায়। `panic_response` panic log করে এবং তার কিছুই পাঠায় না। `json_for_bare_errors` একটি ছোট response mapper: timeout layer খালি body দিয়ে `408` দেয় আর limit layer plain text দিয়ে `413` দেয়, তাই JSON নয় এমন যেকোনো `408` বা `413` envelope-এ বদলে দেওয়া হয়। হাইলাইট করা লাইনগুলো ক্লায়েন্টের কাছ থেকে, বা অন্য origin-এর কাছ থেকে, তথ্য দূরে রাখে। mapper মূল response-এর status ও সব header (যেমন request id) রেখে দেয়, শুধু body বদলায়, আর body-র type আগে থেকেই `application/json` বা `application/problem+json`-এর মতো কোনো `+json` type হলে তা ছোঁয় না।
+`cors` allowlist বানায়। `panic_response` panic log করে এবং তার কিছুই পাঠায় না। `json_for_bare_errors` একটি ছোট response mapper: timeout layer খালি body দিয়ে `408` দেয়, limit layer plain text দিয়ে `413` দেয়, আর router নিজে অচেনা path-এ `404` ও ভুল method-এ `405` দেয়, দুটোই খালি body দিয়ে, তাই JSON নয় এমন যেকোনো `404`, `405`, `408` বা `413` envelope-এ বদলে দেওয়া হয়। হাইলাইট করা লাইনগুলো ক্লায়েন্টের কাছ থেকে, বা অন্য origin-এর কাছ থেকে, তথ্য দূরে রাখে। mapper মূল response-এর status ও সব header (যেমন request id, আর `405`-এর `allow` header) রেখে দেয়, শুধু body বদলায়, আর body-র type আগে থেকেই `application/json` বা `application/problem+json`-এর মতো কোনো `+json` type হলে তা ছোঁয় না।
 
-```rust title="src/lib.rs" {3,11,14,25-26,40-49}
+```rust title="src/lib.rs" {3,11,14,25-26,42-52}
 fn cors(cfg: &HttpConfig) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(cfg.cors_origins.clone()))
@@ -308,11 +308,14 @@ async fn json_for_bare_errors(res: Response) -> Response {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("application/json") || v.contains("+json"));
     let body = match res.status() {
+        StatusCode::NOT_FOUND if !is_json => json!({ "error": "resource not found" }),
+        StatusCode::METHOD_NOT_ALLOWED if !is_json => json!({ "error": "method not allowed" }),
         StatusCode::PAYLOAD_TOO_LARGE if !is_json => json!({ "error": "payload too large" }),
         StatusCode::REQUEST_TIMEOUT if !is_json => json!({ "error": "request timed out" }),
         _ => return res,
     };
-    // Keep the status and every header (such as x-request-id); replace only the body.
+    // Keep the status and every header (such as x-request-id and a 405's allow); replace
+    // only the body.
     let (mut parts, _) = res.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.remove(header::CONTENT_ENCODING);
@@ -378,7 +381,7 @@ request
   4  Security headers       x-content-type-options, x-frame-options, referrer-policy
   5  Cors                   answers preflights, adds Access-Control-* headers
   6  CatchPanic             turns a panic from anything below it into a JSON 500
-  7  json_for_bare_errors   rewrites a bare 408 or 413 into the JSON envelope
+  7  json_for_bare_errors   rewrites a bare 404/405/408/413 into the JSON envelope
   8  Timeout                answers 408 if the layers below take longer than the limit
   9  Compression            gzip or Brotli on the way out
  10  RequestBodyLimit       answers 413 for a body over the limit
@@ -393,7 +396,7 @@ response goes back up through 10, 9, 8 ... 1
 - **id সবচেয়ে বাইরে** (1 ও 2), তাই 3-এর span সেটি পড়তে পারে, এবং ভেতরের layer-এর বানানো `408`, `413` ও `500` সহ প্রতিটি response-এও header থাকে।
 - **security ও CORS header এর পরেই** (4 ও 5), error বানায় এমন প্রতিটি layer-এর বাইরে। `408`, panic-এর `500` এবং `Content-Length` যাচাই থেকে আসা `413` সবই এদের নিচে তৈরি হয়, তাই অন্য response-এর মতো এগুলোও `access-control-allow-origin` ও `nosniff` পায়, এবং তালিকাভুক্ত origin-এর ব্রাউজার পাতা দুর্বোধ্য CORS ব্যর্থতার বদলে JSON পড়তে পারে। একটি টেস্ট তিনটিই যাচাই করে।
 - **`Trace` আছে `CatchPanic`-এর বাইরে।** panic-টি তার নিচেই response-এ বদলে যায়, তাই `Trace` একটি `500` log করে, উধাও হয়ে যাওয়া request নয়।
-- **`json_for_bare_errors` আছে `Timeout` ও `RequestBodyLimit`-এর বাইরে**, কারণ তাদের বানানো খালি `408` ও `413` সে কেবল সেখান থেকেই দেখতে পায়।
+- **`json_for_bare_errors` আছে `Timeout` ও `RequestBodyLimit`-এর বাইরে**, কারণ তাদের বানানো খালি `408` ও `413` সে কেবল সেখান থেকেই দেখতে পায়। router-এর নিজের `404` ও `405`-ও সে দেখে, কারণ `Router::layer` fallback ও ভুল-method-এর উত্তরকেও মুড়ে দেয়।
 - **`Timeout` তার নিচের সবকিছু মুড়ে রাখে**, তাই ধীর handler ও ধীর layer একইভাবে কেটে দেওয়া হয়।
 - **preflight-ও security header পায়।** `Cors` handler না ডেকে নিজেই `OPTIONS`-এর উত্তর দেয়, আর header layer তার বাইরে, তাই preflight response-এও সেগুলো থাকে।
 
@@ -422,7 +425,7 @@ response goes back up through 10, 9, 8 ... 1
 
 ## টেস্ট করুন \{#test-it}
 
-প্রতিটি টেস্ট router বানায় 100 ms timeout ও 1 KiB body limit দিয়ে, ফলে কিছুই বেশিক্ষণ অপেক্ষা করে না এবং বড় body-ও ছোট। প্রতিটি টেস্ট নিজস্ব Postgres ডেটাবেস পায়, তাই টেস্টগুলো সমান্তরালে চলে। একটি টেস্ট যাচাই করে যে তালিকাভুক্ত origin থেকে আসা `413` (`Content-Length` সহ), `408` ও `500` সবই `access-control-allow-origin` ও `nosniff` পায়। 413 টেস্ট body দুবার পাঠায়: একবার `Content-Length` ছাড়া, যেখানে পড়ার সময় limit ধরা পড়ে, আরেকবার সঠিক `Content-Length` সহ, যেখানে layer কিছু পড়ার আগেই উত্তর দেয় এবং response mapper-কে তার plain text JSON-এ বদলাতে হয়।
+প্রতিটি টেস্ট router বানায় 100 ms timeout ও 1 KiB body limit দিয়ে, ফলে কিছুই বেশিক্ষণ অপেক্ষা করে না এবং বড় body-ও ছোট। প্রতিটি টেস্ট নিজস্ব Postgres ডেটাবেস পায়, তাই টেস্টগুলো সমান্তরালে চলে। একটি টেস্ট যাচাই করে যে তালিকাভুক্ত origin থেকে আসা `413` (`Content-Length` সহ), `408` ও `500` সবই `access-control-allow-origin` ও `nosniff` পায়। আরও দুটি টেস্ট যাচাই করে যে অচেনা path JSON `404` পায়, আর `/hello`-তে `POST` পায় JSON `405`, যাতে `allow` header থাকে। 413 টেস্ট body দুবার পাঠায়: একবার `Content-Length` ছাড়া, যেখানে পড়ার সময় limit ধরা পড়ে, আরেকবার সঠিক `Content-Length` সহ, যেখানে layer কিছু পড়ার আগেই উত্তর দেয় এবং response mapper-কে তার plain text JSON-এ বদলাতে হয়।
 
 ```rust title="tests/http_hardening.rs"
 use std::{io::Read, time::Duration};
@@ -577,6 +580,33 @@ async fn slow_handler_times_out_408() {
     let res = send(&app, get("/slow")).await;
     assert_eq!(res.status, 408);
     assert_eq!(res.json["error"], "request timed out");
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn unknown_path_is_404_json() {
+    let (app, db) = app().await;
+    let res = send(&app, get("/nope")).await;
+    assert_eq!(res.status, 404);
+    assert_eq!(header_str(&res, "content-type"), Some("application/json"));
+    assert_eq!(res.json, json!({ "error": "resource not found" }));
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn wrong_method_is_405_json_with_allow() {
+    let (app, db) = app().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/hello")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&app, req).await;
+    assert_eq!(res.status, 405);
+    assert_eq!(header_str(&res, "content-type"), Some("application/json"));
+    assert_eq!(res.json, json!({ "error": "method not allowed" }));
+    let allow = header_str(&res, "allow").expect("allow header kept");
+    assert!(allow.contains("GET"), "{allow}");
     db.teardown().await;
 }
 

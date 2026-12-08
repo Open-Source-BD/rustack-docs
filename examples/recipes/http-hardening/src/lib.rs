@@ -117,8 +117,8 @@ pub fn harden(router: Router, cfg: &HttpConfig) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             cfg.timeout,
         ))
-        // The timeout and body-limit layers answer with an empty or plain-text body;
-        // this gives their 408 and 413 the same JSON envelope as every other error.
+        // Axum's 404/405, the timeout's 408 and the body limit's 413 have an empty or
+        // plain-text body; this gives them the same JSON envelope as every other error.
         .layer(middleware::map_response(json_for_bare_errors))
         .layer(CatchPanicLayer::custom(panic_response))
         // CORS and security headers sit outside the layers that make errors, so
@@ -192,11 +192,14 @@ async fn json_for_bare_errors(res: Response) -> Response {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("application/json") || v.contains("+json"));
     let body = match res.status() {
+        StatusCode::NOT_FOUND if !is_json => json!({ "error": "resource not found" }),
+        StatusCode::METHOD_NOT_ALLOWED if !is_json => json!({ "error": "method not allowed" }),
         StatusCode::PAYLOAD_TOO_LARGE if !is_json => json!({ "error": "payload too large" }),
         StatusCode::REQUEST_TIMEOUT if !is_json => json!({ "error": "request timed out" }),
         _ => return res,
     };
-    // Keep the status and every header (such as x-request-id); replace only the body.
+    // Keep the status and every header (such as x-request-id and a 405's allow); replace
+    // only the body.
     let (mut parts, _) = res.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.remove(header::CONTENT_ENCODING);

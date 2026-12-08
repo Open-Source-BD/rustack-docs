@@ -9,7 +9,7 @@ prerequisites:
 
 ## When you need this \{#when-you-need-this}
 
-A router with handlers works on your laptop. In production the same router meets a client that uploads 2 GB, a handler that hangs on a slow query, a bug that panics, a browser app on another domain, and a bug report that says "it failed around lunchtime". None of that is handler logic, and each one needs the same answer in every service: a limit, a timeout, a JSON error, an allowlist, an id you can search for in the logs. This recipe gives you a `harden(router, &cfg)` function that adds them all, in an order that is tested, so every error still comes back in the JSON `{ "error": ... }` shape.
+A router with handlers works on your laptop. In production the same router meets a client that uploads 2 GB, a handler that hangs on a slow query, a bug that panics, a browser app on another domain, and a bug report that says "it failed around lunchtime". None of that is handler logic, and each one needs the same answer in every service: a limit, a timeout, a JSON error, an allowlist, an id you can search for in the logs. This recipe gives you a `harden(router, &cfg)` function that adds them all, in an order that is tested, so every error, down to an unknown path or a wrong method, still comes back in the JSON `{ "error": ... }` shape.
 
 You'll need:
 
@@ -224,8 +224,8 @@ pub fn harden(router: Router, cfg: &HttpConfig) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             cfg.timeout,
         ))
-        // The timeout and body-limit layers answer with an empty or plain-text body;
-        // this gives their 408 and 413 the same JSON envelope as every other error.
+        // Axum's 404/405, the timeout's 408 and the body limit's 413 have an empty or
+        // plain-text body; this gives them the same JSON envelope as every other error.
         .layer(middleware::map_response(json_for_bare_errors))
         .layer(CatchPanicLayer::custom(panic_response))
         // CORS and security headers sit outside the layers that make errors, so
@@ -270,9 +270,9 @@ Every line in this function is hardening, so none is highlighted. The next step 
 </Step>
 <Step title="Add the helpers">
 
-`cors` builds the allowlist. `panic_response` logs the panic and sends none of it. `json_for_bare_errors` is a small response mapper: the timeout layer answers `408` with an empty body and the limit layer answers `413` with plain text, so any `408` or `413` that is not already JSON is rewritten into the envelope. The highlighted lines are the ones that keep detail away from the client or away from other origins. The mapper keeps the status and every header of the original response (the request id, for one), swaps only the body, and leaves a body alone when its type is already `application/json` or any `+json` type such as `application/problem+json`.
+`cors` builds the allowlist. `panic_response` logs the panic and sends none of it. `json_for_bare_errors` is a small response mapper: the timeout layer answers `408` with an empty body, the limit layer answers `413` with plain text, and the router itself answers an unknown path with `404` and a wrong method with `405`, both with empty bodies, so any `404`, `405`, `408` or `413` that is not already JSON is rewritten into the envelope. The highlighted lines are the ones that keep detail away from the client or away from other origins. The mapper keeps the status and every header of the original response (the request id, for one, and the `allow` header of a `405`), swaps only the body, and leaves a body alone when its type is already `application/json` or any `+json` type such as `application/problem+json`.
 
-```rust title="src/lib.rs" {3,11,14,25-26,40-49}
+```rust title="src/lib.rs" {3,11,14,25-26,42-52}
 fn cors(cfg: &HttpConfig) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(cfg.cors_origins.clone()))
@@ -308,11 +308,14 @@ async fn json_for_bare_errors(res: Response) -> Response {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("application/json") || v.contains("+json"));
     let body = match res.status() {
+        StatusCode::NOT_FOUND if !is_json => json!({ "error": "resource not found" }),
+        StatusCode::METHOD_NOT_ALLOWED if !is_json => json!({ "error": "method not allowed" }),
         StatusCode::PAYLOAD_TOO_LARGE if !is_json => json!({ "error": "payload too large" }),
         StatusCode::REQUEST_TIMEOUT if !is_json => json!({ "error": "request timed out" }),
         _ => return res,
     };
-    // Keep the status and every header (such as x-request-id); replace only the body.
+    // Keep the status and every header (such as x-request-id and a 405's allow); replace
+    // only the body.
     let (mut parts, _) = res.into_parts();
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.remove(header::CONTENT_ENCODING);
@@ -378,7 +381,7 @@ request
   4  Security headers       x-content-type-options, x-frame-options, referrer-policy
   5  Cors                   answers preflights, adds Access-Control-* headers
   6  CatchPanic             turns a panic from anything below it into a JSON 500
-  7  json_for_bare_errors   rewrites a bare 408 or 413 into the JSON envelope
+  7  json_for_bare_errors   rewrites a bare 404/405/408/413 into the JSON envelope
   8  Timeout                answers 408 if the layers below take longer than the limit
   9  Compression            gzip or Brotli on the way out
  10  RequestBodyLimit       answers 413 for a body over the limit
@@ -393,7 +396,7 @@ What the order buys:
 - **The id is outermost** (1 and 2), so the span in 3 can read it and every response, including the `408`, `413` and `500` made by inner layers, still carries the header.
 - **The security and CORS headers come next** (4 and 5), outside every layer that can make an error. A `408`, a panic `500` and a `413` from the `Content-Length` check are all produced below them, so they carry `access-control-allow-origin` and `nosniff` like any other response, and a browser page on a listed origin can read the JSON instead of seeing an opaque CORS failure. A test checks all three.
 - **`Trace` is outside `CatchPanic`.** The panic is turned into a response below it, so `Trace` logs a `500` instead of a request that vanished.
-- **`json_for_bare_errors` is outside `Timeout` and `RequestBodyLimit`**, which is the only place it can see the bare `408` and `413` they produce.
+- **`json_for_bare_errors` is outside `Timeout` and `RequestBodyLimit`**, which is the only place it can see the bare `408` and `413` they produce. It sees the router's own `404` and `405` too, because `Router::layer` also wraps the fallback and the wrong-method answer.
 - **`Timeout` wraps everything below it**, so a slow handler and a slow layer are cut off the same way.
 - **A preflight gets the security headers too.** `Cors` answers `OPTIONS` itself without calling the handler, and the headers layer is outside it, so the preflight response carries them.
 
@@ -422,7 +425,7 @@ The client got the same id in the `x-request-id` response header, so "it failed"
 
 ## Test it \{#test-it}
 
-Each test builds the router with a 100 ms timeout and a 1 KiB body limit, so nothing waits long and the oversized body is small. Each gets its own Postgres database, so the tests run in parallel. One test checks that a `413` (with `Content-Length`), a `408` and a `500` from a listed origin all carry `access-control-allow-origin` and `nosniff`. The 413 test sends the body twice: once without `Content-Length`, where the limit trips while reading, and once with an honest one, where the layer answers before reading anything and the response mapper has to turn its plain text into JSON.
+Each test builds the router with a 100 ms timeout and a 1 KiB body limit, so nothing waits long and the oversized body is small. Each gets its own Postgres database, so the tests run in parallel. One test checks that a `413` (with `Content-Length`), a `408` and a `500` from a listed origin all carry `access-control-allow-origin` and `nosniff`. Two more check that an unknown path gets a JSON `404` and a `POST` to `/hello` a JSON `405` that keeps its `allow` header. The 413 test sends the body twice: once without `Content-Length`, where the limit trips while reading, and once with an honest one, where the layer answers before reading anything and the response mapper has to turn its plain text into JSON.
 
 ```rust title="tests/http_hardening.rs"
 use std::{io::Read, time::Duration};
@@ -577,6 +580,33 @@ async fn slow_handler_times_out_408() {
     let res = send(&app, get("/slow")).await;
     assert_eq!(res.status, 408);
     assert_eq!(res.json["error"], "request timed out");
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn unknown_path_is_404_json() {
+    let (app, db) = app().await;
+    let res = send(&app, get("/nope")).await;
+    assert_eq!(res.status, 404);
+    assert_eq!(header_str(&res, "content-type"), Some("application/json"));
+    assert_eq!(res.json, json!({ "error": "resource not found" }));
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn wrong_method_is_405_json_with_allow() {
+    let (app, db) = app().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/hello")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&app, req).await;
+    assert_eq!(res.status, 405);
+    assert_eq!(header_str(&res, "content-type"), Some("application/json"));
+    assert_eq!(res.json, json!({ "error": "method not allowed" }));
+    let allow = header_str(&res, "allow").expect("allow header kept");
+    assert!(allow.contains("GET"), "{allow}");
     db.teardown().await;
 }
 

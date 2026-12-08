@@ -154,6 +154,33 @@ async fn slow_handler_times_out_408() {
 }
 
 #[tokio::test]
+async fn unknown_path_is_404_json() {
+    let (app, db) = app().await;
+    let res = send(&app, get("/nope")).await;
+    assert_eq!(res.status, 404);
+    assert_eq!(header_str(&res, "content-type"), Some("application/json"));
+    assert_eq!(res.json, json!({ "error": "resource not found" }));
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn wrong_method_is_405_json_with_allow() {
+    let (app, db) = app().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/hello")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&app, req).await;
+    assert_eq!(res.status, 405);
+    assert_eq!(header_str(&res, "content-type"), Some("application/json"));
+    assert_eq!(res.json, json!({ "error": "method not allowed" }));
+    let allow = header_str(&res, "allow").expect("allow header kept");
+    assert!(allow.contains("GET"), "{allow}");
+    db.teardown().await;
+}
+
+#[tokio::test]
 async fn panic_becomes_json_500() {
     let (app, db) = app().await;
     let res = send(&app, get("/boom")).await;
