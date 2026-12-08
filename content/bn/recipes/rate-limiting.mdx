@@ -1,0 +1,1061 @@
+---
+title: রেট লিমিটিং
+description: tower_governor দিয়ে Axum 0.8 app-এ login-এর চেষ্টা ক্লায়েন্টের IP প্রতি আর API call সাইন-ইন করা user প্রতি সীমিত করুন, proxy-র পেছন থেকে ক্লায়েন্টের IP নিরাপদে পড়ুন, JSON error envelope ও Retry-After header সহ 429 ফেরত দিন, আর limiter-এর memory নিয়ন্ত্রণে রাখুন।
+level: intermediate
+prerequisites:
+  - শেয়ার্ড স্টেট
+  - এরর হ্যান্ডলিং
+  - ৩. অথেনটিকেশন
+---
+
+## কখন এটা দরকার \{#when-you-need-this}
+
+কোনো limit না থাকলে যে কেউ আপনার login route-এ মিনিটে দশ হাজার password চেষ্টা করতে পারে, আর retry loop-এ আটকে থাকা একটি buggy ক্লায়েন্ট পুরো database pool খেয়ে ফেলতে পারে, যা বাকি সব user-এর দরকার। একটি rate limiter ক্লায়েন্ট তার ভাগ শেষ করে ফেললে `429 Too Many Requests` উত্তর দেয়, আপনার handler চলার আগেই। কঠিন অংশ গোনা নয়, বরং "একজন ক্লায়েন্ট" কে তা ঠিক করা: proxy-র পেছনে IP address ভুল পড়লে হয় সব user একটি limit ভাগ করে (আপনি সবাইকে আটকে দেন), নয়তো প্রতিটি request নিজেকে নতুন address দাবি করে (limit কিছুই করে না)। এই রেসিপি [tower_governor](https://docs.rs/tower_governor) ব্যবহার করে: `POST /login`-এ IP প্রতি কঠোর limit, API-তে user প্রতি limit, আর এমন একটি key extractor যা `X-Forwarded-For` বিশ্বাস করে শুধু তখন, যখন সেটি আপনার নিজের proxy পাঠিয়েছে।
+
+যা লাগবে:
+
+- `DatabaseConnection` ধরে রাখে এমন একটি `AppState` ([শেয়ার্ড স্টেট](/docs/axum/state))
+- JSON error envelope ([এরর হ্যান্ডলিং](/docs/axum/error-handling))। `AppError` ও `AppJson` extractor আসে শেয়ার্ড `recipes-core` crate থেকে; দুটোই দেখানো আছে [রিকোয়েস্ট ভ্যালিডেশন](/docs/recipes/validation)-এ
+- JWT আর core-এর `AuthUser` extractor। token কীভাবে issue হয় তা দেখায় [৩. অথেনটিকেশন](/docs/tutorial/auth), আর `AuthUser` দেখায় [অথরাইজেশন](/docs/recipes/authorization)
+- [HTTP হার্ডেনিং](/docs/recipes/http-hardening)-এর hardening layer-গুলো। সেগুলোর মধ্যে limiter কোথায় বসবে, এই পাতা তা বলে
+
+## কী বানাবেন \{#what-youll-build}
+
+`POST /login` ক্লায়েন্টের IP প্রতি একসাথে 5টি চেষ্টা দেয়, তারপর প্রতি 12 সেকেন্ডে আরও একটি। `GET /api/me` প্রতিটি সাইন-ইন করা user-কে একসাথে 20টি request দেয়, তারপর সেকেন্ডে 10টি; বৈধ token ছাড়া request-গুলো তাদের IP-র ভাগ থেকে নেয়। limit পেরোলে উত্তর হয় অন্য সব error-এর মতো একই JSON envelope, সাথে পূর্ণ সেকেন্ডে একটি `retry-after` header:
+
+```bash
+for i in 1 2 3 4 5 6; do
+  curl -si localhost:3000/login -H 'content-type: application/json' \
+    -d '{"email":"a@example.com","password":"wrong"}' | head -1
+done
+```
+
+```text
+HTTP/1.1 401 Unauthorized
+HTTP/1.1 401 Unauthorized
+HTTP/1.1 401 Unauthorized
+HTTP/1.1 401 Unauthorized
+HTTP/1.1 401 Unauthorized
+HTTP/1.1 429 Too Many Requests
+```
+
+ষষ্ঠ response পুরোটা:
+
+```text
+HTTP/1.1 429 Too Many Requests
+content-type: application/json
+retry-after: 12
+content-length: 29
+
+{"error":"too many requests"}
+```
+
+এই রেসিপির login handler একটি বিকল্প, যা প্রতিটি password প্রত্যাখ্যান করে; limiter আপনার আসল handler-এর সামনে বসান।
+
+## Crate যোগ করুন \{#add-the-crates}
+
+```toml title="Cargo.toml"
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+tokio = { version = "1", features = ["full"] }
+tower_governor = { version = "0.8", default-features = false, features = ["axum"] }
+governor = "0.10"
+ipnet = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+anyhow = "1"
+```
+
+`tower_governor` হলো Tower layer; `governor` তার নিচের rate-limiting library, আর আপনার নিজের কোডে এর একটি type (`NoOpMiddleware`) লিখতে হয়, তাই এটিও সরাসরি dependency। tower_governor-এর default feature gRPC-র জন্য `tonic`-ও চালু করে; `default-features = false, features = ["axum"]` সেটি বাদ দেয়। `ipnet` trusted proxy-র তালিকার জন্য `10.0.0.0/8`-এর মতো CIDR range দেয়। `AppState`, `AppError`, `AppJson`, `AuthUser` ও `auth::validate` আসে `examples/recipes/core`-এর `recipes-core` থেকে।
+
+## ধাপগুলো \{#steps}
+
+<Steps>
+<Step title="limit-গুলো বর্ণনা করুন">
+
+tower_governor একটি token bucket চালায় (governor-এর GCRA, যা একইভাবে আচরণ করে): প্রতিটি key একসাথে `burst`টি request পায়, আর প্রতি `every` পরপর একটি request ফিরে আসে। প্রত্যাখ্যাত request কিছু খরচ করে না, তাই endpoint-এ বারবার আঘাত করলে অপেক্ষা লম্বা হয় না। `Rate` এই দুটি সংখ্যা রাখে, আর `RateLimitConfig` প্রতিটি policy-র জন্য একটি `Rate`, সাথে আপনি যে proxy-গুলো বিশ্বাস করেন। হাইলাইট করা লাইনগুলো proxy-র তালিকা: `TRUSTED_PROXIES` address বা CIDR range নেয়, শুধু address মানে ঠিক সেই address, আর অন্য কিছু হলে startup-এ ব্যর্থ হয়। সেট না থাকলে কারও `X-Forwarded-For` বিশ্বাস করা হয় না, যা নিরাপদ default।
+
+```rust title="src/config.rs" {21-22,43-66}
+//! How fast each limiter refills, and which proxies may tell us the client's address.
+
+use std::time::Duration;
+
+use anyhow::Context;
+use ipnet::IpNet;
+
+/// A token bucket: `burst` requests at once, then one more every `every`.
+#[derive(Clone, Copy, Debug)]
+pub struct Rate {
+    pub every: Duration,
+    pub burst: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct RateLimitConfig {
+    /// `POST /login`, per client IP.
+    pub login: Rate,
+    /// `/api/*`, per user (or per IP without a valid token).
+    pub api: Rate,
+    /// Proxies whose `X-Forwarded-For` we believe. Empty: trust nobody.
+    pub trusted_proxies: Vec<IpNet>,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            // 5 attempts at once, then 1 every 12 s: at most 5 + 300 guesses an hour.
+            login: Rate {
+                every: Duration::from_secs(12),
+                burst: 5,
+            },
+            // 20 at once, then 10 per second.
+            api: Rate {
+                every: Duration::from_millis(100),
+                burst: 20,
+            },
+            trusted_proxies: Vec::new(),
+        }
+    }
+}
+
+impl RateLimitConfig {
+    /// `TRUSTED_PROXIES` is a comma-separated list of addresses or CIDR ranges,
+    /// e.g. `10.0.0.5, 10.1.0.0/16`. Unset or empty: no proxy is trusted.
+    pub fn from_env() -> anyhow::Result<Self> {
+        let mut cfg = Self::default();
+        if let Ok(list) = std::env::var("TRUSTED_PROXIES") {
+            cfg.trusted_proxies = parse_proxies(&list)?;
+        }
+        Ok(cfg)
+    }
+}
+
+pub fn parse_proxies(raw: &str) -> anyhow::Result<Vec<IpNet>> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            // A bare address is a range of one: `/32` (IPv4) or `/128` (IPv6).
+            s.parse::<IpNet>()
+                .or_else(|_| s.parse::<std::net::IpAddr>().map(IpNet::from))
+                .with_context(|| format!("TRUSTED_PROXIES: {s:?} is not an IP or CIDR range"))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxies_accept_addresses_and_ranges() {
+        let got = parse_proxies(" 10.0.0.5, 10.1.0.0/16 ,, ::1 ").unwrap();
+        let want: Vec<IpNet> = ["10.0.0.5/32", "10.1.0.0/16", "::1/128"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(got, want);
+        assert!(parse_proxies("10.0.0.0/33").is_err());
+        assert!(parse_proxies("proxy.internal").is_err());
+        assert!(parse_proxies("").unwrap().is_empty());
+    }
+}
+```
+
+</Step>
+<Step title="ক্লায়েন্ট কে, তা ঠিক করুন">
+
+একটি key extractor একটি request-কে সেই key-তে পরিণত করে, যার bucket থেকে request-টি নেয়। tower_governor-এর trait-এ একটিই method, `extract`, আর সেটি synchronous, তাই এটি header ও extension পড়তে পারে কিন্তু database query-র জন্য await করতে পারে না। তাতে সমস্যা নেই: এখানকার দুটি extractor-ই শুধু request পড়ে।
+
+`TrustedProxyIpKey` সেই address ফেরায় যেখান থেকে TCP connection এসেছে (axum-এর `ConnectInfo`), যদি না সেই address আপনার কোনো proxy হয়। শুধু তখনই এটি `X-Forwarded-For` পড়ে, ডান দিক থেকে হেঁটে আর আপনার নিজের proxy-গুলো বাদ দিয়ে; প্রথম যে address আপনার নয়, সেটিই ক্লায়েন্ট। header পড়ার অন্য প্রতিটি উপায় কেন এড়িয়ে যাওয়া যায়, তা [Production-ready করুন](#production-ready) ব্যাখ্যা করে। হাইলাইট করা লাইনগুলো রক্ষণাত্মক কিনারা: dual-stack socket-এ একটি IPv4 ক্লায়েন্ট `::ffff:a.b.c.d` হিসেবে দেখা দেয় এবং আবার সাধারণ IPv4-এ ফেরানো হয়, আর যে header লাইন সাধারণ text নয় বা যে hop IP address হিসেবে parse হয় না, তাতে key হয় proxy নিজেই, অনুমান নয়।
+
+`UserOrIpKey` প্রতিটি সাইন-ইন করা user-কে নিজের bucket দেয়। এটি core-এর `auth::validate` দিয়ে bearer token-এর signature ও মেয়াদ যাচাই করে (database ছাড়া), আর token ছাড়া বা অবৈধ token-সহ request IP-র bucket-এ ফিরে যায়। key পড়ে শুধু এই file; handler-এর `AuthUser` extractor নিজে আবার token যাচাই করে।
+
+```rust title="src/keys.rs" {31-32,44-46,48-51}
+//! Who is a request from? The answer is the bucket it draws from.
+
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
+
+use axum::{
+    extract::ConnectInfo,
+    http::{Request, header::AUTHORIZATION},
+};
+use ipnet::IpNet;
+use recipes_core::auth;
+use tower_governor::{GovernorError, key_extractor::KeyExtractor};
+
+/// The client's IP address. It is the TCP peer, unless the peer is one of our own
+/// proxies: then it is the right-most `X-Forwarded-For` entry that is not a proxy.
+#[derive(Clone, Debug, Default)]
+pub struct TrustedProxyIpKey {
+    pub trusted: Vec<IpNet>,
+}
+
+impl TrustedProxyIpKey {
+    fn is_trusted(&self, ip: IpAddr) -> bool {
+        self.trusted.iter().any(|net| net.contains(&ip))
+    }
+
+    pub fn client_ip<T>(&self, req: &Request<T>) -> Option<IpAddr> {
+        // Set by `into_make_service_with_connect_info::<SocketAddr>()`.
+        let ConnectInfo(peer) = req.extensions().get::<ConnectInfo<SocketAddr>>()?;
+        // A dual-stack socket reports IPv4 clients as `::ffff:a.b.c.d`.
+        let peer = peer.ip().to_canonical();
+        if !self.is_trusted(peer) {
+            // Anyone can send `X-Forwarded-For`; only our proxies' copy means anything.
+            return Some(peer);
+        }
+        // Each proxy appends the address it received the request from, so the list
+        // reads client, proxy 1, proxy 2, ... and only the right end is ours. Walk
+        // from the right past our own proxies; the first other address is the client.
+        // Everything left of it was written by the client and is never read.
+        let mut client = peer;
+        let header_lines = req.headers().get_all("x-forwarded-for").iter().rev();
+        for line in header_lines {
+            let Ok(line) = line.to_str() else {
+                return Some(peer);
+            };
+            for entry in line.rsplit(',') {
+                let Ok(ip) = entry.trim().parse::<IpAddr>() else {
+                    // A hop we cannot read: do not guess, use the proxy itself.
+                    return Some(peer);
+                };
+                client = ip.to_canonical();
+                if !self.is_trusted(client) {
+                    return Some(client);
+                }
+            }
+        }
+        // No header, or every hop is ours: the left-most hop we read.
+        Some(client)
+    }
+}
+
+impl KeyExtractor for TrustedProxyIpKey {
+    type Key = IpAddr;
+
+    fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, GovernorError> {
+        self.client_ip(req).ok_or(GovernorError::UnableToExtractKey)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RateKey {
+    User(i32),
+    Ip(IpAddr),
+}
+
+/// One bucket per signed-in user, so people behind one office NAT do not share a
+/// limit; requests without a valid token share their IP's bucket.
+#[derive(Clone)]
+pub struct UserOrIpKey {
+    jwt_secret: Arc<str>,
+    ip: TrustedProxyIpKey,
+}
+
+impl UserOrIpKey {
+    pub fn new(jwt_secret: &str, ip: TrustedProxyIpKey) -> Self {
+        Self {
+            jwt_secret: jwt_secret.into(),
+            ip,
+        }
+    }
+}
+
+impl KeyExtractor for UserOrIpKey {
+    type Key = RateKey;
+
+    fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, GovernorError> {
+        let token = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        // Signature and expiry check only, no database: this runs on every request.
+        if let Some(claims) = token.and_then(|t| auth::validate(t, &self.jwt_secret)) {
+            return Ok(RateKey::User(claims.sub));
+        }
+        self.ip.extract(req).map(RateKey::Ip)
+    }
+}
+```
+
+এটি core-এর `auth.rs` থেকে `validate` (একটি অংশ; `AuthUser`, যা এটিকে ডাকে, দেখায় [অথরাইজেশন](/docs/recipes/authorization)):
+
+```rust title="core/src/auth.rs"
+pub fn validate(token: &str, secret: &str) -> Option<Claims> {
+    let key = DecodingKey::from_secret(secret.as_bytes()).ok()?;
+    // Zero leeway: expiry is deterministic, since the same process issues and validates.
+    let validation = Validation {
+        leeway: 0,
+        ..Validation::default()
+    };
+    decode::<Claims>(token, &key, &validation)
+        .ok()
+        .map(|data| data.claims)
+}
+```
+
+</Step>
+<Step title="JSON 429 সহ layer বানান">
+
+`build` একটি key extractor আর একটি `Rate` থেকে একটি `RateLimit` বানায়: route-এ বসানোর layer, আর cleanup-এর জন্য একই bucket-গুলোর একটি handle। `GovernorConfigBuilder`-এর নামগুলো খেয়াল করুন: `period(d)` হলো একটি request ফিরে আসার সময়, আর `per_second(n)` সেই একই period `n` সেকেন্ডে সেট করে, তাই `per_second(12)` মানে প্রতি 12 সেকেন্ডে একটি request, সেকেন্ডে 12টি নয়। burst বা period শূন্য হলে `finish()` `None` ফেরায়, যা এখানে startup error হয়ে যায়।
+
+default-ভাবে tower_governor `429`-এর উত্তর দেয় plain-text body (`Too Many Requests! Wait for 11s`) আর `x-ratelimit-after` ও `retry-after` header দিয়ে, আর key extractor কিছু না পেলে `Unable To Extract Key!` দিয়ে `500`। `error_response` দুটোকেই `AppError`-এর JSON envelope দিয়ে বদলায়। হাইলাইট করা লাইনগুলো hardening:
+
+- **`retry-after` ওপরের দিকে round করা হয়।** tower_governor অপেক্ষার সময় হিসাব করে নিচের দিকে round করা পূর্ণ সেকেন্ডে, তাই 0.4 s অপেক্ষা আসে `0` হয়ে আর 11.9 s আসে `11` হয়ে, আর header মেনে চলা ক্লায়েন্ট খুব আগে ফিরে আবার প্রত্যাখ্যাত হয়। এক সেকেন্ড যোগ করলে header কখনো খুব আগের সময় বলে না।
+- **peer address না থাকলে log করা একটি `500`**, নীরবে ছেড়ে দেওয়া নয়। এটি শুধু তখনই ঘটে, যখন server connect info ছাড়া চালু হয়েছে (শেষ ধাপ)।
+- **`spawn_cleanup`** অলস bucket সরায়; কেন এটি দরকার তা [Production-ready করুন](#production-ready) ব্যাখ্যা করে।
+
+```rust title="src/limiter.rs" {51-53,58-64,71-92}
+//! A tower_governor layer that answers with the JSON envelope, plus key cleanup.
+
+use std::{hash::Hash, sync::Arc, time::Duration};
+
+use anyhow::Context;
+use axum::{
+    body::Body,
+    http::{HeaderValue, Response, header::RETRY_AFTER},
+    response::IntoResponse,
+};
+use governor::middleware::NoOpMiddleware;
+use recipes_core::AppError;
+use tokio::task::JoinHandle;
+use tower_governor::{
+    GovernorError, GovernorLayer,
+    governor::{GovernorConfigBuilder, SharedRateLimiter},
+    key_extractor::KeyExtractor,
+};
+
+use crate::config::Rate;
+
+/// The buckets, one per key, held in memory by this process.
+pub type Limiter<Key> = SharedRateLimiter<Key, NoOpMiddleware>;
+
+pub struct RateLimit<K: KeyExtractor> {
+    /// Put this on a route: `.route("/login", post(login).layer(rate_limit.layer))`.
+    pub layer: GovernorLayer<K, NoOpMiddleware, Body>,
+    /// The same buckets, for `spawn_cleanup`.
+    pub limiter: Limiter<K::Key>,
+}
+
+pub fn build<K: KeyExtractor>(key: K, rate: Rate) -> anyhow::Result<RateLimit<K>> {
+    // `period` is the time to refill one request. (tower_governor's `per_second(n)`
+    // sets the same thing, to n seconds: it is not "n per second".)
+    let config = GovernorConfigBuilder::default()
+        .period(rate.every)
+        .burst_size(rate.burst)
+        .key_extractor(key)
+        .finish()
+        .context("rate limit: burst and period must both be above zero")?;
+    let limiter = config.limiter().clone();
+    let layer = GovernorLayer::new(Arc::new(config)).error_handler(error_response);
+    Ok(RateLimit { layer, limiter })
+}
+
+/// tower_governor answers in plain text; give clients the JSON envelope instead.
+fn error_response(err: GovernorError) -> Response<Body> {
+    match err {
+        GovernorError::TooManyRequests { wait_time, .. } => {
+            let mut res = AppError::TooManyRequests.into_response();
+            // `wait_time` is whole seconds rounded down, so 0.4 s arrives as 0. Add one,
+            // so the header never tells a client to come back too early.
+            let secs = wait_time.saturating_add(1);
+            res.headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(secs));
+            res
+        }
+        GovernorError::UnableToExtractKey => {
+            // No peer address: the server was not started with connect info.
+            AppError::Internal(anyhow::anyhow!(
+                "rate limit: no client address; serve with into_make_service_with_connect_info"
+            ))
+            .into_response()
+        }
+        GovernorError::Other { code, msg, .. } => {
+            AppError::Internal(anyhow::anyhow!("rate limit: {code} {msg:?}")).into_response()
+        }
+    }
+}
+
+/// Every key that ever sent a request has a bucket, and buckets are never removed on
+/// their own. Every `every`, drop the ones that have refilled completely: removing
+/// one changes nothing for that client. The task ends when the limiter is dropped.
+pub fn spawn_cleanup<Key>(limiter: &Limiter<Key>, every: Duration) -> JoinHandle<()>
+where
+    Key: Hash + Eq + Clone + Send + Sync + 'static,
+{
+    let limiter = Arc::downgrade(limiter);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let Some(limiter) = limiter.upgrade() else {
+                return;
+            };
+            limiter.retain_recent();
+            limiter.shrink_to_fit();
+            tracing::debug!(keys = limiter.len(), "rate limit buckets after cleanup");
+        }
+    })
+}
+```
+
+</Step>
+<Step title="route-এ limiter বসান">
+
+`Limiters` দুটি policy একবার বানায়। প্রতিটি `RateLimit` নিজের bucket-এর মালিক: `limiters.login.layer` clone করলে সেগুলো ভাগ হয়, কিন্তু একই route-এর জন্য আবার `limiter::build` ডাকলে দ্বিতীয়, আলাদা একটি গণনা শুরু হয়। `MethodRouter::layer` শুধু সেই route-কে মোড়ে, আর route-এর `405` উত্তরকেও মোড়ে, তাই একটি `GET /login`-ও একটি login চেষ্টা খরচ করে। limiter handler-এর আগে চলে, তাই প্রত্যাখ্যাত request-এর `AppJson` body কখনো পড়া হয় না আর `AuthUser` কখনো চলে না।
+
+```rust title="src/lib.rs"
+//! Rate limiting with tower_governor: a strict per-IP limit on login, a per-user limit
+//! on the API, client IPs taken safely from behind a proxy, and JSON 429 responses.
+
+pub mod config;
+pub mod keys;
+pub mod limiter;
+
+use std::{net::IpAddr, time::Duration};
+
+use axum::{
+    Router,
+    extract::FromRef,
+    routing::{get, post},
+};
+use recipes_core::{AppError, AppJson, AppState, AuthUser};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub use config::{Rate, RateLimitConfig};
+pub use keys::{RateKey, TrustedProxyIpKey, UserOrIpKey};
+pub use limiter::{Limiter, RateLimit};
+
+#[derive(Clone)]
+pub struct RateLimitState {
+    pub app: AppState,
+}
+
+impl FromRef<RateLimitState> for AppState {
+    fn from_ref(state: &RateLimitState) -> AppState {
+        state.app.clone()
+    }
+}
+
+/// One limiter per policy. Build it once at startup: each `RateLimit` owns its buckets,
+/// and a second one built for the same route would count separately.
+pub struct Limiters {
+    pub login: RateLimit<TrustedProxyIpKey>,
+    pub api: RateLimit<UserOrIpKey>,
+}
+
+impl Limiters {
+    pub fn new(cfg: &RateLimitConfig, jwt_secret: &str) -> anyhow::Result<Self> {
+        let ip = TrustedProxyIpKey {
+            trusted: cfg.trusted_proxies.clone(),
+        };
+        Ok(Self {
+            login: limiter::build(ip.clone(), cfg.login)?,
+            api: limiter::build(UserOrIpKey::new(jwt_secret, ip), cfg.api)?,
+        })
+    }
+
+    pub fn spawn_cleanup(&self, every: Duration) {
+        limiter::spawn_cleanup::<IpAddr>(&self.login.limiter, every);
+        limiter::spawn_cleanup::<RateKey>(&self.api.limiter, every);
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LoginRequest {
+    pub email: String,
+    pub password: String,
+}
+
+/// Stands in for your real login handler, which checks the password; here every
+/// attempt fails, because the limiter in front of the handler is the point.
+async fn login(AppJson(_body): AppJson<LoginRequest>) -> Result<AppJson<Value>, AppError> {
+    Err(AppError::Unauthorized)
+}
+
+async fn me(user: AuthUser) -> Result<AppJson<Value>, AppError> {
+    Ok(AppJson(json!({ "id": user.id })))
+}
+
+pub fn router(state: RateLimitState, limiters: &Limiters) -> Router {
+    Router::new()
+        .route("/login", post(login).layer(limiters.login.layer.clone()))
+        .route("/api/me", get(me).layer(limiters.api.layer.clone()))
+        .with_state(state)
+}
+```
+
+</Step>
+<Step title="connect info সহ serve করুন">
+
+`axum::serve(listener, app)` peer address রাখে না। `into_make_service_with_connect_info::<SocketAddr>()` রাখে: এটি প্রতিটি request-এ একটি `ConnectInfo<SocketAddr>` বসায়, যা key extractor পড়ে। এটি ছাড়া প্রতিটি request `500` পায় (আর কেন, তা বলা একটি log লাইন)। উদাহরণটি মিনিটে একবার cleanup task-ও চালু করে।
+
+```rust title="examples/serve.rs" {14,23-24}
+//! `cargo run -p recipe-rate-limiting --example serve`
+use std::{net::SocketAddr, time::Duration};
+
+use recipe_rate_limiting::{Limiters, RateLimitConfig, RateLimitState, router};
+use recipes_core::{AppState, Config, init_tracing};
+use sea_orm::Database;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    init_tracing();
+    let config = Config::from_env()?;
+    let db = Database::connect(&config.database_url).await?;
+    let limiters = Limiters::new(&RateLimitConfig::from_env()?, &config.jwt_secret)?;
+    limiters.spawn_cleanup(Duration::from_secs(60));
+
+    let addr = config.app_addr.clone();
+    let state = RateLimitState {
+        app: AppState { db, config },
+    };
+    let app = router(state, &limiters);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!(%addr, "listening");
+    // Without connect info the limiter has no peer address and every request fails.
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, service).await?;
+    Ok(())
+}
+```
+
+```bash
+cd examples/recipes
+docker compose up -d --wait
+cp .env.example .env   # provides DATABASE_URL
+JWT_SECRET=dev-secret cargo run -p recipe-rate-limiting --example serve
+```
+
+</Step>
+</Steps>
+
+## Production-ready করুন \{#production-ready}
+
+উপরের কোড ইতিমধ্যেই hardened ভার্সন। প্রথমবার পড়ার সময় এই অংশ এড়িয়ে যেতে পারেন, আর ship করার আগে ফিরে আসুন।
+
+**কোন address ক্লায়েন্টের।** reverse proxy-র (Nginx, cloud load balancer, Kubernetes ingress) পেছনে TCP peer হলো proxy, তাই সাধারণ peer-প্রতি limit সব user-কে একটি bucket-এ রাখে, আর প্রথম ব্যস্ত মিনিটেই সবাই আটকে যায়। proxy আসল address পাঠায় `X-Forwarded-For`-এ, কিন্তু অন্য যে কেউও পাঠাতে পারে: এটি একটি সাধারণ header। প্রতিটি proxy যে address থেকে request পেয়েছে তা শেষে যোগ করে, তাই তালিকা পড়ায় `client, proxy 1, proxy 2`, আর প্রথম proxy দেখার আগেই ক্লায়েন্ট বাঁ প্রান্তে যা খুশি বসাতে পারে। সত্য শুধু সেই entry-গুলো, যা আপনার নিজের proxy যোগ করেছে, আর সেগুলো ডান প্রান্তে। তাই:
+
+- peer আপনার কোনো proxy না হলে header উপেক্ষা করা হয়। যে ক্লায়েন্ট সরাসরি app-এ পৌঁছায়, সে নিজের key বেছে নিতে পারে না।
+- proxy হলে ডান দিক থেকে হাঁটুন, `TRUSTED_PROXIES`-এর address বাদ দিন, আর প্রথম যেটি তালিকায় নেই সেটি নিন। একটি proxy থাকলে সেটি শেষ entry; load balancer-এর সামনে CDN থাকলে দুটোই তালিকায় রাখুন, আর ক্লায়েন্ট হবে তাদের আগের entry।
+- সবচেয়ে বাঁ দিকের entry পড়া হলো প্রচলিত ভুল, আর tower_governor-এর নিজের `SmartIpKeyExtractor` সেটাই করে (এটি `X-Forwarded-For`-এর প্রথম parse করা যায় এমন entry নেয়, তারপর `X-Real-IP`, তারপর `Forwarded`, peer যাচাই না করে)। শেষে যোগ করা proxy-র পেছনে ক্লায়েন্ট প্রতিটি request-এ নতুন নকল address পাঠায় আর প্রতিবার নতুন bucket পায়। এটি তখনই ব্যবহার করুন, যখন আপনার proxy এই header-গুলোতে যোগ না করে overwrite করে।
+- `PeerIpKeyExtractor` হলো tower_governor-এর শুধু-peer extractor; `TRUSTED_PROXIES` খালি থাকলে `TrustedProxyIpKey` একই আচরণ করে।
+
+proxy-কে শেষে যোগ করার জন্য configure করুন (Nginx: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`), আর ঠিক সেই address-গুলো তালিকায় রাখুন, যেখান থেকে app connection পায়। খুব বড় তালিকা (`0.0.0.0/0`, বা পুরো VPC যখন ক্লায়েন্ট তার ভেতর থেকে app-এ পৌঁছাতে পারে) সেই host-গুলোকে নিজের key বেছে নিতে দেয়। খুব ছোট তালিকা সবাইকে আবার proxy-র bucket-এ রাখে। টেস্টগুলো দেখে সরাসরি ক্লায়েন্টের নকল header, একই proxy-র পেছনে দুটি ক্লায়েন্ট, trusted hop-এর একটি শৃঙ্খল, আর একটি অপাঠযোগ্য hop।
+
+**hardening layer-গুলোর মধ্যে limiter কোথায় বসে।** [HTTP হার্ডেনিং](/docs/recipes/http-hardening) পুরো router মোড়ে: `harden(router(state, &limiters), &cfg)`। limiter-গুলো route-এ, তাই সেগুলো প্রতিটি hardening layer-এর ভেতরে:
+
+```text
+request
+  1  SetRequestId
+  2  PropagateRequestId
+  3  Trace
+  4  Security headers
+  5  Cors                   answers OPTIONS itself
+  6  CatchPanic
+  7  json_for_bare_errors
+  8  Timeout
+  9  Compression
+ 10  RequestBodyLimit       answers 413 for a Content-Length over the limit
+  |
+ 11  rate limiter (on the route)   answers 429
+  |
+handler   (AppJson reads the body here)
+```
+
+- **`429` বাইরের সবকিছু পায়**: একটি `x-request-id`, log-এ একটি span, security header, আর CORS header, তাই তালিকাভুক্ত origin-এর JavaScript CORS error-এর বদলে JSON আর `retry-after`-এর মান পড়তে পারে। একটি টেস্ট router-কে একটি `CorsLayer`-এ মুড়ে `429`-এ header-টি যাচাই করে।
+- **preflight গোনা হয় না।** `CorsLayer` প্রতিটি `OPTIONS` request নিজেই উত্তর দেয়, তাই প্রতিটি `POST /login`-এর আগে ব্রাউজারের preflight কোনো চেষ্টা খরচ করে না। একই টেস্ট দশটি preflight পাঠায়, তারপরও পাঁচটি চেষ্টা পায়।
+- **প্রত্যাখ্যাত request সস্তা।** limiter-এর ওপরে কিছুই body পড়ে না (`RequestBodyLimit` `Content-Length` দেখে আর body শুধু মোড়ে), তাই একটি flood-এর খরচ request প্রতি header parse, একটি span আর একটি map lookup; JSON body কখনো পড়া বা parse করা হয় না।
+- **সবচেয়ে বাইরে কেন নয়?** সবচেয়ে বাইরের limiter id, log আর CORS-এর আগেই request প্রত্যাখ্যান করত, আর তার `429`-এ এগুলোর কিছুই থাকত না। সব route-এর জন্য IP প্রতি একটি সাধারণ limit চাইলে সেটি `harden`-এর আগে router-এ বসান (`harden(router.layer(ip_limit.layer), &cfg)`), যাতে সেটিও ভেতরে থাকে।
+
+**login আর password reset পায় সবচেয়ে কঠোর limit।** অনুমান করে লাভ এখানেই। একসাথে 5টি, তারপর প্রতি 12 সেকেন্ডে 1টি একজন মানুষকে কয়েকবার ভুল টাইপ করতে দেয়, আর তবুও IP প্রতি ঘণ্টায় সর্বোচ্চ 305টি অনুমান হতে দেয়। password-reset route-এ একই layer বসান: clone করা layer login-এর bucket ভাগ করে, তাই দুটি route একসাথে গোনা হয়। IP প্রতি limit অনেক address থেকে ধীরে একটি account-এ আক্রমণ থামায় না; তার জন্য login handler-এ account প্রতি ব্যর্থ চেষ্টা গুনুন, যেখানে email জানা থাকে (key extractor body পড়তে পারে না)।
+
+**Memory: bucket নিজে থেকে কখনো সরে না।** প্রতিটি আলাদা key একটি entry পায়, আর ক্লায়েন্ট চলে গেলেও limiter সেটি রেখে দেয়, তাই দীর্ঘ সময় চলা process এ পর্যন্ত দেখা প্রতিটি address-এর জন্য একটি করে entry জমায়। অনেক address থাকা একজন আক্রমণকারী (একটি IPv6 block-এ শত কোটি address) ইচ্ছা করে এটি বাড়াতে পারে। `retain_recent()` প্রতিটি সম্পূর্ণ ভরে যাওয়া bucket সরায়; এমন bucket নতুন একটির থেকে আলাদা করা যায় না, তাই সরালে কেউ বাড়তি request পায় না। যে bucket এখনো সীমিত করছে তা রাখা হয় (একটি টেস্ট দুটোই যাচাই করে)। `spawn_cleanup` একটি নির্দিষ্ট বিরতিতে `retain_recent` ও `shrink_to_fit` চালায় এবং limiter drop হলে থেমে যায়। সেকেন্ডে ভরে ওঠা limit-এর জন্য মিনিটে একবারই যথেষ্ট।
+
+**limit-গুলো instance প্রতি।** bucket-গুলো এই process-এর memory-তে থাকে। load balancer-এর পেছনে তিনটি replica থাকলে একজন ক্লায়েন্ট limit-এর তিন গুণ পর্যন্ত পেতে পারে, আর restart হলে প্রতিটি গণনা শূন্য হয়। API-র ন্যায্যতার জন্য প্রায়ই এটা মেনে নেওয়া যায়, আর brute-force চেষ্টাকে তবুও ধীর করে। যখন একটি limit সব replica মিলিয়ে ঠিক ঠিক মানতে হয় (বড় পরিসরে login limit, পেইড quota), গণনা রাখুন Redis বা Postgres-এর মতো একটি শেয়ার্ড store-এ; তার একটি রেসিপি পরিকল্পনায় আছে। ততদিন প্রতিটি replica-কে মোটের তার ভাগ দেওয়া একটি যুক্তিসঙ্গত আনুমানিক সমাধান।
+
+**ঐচ্ছিক header।** `GovernorConfigBuilder::use_headers()` সফল response-এ `x-ratelimit-limit` ও `x-ratelimit-remaining` যোগ করে। এটি middleware type `NoOpMiddleware` থেকে `StateInformationMiddleware`-এ বদলায়, তাই `Limiter` alias আর `RateLimit`-ও সাথে বদলায়।
+
+## টেস্ট করুন \{#test-it}
+
+টেস্টগুলো router সরাসরি ডাকে আর প্রতিটি request-এ `ConnectInfo<SocketAddr>` বসায়, আসল connection-এর জন্য `into_make_service_with_connect_info` যা করে, তাই প্রতিটি টেস্ট নিজের ক্লায়েন্ট address বেছে নেয়। বেশিরভাগ টেস্ট 12 বা 60 সেকেন্ডের refill ব্যবহার করে, যাতে টেস্ট চলার মাঝে কিছু ফিরে না আসে; refill টেস্ট 300 ms আর `retry-after` টেস্ট 1.5 s ও 0.3 s ব্যবহার করে, তাই পুরো suite প্রায় এক সেকেন্ডে শেষ হয়। router বানানো প্রতিটি টেস্ট নিজের Postgres database পায়, কারণ `AppState` একটি connection রাখে; key extractor আর cleanup টেস্টের কোনো database লাগে না। এই পাতা যে bug-গুলো নিয়ে সতর্ক করে, টেস্টগুলো সেগুলো ধরে কি না আমরা যাচাই করেছি: যে কোনো peer-এর `X-Forwarded-For` বিশ্বাস করা, বাঁ দিক থেকে পড়া, অপাঠযোগ্য hop এড়িয়ে যাওয়া, IPv4-mapped রূপান্তর বাদ দেওয়া, আর tower_governor-এর নিচের দিকে round করা `retry-after` পাঠানো, প্রতিটিতে অন্তত একটি টেস্ট ব্যর্থ হয়।
+
+```rust title="tests/rate_limiting.rs"
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    body::Body,
+    extract::ConnectInfo,
+    http::{Request, StatusCode},
+};
+use recipe_rate_limiting::{
+    Limiters, Rate, RateKey, RateLimitConfig, RateLimitState, TrustedProxyIpKey, UserOrIpKey,
+    limiter, router,
+};
+use recipes_core::testing::{TestDb, TestResponse, json_request, send, test_state, token_for};
+use serde_json::json;
+use tower_governor::key_extractor::KeyExtractor;
+
+struct Ctx {
+    app: Router,
+    db: TestDb,
+    state: RateLimitState,
+}
+
+async fn setup(cfg: RateLimitConfig) -> Ctx {
+    let db = TestDb::new().await.unwrap();
+    let state = RateLimitState {
+        app: test_state(&db),
+    };
+    let limiters = Limiters::new(&cfg, &state.app.config.jwt_secret).unwrap();
+    Ctx {
+        app: router(state.clone(), &limiters),
+        db,
+        state,
+    }
+}
+
+/// What `into_make_service_with_connect_info` does for a real connection.
+fn from(peer: &str, mut req: Request<Body>) -> Request<Body> {
+    let addr = SocketAddr::new(peer.parse().unwrap(), 50_000);
+    req.extensions_mut().insert(ConnectInfo(addr));
+    req
+}
+
+fn login(peer: &str, forwarded_for: Option<&str>) -> Request<Body> {
+    let mut req = json_request(
+        "POST",
+        "/login",
+        Some(json!({ "email": "a@example.com", "password": "wrong" })),
+        None,
+    );
+    if let Some(xff) = forwarded_for {
+        req.headers_mut()
+            .insert("x-forwarded-for", xff.parse().unwrap());
+    }
+    from(peer, req)
+}
+
+fn me(peer: &str, token: Option<&str>) -> Request<Body> {
+    from(peer, json_request("GET", "/api/me", None, token))
+}
+
+fn retry_after(res: &TestResponse) -> u64 {
+    res.headers["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn assert_429(res: &TestResponse) {
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(res.json, json!({ "error": "too many requests" }));
+    assert_eq!(res.headers["content-type"], "application/json");
+}
+
+/// A long refill period, so nothing comes back while a test runs.
+fn strict(burst: u32) -> Rate {
+    Rate {
+        every: Duration::from_secs(60),
+        burst,
+    }
+}
+
+#[tokio::test]
+async fn sixth_login_is_429_with_retry_after() {
+    let ctx = setup(RateLimitConfig::default()).await;
+    for _ in 0..5 {
+        let res = send(&ctx.app, login("203.0.113.7", None)).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    }
+    let res = send(&ctx.app, login("203.0.113.7", None)).await;
+    assert_429(&res);
+    // One request every 12 s: the next one is allowed in just under 12 s, rounded up.
+    assert_eq!(retry_after(&res), 12);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn other_ip_unaffected() {
+    let ctx = setup(RateLimitConfig::default()).await;
+    for _ in 0..6 {
+        send(&ctx.app, login("203.0.113.7", None)).await;
+    }
+    let res = send(&ctx.app, login("203.0.113.8", None)).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn spoofed_forwarded_for_does_not_bypass() {
+    // No trusted proxies: the header is the client's own claim.
+    let ctx = setup(RateLimitConfig::default()).await;
+    for i in 0..5 {
+        let xff = format!("198.51.100.{i}");
+        let res = send(&ctx.app, login("203.0.113.7", Some(&xff))).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    }
+    let res = send(&ctx.app, login("203.0.113.7", Some("198.51.100.99"))).await;
+    assert_429(&res);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn trusted_proxy_uses_forwarded_ip() {
+    let ctx = setup(RateLimitConfig {
+        trusted_proxies: vec!["10.0.0.1/32".parse().unwrap()],
+        ..RateLimitConfig::default()
+    })
+    .await;
+    for _ in 0..5 {
+        let res = send(&ctx.app, login("10.0.0.1", Some("198.51.100.1"))).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_429(&send(&ctx.app, login("10.0.0.1", Some("198.51.100.1"))).await);
+    // A second client behind the same proxy has its own bucket.
+    let res = send(&ctx.app, login("10.0.0.1", Some("198.51.100.2"))).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    // A client that connects directly and sends the header is keyed by its own address.
+    for _ in 0..5 {
+        send(&ctx.app, login("203.0.113.9", Some("198.51.100.3"))).await;
+    }
+    assert_429(&send(&ctx.app, login("203.0.113.9", Some("198.51.100.3"))).await);
+    let res = send(&ctx.app, login("10.0.0.1", Some("198.51.100.3"))).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    ctx.db.teardown().await;
+}
+
+fn request(peer: &str, forwarded_for: &[&str]) -> Request<()> {
+    let mut builder = Request::builder();
+    for value in forwarded_for {
+        builder = builder.header("x-forwarded-for", *value);
+    }
+    let mut req = builder.body(()).unwrap();
+    let addr = SocketAddr::new(peer.parse().unwrap(), 50_000);
+    req.extensions_mut().insert(ConnectInfo(addr));
+    req
+}
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+#[test]
+fn client_ip_walks_forwarded_for_from_the_right() {
+    let key = TrustedProxyIpKey {
+        trusted: vec!["10.0.0.0/8".parse().unwrap()],
+    };
+    let cases: &[(&str, &[&str], &str)] = &[
+        // Untrusted peer: the header is ignored, whatever it says.
+        ("203.0.113.7", &["198.51.100.1"], "203.0.113.7"),
+        // Trusted peer, no header (a health check from the proxy): the peer.
+        ("10.0.0.1", &[], "10.0.0.1"),
+        // One proxy.
+        ("10.0.0.1", &["198.51.100.1"], "198.51.100.1"),
+        // Two trusted hops; the left-most entry is whatever the client sent.
+        (
+            "10.0.0.1",
+            &["6.6.6.6, 198.51.100.1, 10.0.0.5"],
+            "198.51.100.1",
+        ),
+        // The same chain split over two header lines.
+        (
+            "10.0.0.1",
+            &["6.6.6.6", "198.51.100.1, 10.0.0.5"],
+            "198.51.100.1",
+        ),
+        // Garbage to the left of the first untrusted hop is never read.
+        ("10.0.0.1", &["not-an-ip, 198.51.100.1"], "198.51.100.1"),
+        // Garbage where a hop should be: fall back to the peer.
+        ("10.0.0.1", &["198.51.100.1, not-an-ip"], "10.0.0.1"),
+        ("10.0.0.1", &["198.51.100.1:4711"], "10.0.0.1"),
+        ("10.0.0.1", &[""], "10.0.0.1"),
+        // Every hop trusted: the left-most one.
+        ("10.0.0.1", &["10.0.0.9, 10.0.0.5"], "10.0.0.9"),
+        // IPv6 and IPv4-mapped IPv6 addresses.
+        ("10.0.0.1", &["2001:db8::1"], "2001:db8::1"),
+        ("::ffff:10.0.0.1", &["::ffff:198.51.100.1"], "198.51.100.1"),
+    ];
+    for (peer, xff, want) in cases {
+        let got = key.client_ip(&request(peer, xff));
+        assert_eq!(got, Some(ip(want)), "peer {peer}, x-forwarded-for {xff:?}");
+    }
+}
+
+#[test]
+fn no_trusted_proxies_means_peer_only() {
+    let key = TrustedProxyIpKey::default();
+    let req = request("10.0.0.1", &["198.51.100.1"]);
+    assert_eq!(key.client_ip(&req), Some(ip("10.0.0.1")));
+    assert_eq!(key.extract(&req).unwrap(), ip("10.0.0.1"));
+}
+
+#[test]
+fn user_or_ip_key() {
+    let ip_key = TrustedProxyIpKey::default();
+    let key = UserOrIpKey::new("test-secret", ip_key);
+    let token = recipes_core::auth::issue(7, "test-secret", chrono::Duration::hours(1)).unwrap();
+    let forged = recipes_core::auth::issue(7, "other-secret", chrono::Duration::hours(1)).unwrap();
+
+    let with = |auth: Option<String>| {
+        let mut req = request("203.0.113.7", &[]);
+        if let Some(a) = auth {
+            req.headers_mut()
+                .insert("authorization", a.parse().unwrap());
+        }
+        key.extract(&req).unwrap()
+    };
+    assert_eq!(with(Some(format!("Bearer {token}"))), RateKey::User(7));
+    assert_eq!(with(None), RateKey::Ip(ip("203.0.113.7")));
+    assert_eq!(
+        with(Some(format!("Bearer {forged}"))),
+        RateKey::Ip(ip("203.0.113.7"))
+    );
+    assert_eq!(
+        with(Some("Bearer garbage".into())),
+        RateKey::Ip(ip("203.0.113.7"))
+    );
+}
+
+#[tokio::test]
+async fn users_have_separate_buckets() {
+    let ctx = setup(RateLimitConfig {
+        api: strict(3),
+        ..RateLimitConfig::default()
+    })
+    .await;
+    let alice = token_for(1, &ctx.state.app.config);
+    let bob = token_for(2, &ctx.state.app.config);
+    for _ in 0..3 {
+        let res = send(&ctx.app, me("203.0.113.7", Some(&alice))).await;
+        assert_eq!(res.status, StatusCode::OK);
+        assert_eq!(res.json, json!({ "id": 1 }));
+    }
+    assert_429(&send(&ctx.app, me("203.0.113.7", Some(&alice))).await);
+    // Same IP, other user: a full bucket of its own.
+    for _ in 0..3 {
+        let res = send(&ctx.app, me("203.0.113.7", Some(&bob))).await;
+        assert_eq!(res.status, StatusCode::OK);
+    }
+    // The user's bucket follows the token, not the address.
+    assert_429(&send(&ctx.app, me("198.51.100.1", Some(&alice))).await);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn bad_tokens_count_against_the_ip() {
+    let ctx = setup(RateLimitConfig {
+        api: strict(3),
+        ..RateLimitConfig::default()
+    })
+    .await;
+    for _ in 0..3 {
+        let res = send(&ctx.app, me("203.0.113.7", Some("garbage"))).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_429(&send(&ctx.app, me("203.0.113.7", None)).await);
+    // A valid token is not limited by the anonymous traffic from its address.
+    let alice = token_for(1, &ctx.state.app.config);
+    let res = send(&ctx.app, me("203.0.113.7", Some(&alice))).await;
+    assert_eq!(res.status, StatusCode::OK);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn retry_after_is_rounded_up_never_zero() {
+    let ctx = setup(RateLimitConfig {
+        api: Rate {
+            every: Duration::from_millis(1500),
+            burst: 1,
+        },
+        login: Rate {
+            every: Duration::from_millis(300),
+            burst: 1,
+        },
+        ..RateLimitConfig::default()
+    })
+    .await;
+    let alice = token_for(1, &ctx.state.app.config);
+    send(&ctx.app, me("203.0.113.7", Some(&alice))).await;
+    let res = send(&ctx.app, me("203.0.113.7", Some(&alice))).await;
+    assert_429(&res);
+    assert_eq!(retry_after(&res), 2, "1.5 s rounds up to 2");
+
+    send(&ctx.app, login("203.0.113.7", None)).await;
+    let res = send(&ctx.app, login("203.0.113.7", None)).await;
+    assert_429(&res);
+    assert_eq!(retry_after(&res), 1, "0.3 s rounds up to 1");
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn bucket_refills_after_the_period() {
+    let ctx = setup(RateLimitConfig {
+        login: Rate {
+            every: Duration::from_millis(300),
+            burst: 2,
+        },
+        ..RateLimitConfig::default()
+    })
+    .await;
+    for _ in 0..2 {
+        let res = send(&ctx.app, login("203.0.113.7", None)).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_429(&send(&ctx.app, login("203.0.113.7", None)).await);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    // One request came back, not the whole burst.
+    let res = send(&ctx.app, login("203.0.113.7", None)).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    assert_429(&send(&ctx.app, login("203.0.113.7", None)).await);
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn missing_connect_info_is_a_json_500() {
+    let ctx = setup(RateLimitConfig::default()).await;
+    let req = json_request(
+        "POST",
+        "/login",
+        Some(json!({ "email": "a@example.com", "password": "x" })),
+        None,
+    );
+    let res = send(&ctx.app, req).await;
+    assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(res.json, json!({ "error": "internal server error" }));
+    ctx.db.teardown().await;
+}
+
+#[tokio::test]
+async fn cleanup_drops_idle_keys_only() {
+    let key = TrustedProxyIpKey::default();
+    let idle = limiter::build(
+        key.clone(),
+        Rate {
+            every: Duration::from_millis(50),
+            burst: 2,
+        },
+    )
+    .unwrap();
+    let busy = limiter::build(key, strict(2)).unwrap();
+    let a = ip("203.0.113.7");
+    let b = ip("203.0.113.8");
+
+    assert!(idle.limiter.check_key(&a).is_ok());
+    assert!(idle.limiter.check_key(&b).is_ok());
+    for _ in 0..2 {
+        assert!(busy.limiter.check_key(&a).is_ok());
+    }
+    assert!(busy.limiter.check_key(&a).is_err());
+    assert_eq!(idle.limiter.len(), 2);
+
+    let task = limiter::spawn_cleanup(&idle.limiter, Duration::from_millis(20));
+    let mut waited = Duration::ZERO;
+    while !idle.limiter.is_empty() {
+        assert!(
+            waited < Duration::from_secs(1),
+            "idle keys were not dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waited += Duration::from_millis(20);
+    }
+
+    // A key that is still limited is kept: dropping it would hand out a new burst.
+    busy.limiter.retain_recent();
+    assert_eq!(busy.limiter.len(), 1);
+    assert!(busy.limiter.check_key(&a).is_err());
+
+    // The task ends once the limiter is gone.
+    drop(idle);
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("cleanup task stops when the limiter is dropped")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn limited_responses_keep_cors_and_preflights_are_not_counted() {
+    use axum::http::{HeaderValue, Method, header};
+    use tower_http::cors::{AllowOrigin, CorsLayer};
+
+    // In a real app the limiter sits inside the hardening layers, CORS among them.
+    let ctx = setup(RateLimitConfig::default()).await;
+    let origin = HeaderValue::from_static("https://app.example.com");
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list([origin.clone()]))
+        .allow_methods([Method::POST])
+        .allow_headers([header::CONTENT_TYPE]);
+    let app = ctx.app.clone().layer(cors);
+    let with_origin = |mut req: Request<Body>| {
+        req.headers_mut().insert(header::ORIGIN, origin.clone());
+        req
+    };
+
+    // CorsLayer answers OPTIONS itself, so preflights never reach the limiter.
+    for _ in 0..10 {
+        let mut req = from("203.0.113.7", Request::new(Body::empty()));
+        *req.method_mut() = Method::OPTIONS;
+        *req.uri_mut() = "/login".parse().unwrap();
+        req.headers_mut().insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            HeaderValue::from_static("POST"),
+        );
+        let res = send(&app, with_origin(req)).await;
+        assert_eq!(res.status, StatusCode::OK);
+    }
+    for _ in 0..5 {
+        let res = send(&app, with_origin(login("203.0.113.7", None))).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    }
+    // The 429 is made inside CORS, so a browser page can read it.
+    let res = send(&app, with_origin(login("203.0.113.7", None))).await;
+    assert_429(&res);
+    assert_eq!(
+        res.headers["access-control-allow-origin"],
+        "https://app.example.com"
+    );
+    ctx.db.teardown().await;
+}
+```
+
+```bash
+cd examples/recipes
+docker compose up -d --wait
+cargo test -p recipe-rate-limiting
+```
+
+## Production নোট \{#production-notes}
+
+- `into_make_service_with_connect_info::<SocketAddr>()` দিয়ে serve করুন। এটি ছাড়া প্রতিটি সীমিত route `500` উত্তর দেয়।
+- `TRUSTED_PROXIES`-এ ঠিক সেই address-গুলো দিন, যেখান থেকে আপনার app connection পায়, আর নিশ্চিত করুন যে সেই proxy-গুলো `X-Forwarded-For`-এ শেষে যোগ করে। production-এ একবার যাচাই করুন: নিজের request-এর key log করে আপনার আসল address-এর সাথে মেলান।
+- দীর্ঘ সময় চলা process-এ প্রতিটি limiter-এর জন্য `spawn_cleanup` চালু করুন।
+- সংখ্যাগুলো replica প্রতি ধরুন। মোট বাজেট replica-র সংখ্যা দিয়ে ভাগ করুন, অথবা ঠিক ঠিক হতে হলে শেয়ার্ড store ব্যবহার করুন।
+- ক্লায়েন্টদের `retry-after` মানা উচিত। কয়েক সেকেন্ড অপেক্ষার একটি `429` স্বাভাবিক কাজের অংশ, alert করার মতো error নয়; অনেক address থেকে হঠাৎ `429` বেড়ে যাওয়া দেখার মতো।
+
+<Callout type="danger" title="সবচেয়ে বাঁ দিকের X-Forwarded-For entry-কে কখনো key করবেন না">
+`X-Forwarded-For`-এর বাঁ প্রান্তে থাকে ক্লায়েন্ট যা লিখেছে। তার ওপর key করা limiter, বা আপনার proxy নয় এমন peer-এর header-এর ওপর key করা limiter, আক্রমণকারীকে প্রতি request-এ নতুন bucket দেয়, যা আপনার login limit বন্ধ করে দেয়। `TrustedProxyIpKey`-এর মতো ডান দিক থেকে আপনার নিজের proxy-গুলো পেরিয়ে হাঁটুন।
+</Callout>
+
+<Callout type="warning" title="একজন IPv6 ক্লায়েন্টের অনেক address থাকতে পারে">
+একজন IPv6 user প্রায়ই একটি পুরো `/64` নিয়ন্ত্রণ করে (প্রায় 18 কুইন্টিলিয়ন address), তাই address প্রতি key তাকে address বদলে বদলে নতুন bucket নিতে দেয়। IPv6 ক্লায়েন্ট serve করলে তাদের `/64` prefix দিয়ে key করার কথা ভাবুন, আর login-এর জন্য account প্রতি যাচাই রাখুন।
+</Callout>
+
+## বিকল্প \{#alternatives}
+
+- **proxy-তে limit (Nginx `limit_req`, CDN বা WAF rule)**: সস্তা আর সবকিছুর সামনে, আর আসল ক্লায়েন্ট address প্রথমে এটিই দেখে। এটি JWT-র ভেতরের user id দিয়ে key করতে পারে না; তার জন্য app-এর limit রাখুন।
+- **সরাসরি `governor`**: Tower layer ছাড়া একই library, handler-এর ভেতরের limit-এর জন্য, যেমন account প্রতি ব্যর্থ login।
+- **শেয়ার্ড store (Redis বা Postgres)**: সব replica মিলিয়ে একটি গণনা, প্রতি request-এ একটি network round trip-এর বিনিময়ে। এর একটি রেসিপি পরিকল্পনায় আছে।
+- **`tower::limit::RateLimitLayer`**: key ছাড়া পুরো service-এর জন্য একটি global rate; এটি `429` উত্তর না দিয়ে request-কে অপেক্ষা করায়, যা capacity রক্ষা করে কিন্তু একজন ক্লায়েন্টকে পুরোটা নিয়ে নেওয়া থেকে থামায় না।

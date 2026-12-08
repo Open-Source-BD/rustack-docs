@@ -59,6 +59,7 @@ export const nav: NavSection[] = [
       { slug: "recipes/email", title: { en: "Sending Email", bn: "ইমেইল পাঠানো" }, level: "intermediate" },
       { slug: "recipes/background-jobs", title: { en: "Background Jobs", bn: "ব্যাকগ্রাউন্ড জব" }, level: "advanced" },
       { slug: "recipes/scheduled-tasks", title: { en: "Scheduled Tasks", bn: "শিডিউলড টাস্ক" }, level: "intermediate" },
+      { slug: "recipes/rate-limiting", title: { en: "Rate Limiting", bn: "রেট লিমিটিং" }, level: "intermediate" },
     ],
   },
   {

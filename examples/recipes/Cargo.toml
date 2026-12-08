@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "validation", "pagination", "http-hardening", "health-shutdown", "authorization", "file-uploads", "email", "background-jobs", "scheduled-tasks"]
+members = ["core", "validation", "pagination", "http-hardening", "health-shutdown", "authorization", "file-uploads", "email", "background-jobs", "scheduled-tasks", "rate-limiting"]
 
 [workspace.package]
 edition = "2024"
@@ -35,7 +35,9 @@ apalis-postgres = "1"
 sqlx = { version = "0.9", default-features = false, features = ["postgres"] }
 tokio-cron-scheduler = "0.15"
 croner = "3"
-tower_governor = "0.8"
+tower_governor = { version = "0.8", default-features = false, features = ["axum"] }
+governor = "0.10"
+ipnet = "2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 tempfile = "3"
 futures-util = "0.3"
