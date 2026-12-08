@@ -45,31 +45,50 @@ impl Default for HttpConfig {
 }
 
 impl HttpConfig {
-    /// `CORS_ORIGINS` is a comma-separated allowlist, `REQUEST_TIMEOUT_SECS` a whole number.
-    /// Anything unset keeps its default (no origins are allowed by default).
+    /// `CORS_ORIGINS` is a comma-separated allowlist, `REQUEST_TIMEOUT_SECS` a whole number
+    /// of seconds above zero. Anything unset keeps its default (no origins are allowed).
     pub fn from_env() -> anyhow::Result<Self> {
         let mut cfg = Self::default();
         if let Ok(secs) = std::env::var("REQUEST_TIMEOUT_SECS") {
-            let secs: u64 = secs
-                .trim()
-                .parse()
-                .context("REQUEST_TIMEOUT_SECS must be a whole number of seconds")?;
-            cfg.timeout = Duration::from_secs(secs);
+            cfg.timeout = parse_timeout(&secs)?;
         }
         if let Ok(list) = std::env::var("CORS_ORIGINS") {
-            cfg.cors_origins = list
-                .split(',')
-                .map(str::trim)
-                .filter(|origin| !origin.is_empty())
-                .map(|origin| {
-                    origin
-                        .parse()
-                        .with_context(|| format!("invalid CORS origin {origin:?}"))
-                })
-                .collect::<anyhow::Result<_>>()?;
+            cfg.cors_origins = parse_origins(&list)?;
         }
         Ok(cfg)
     }
+}
+
+fn parse_timeout(raw: &str) -> anyhow::Result<Duration> {
+    let secs: u64 = raw
+        .trim()
+        .parse()
+        .context("REQUEST_TIMEOUT_SECS must be a whole number of seconds")?;
+    anyhow::ensure!(secs > 0, "REQUEST_TIMEOUT_SECS must be at least 1");
+    Ok(Duration::from_secs(secs))
+}
+
+/// Exact origins only: `scheme://host[:port]`. `*` would make `AllowOrigin::list` panic,
+/// and a path or trailing slash never matches the `Origin` header a browser sends.
+fn parse_origins(raw: &str) -> anyhow::Result<Vec<HeaderValue>> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(|origin| {
+            anyhow::ensure!(
+                origin != "*",
+                "CORS_ORIGINS: list exact origins; `*` is not allowed"
+            );
+            let host = origin.split_once("://").map(|(_, rest)| rest);
+            anyhow::ensure!(
+                host.is_some_and(|h| !h.is_empty() && !h.contains(['/', '?', '#', ' '])),
+                "CORS_ORIGINS: {origin:?} must look like https://app.example.com (no path, no trailing slash)"
+            );
+            origin
+                .parse()
+                .with_context(|| format!("invalid CORS origin {origin:?}"))
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -91,19 +110,6 @@ impl FromRef<HttpState> for AppState {
 pub fn harden(router: Router, cfg: &HttpConfig) -> Router {
     router
         // Innermost: closest to the handler.
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::X_FRAME_OPTIONS,
-            HeaderValue::from_static("DENY"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
-        ))
-        .layer(cors(cfg))
         .layer(RequestBodyLimitLayer::new(cfg.body_limit))
         .layer(DefaultBodyLimit::max(cfg.body_limit))
         .layer(CompressionLayer::new().gzip(true).br(true))
@@ -115,6 +121,21 @@ pub fn harden(router: Router, cfg: &HttpConfig) -> Router {
         // this gives their 408 and 413 the same JSON envelope as every other error.
         .layer(middleware::map_response(json_for_bare_errors))
         .layer(CatchPanicLayer::custom(panic_response))
+        // CORS and security headers sit outside the layers that make errors, so
+        // 408, 413 and 500 carry them too and a browser can read the JSON.
+        .layer(cors(cfg))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
                 let request_id = req
@@ -122,11 +143,12 @@ pub fn harden(router: Router, cfg: &HttpConfig) -> Router {
                     .get(&REQUEST_ID)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("-");
+                // Path only: a query string can hold tokens or personal data.
                 tracing::info_span!(
                     "request",
                     %request_id,
                     method = %req.method(),
-                    uri = %req.uri(),
+                    path = %req.uri().path(),
                 )
             }),
         )
@@ -164,16 +186,23 @@ async fn json_for_bare_errors(res: Response) -> Response {
     let is_json = res
         .headers()
         .get(header::CONTENT_TYPE)
-        .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
-    match res.status() {
-        StatusCode::PAYLOAD_TOO_LARGE if !is_json => AppError::PayloadTooLarge.into_response(),
-        StatusCode::REQUEST_TIMEOUT if !is_json => (
-            StatusCode::REQUEST_TIMEOUT,
-            Json(json!({ "error": "request timed out" })),
-        )
-            .into_response(),
-        _ => res,
-    }
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json") || v.contains("+json"));
+    let body = match res.status() {
+        StatusCode::PAYLOAD_TOO_LARGE if !is_json => json!({ "error": "payload too large" }),
+        StatusCode::REQUEST_TIMEOUT if !is_json => json!({ "error": "request timed out" }),
+        _ => return res,
+    };
+    // Keep the status and every header (such as x-request-id); replace only the body.
+    let (mut parts, _) = res.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::CONTENT_ENCODING);
+    let mut res = Response::from_parts(parts, Json(body).into_response().into_body());
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    res
 }
 
 async fn hello() -> Json<Value> {
@@ -211,4 +240,33 @@ pub fn router(state: HttpState, cfg: &HttpConfig) -> Router {
     };
 
     harden(routes.with_state(state), cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins_must_be_exact() {
+        let ok = parse_origins("https://a.example, http://localhost:5173").unwrap();
+        assert_eq!(ok.len(), 2);
+        for bad in [
+            "*",
+            "https://a.example,*",
+            "https://a.example/",
+            "a.example",
+            "https://a.example/x",
+        ] {
+            assert!(parse_origins(bad).is_err(), "{bad} should be rejected");
+        }
+        let msg = parse_origins("*").unwrap_err().to_string();
+        assert!(msg.contains("`*` is not allowed"), "{msg}");
+    }
+
+    #[test]
+    fn timeout_must_be_a_positive_number() {
+        assert_eq!(parse_timeout("5").unwrap(), Duration::from_secs(5));
+        assert!(parse_timeout("0").is_err());
+        assert!(parse_timeout("abc").is_err());
+    }
 }

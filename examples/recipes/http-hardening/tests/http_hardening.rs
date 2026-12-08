@@ -196,3 +196,42 @@ async fn security_headers_present() {
     assert_eq!(header_str(&res, "referrer-policy"), Some("no-referrer"));
     db.teardown().await;
 }
+
+#[tokio::test]
+async fn error_responses_carry_cors_and_security_headers() {
+    let (app, db) = app().await;
+    let big = json!({ "text": "x".repeat(2048) }).to_string();
+    let with_origin = |mut req: Request<Body>| {
+        req.headers_mut()
+            .insert(header::ORIGIN, ORIGIN.parse().unwrap());
+        req
+    };
+
+    let cases = [
+        (
+            413,
+            with_origin(post_echo(
+                big.clone(),
+                &[("content-length", big.len().to_string())],
+            )),
+        ),
+        (408, with_origin(get("/slow"))),
+        (500, with_origin(get("/boom"))),
+    ];
+    for (status, req) in cases {
+        let res = send(&app, req).await;
+        assert_eq!(res.status, status);
+        assert_eq!(
+            header_str(&res, "access-control-allow-origin"),
+            Some(ORIGIN),
+            "{status} lacks ACAO"
+        );
+        assert_eq!(
+            header_str(&res, "x-content-type-options"),
+            Some("nosniff"),
+            "{status} lacks nosniff"
+        );
+        assert!(res.headers.get("x-request-id").is_some());
+    }
+    db.teardown().await;
+}

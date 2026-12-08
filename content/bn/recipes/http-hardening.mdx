@@ -20,7 +20,7 @@ handler সহ একটি router আপনার ল্যাপটপে চ�
 
 ## কী বানাবেন \{#what-youll-build}
 
-`harden(router, &cfg)` একটি router-কে এমনভাবে মুড়ে দেয় যে প্রতিটি response পায় `x-request-id`, security header এবং ক্লায়েন্ট চাইলে gzip বা Brotli। request একটি সময়সীমা ও একটি body limit-এ কেটে দেওয়া হয়, panic করা handler একটি পরিষ্কার `500` ফেরত দেয়, আর আপনি যে origin-গুলো তালিকাভুক্ত করেছেন (অন্য কোনোটি নয়) সেগুলোর ব্রাউজার API ডাকতে পারে।
+`harden(router, &cfg)` একটি router-কে এমনভাবে মুড়ে দেয় যে প্রতিটি response, error সহ, পায় `x-request-id`, security header এবং (তালিকাভুক্ত origin-এর জন্য) CORS header, আর ক্লায়েন্ট চাইলে বড় response gzip বা Brotli compress হয়। request একটি সময়সীমা ও একটি body limit-এ কেটে দেওয়া হয়, panic করা handler একটি পরিষ্কার `500` ফেরত দেয়, আর আপনি যে origin-গুলো তালিকাভুক্ত করেছেন (অন্য কোনোটি নয়) সেগুলোর ব্রাউজার API ডাকতে পারে।
 
 ```bash
 curl -si localhost:3000/hello -H 'Origin: https://app.example.com'
@@ -29,12 +29,12 @@ curl -si localhost:3000/hello -H 'Origin: https://app.example.com'
 ```text
 HTTP/1.1 200 OK
 content-type: application/json
-x-content-type-options: nosniff
-x-frame-options: DENY
-referrer-policy: no-referrer
 vary: origin
 access-control-allow-origin: https://app.example.com
-x-request-id: ebf295fc-358a-402e-a5ca-2baf10a8930d
+referrer-policy: no-referrer
+x-frame-options: DENY
+x-content-type-options: nosniff
+x-request-id: 3e749625-4ae8-419f-90f1-6b76073ae94c
 content-length: 19
 
 {"message":"hello"}
@@ -47,7 +47,7 @@ curl -si localhost:3000/slow   # 408  {"error":"request timed out"}
 curl -si localhost:3000/boom   # 500  {"error":"internal server error"}
 ```
 
-limit-এর চেয়ে বড় body পেলে `413` ও `{"error":"payload too large"}` ফেরে।
+limit-এর চেয়ে বড় body পেলে `413` ও `{"error":"payload too large"}` ফেরে। Compression 32 byte-এর ছোট body (এবং image ও event stream) বাদ দেয়, তাই `/hello`-তে `curl` চালালে `content-encoding` দেখা যায় না; টেস্টগুলো বড় body পাঠিয়ে সেটি দেখে।
 
 ## Crate যোগ করুন \{#add-the-crates}
 
@@ -76,9 +76,9 @@ demo = ["dep:tokio"]
 <Steps>
 <Step title="limit-গুলো একটি config struct-এ বর্ণনা করুন">
 
-যে তিনটি সংখ্যা পরিবেশভেদে বদলায় সেগুলো থাকে `HttpConfig`-এ। হাইলাইট করা default-গুলো নিরাপদ মান: দশ সেকেন্ডের timeout, 2 MiB body, আর একটি খালি origin তালিকা, যার মানে অন্য কোনো origin-এর ব্রাউজার অনুমতি পায় না। `from_env` পড়ে `CORS_ORIGINS` (কমা দিয়ে আলাদা) ও `REQUEST_TIMEOUT_SECS`, এবং যে মান parse করতে পারে না তাতে চুপচাপ default-এ ফিরে না গিয়ে startup-এই ব্যর্থ হয়। `HttpState` হলো `FromRef` সহ সাধারণ `AppState` wrapper।
+যে তিনটি সংখ্যা পরিবেশভেদে বদলায় সেগুলো থাকে `HttpConfig`-এ। হাইলাইট করা default-গুলো নিরাপদ মান: দশ সেকেন্ডের timeout, 2 MiB body, আর একটি খালি origin তালিকা, যার মানে অন্য কোনো origin-এর ব্রাউজার অনুমতি পায় না। `from_env` পড়ে `CORS_ORIGINS` (কমা দিয়ে আলাদা) ও `REQUEST_TIMEOUT_SECS`, এবং চুপচাপ default-এ ফিরে না গিয়ে startup-এই ব্যর্থ হয়। হাইলাইট করা `parse_*` function-গুলো `*` origin (এতে `AllowOrigin::list` panic করত, আর wildcard allowlist নয়), path বা শেষে slash থাকা origin (ব্রাউজার কখনো তা পাঠায় না, তাই কখনো মিলত না) এবং `0` timeout প্রত্যাখ্যান করে। `HttpState` হলো `FromRef` সহ সাধারণ `AppState` wrapper।
 
-```rust title="src/lib.rs" {11-13}
+```rust title="src/lib.rs" {11-13,33-63}
 #[derive(Clone)]
 pub struct HttpConfig {
     pub timeout: Duration,
@@ -97,31 +97,50 @@ impl Default for HttpConfig {
 }
 
 impl HttpConfig {
-    /// `CORS_ORIGINS` is a comma-separated allowlist, `REQUEST_TIMEOUT_SECS` a whole number.
-    /// Anything unset keeps its default (no origins are allowed by default).
+    /// `CORS_ORIGINS` is a comma-separated allowlist, `REQUEST_TIMEOUT_SECS` a whole number
+    /// of seconds above zero. Anything unset keeps its default (no origins are allowed).
     pub fn from_env() -> anyhow::Result<Self> {
         let mut cfg = Self::default();
         if let Ok(secs) = std::env::var("REQUEST_TIMEOUT_SECS") {
-            let secs: u64 = secs
-                .trim()
-                .parse()
-                .context("REQUEST_TIMEOUT_SECS must be a whole number of seconds")?;
-            cfg.timeout = Duration::from_secs(secs);
+            cfg.timeout = parse_timeout(&secs)?;
         }
         if let Ok(list) = std::env::var("CORS_ORIGINS") {
-            cfg.cors_origins = list
-                .split(',')
-                .map(str::trim)
-                .filter(|origin| !origin.is_empty())
-                .map(|origin| {
-                    origin
-                        .parse()
-                        .with_context(|| format!("invalid CORS origin {origin:?}"))
-                })
-                .collect::<anyhow::Result<_>>()?;
+            cfg.cors_origins = parse_origins(&list)?;
         }
         Ok(cfg)
     }
+}
+
+fn parse_timeout(raw: &str) -> anyhow::Result<Duration> {
+    let secs: u64 = raw
+        .trim()
+        .parse()
+        .context("REQUEST_TIMEOUT_SECS must be a whole number of seconds")?;
+    anyhow::ensure!(secs > 0, "REQUEST_TIMEOUT_SECS must be at least 1");
+    Ok(Duration::from_secs(secs))
+}
+
+/// Exact origins only: `scheme://host[:port]`. `*` would make `AllowOrigin::list` panic,
+/// and a path or trailing slash never matches the `Origin` header a browser sends.
+fn parse_origins(raw: &str) -> anyhow::Result<Vec<HeaderValue>> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(|origin| {
+            anyhow::ensure!(
+                origin != "*",
+                "CORS_ORIGINS: list exact origins; `*` is not allowed"
+            );
+            let host = origin.split_once("://").map(|(_, rest)| rest);
+            anyhow::ensure!(
+                host.is_some_and(|h| !h.is_empty() && !h.contains(['/', '?', '#', ' '])),
+                "CORS_ORIGINS: {origin:?} must look like https://app.example.com (no path, no trailing slash)"
+            );
+            origin
+                .parse()
+                .with_context(|| format!("invalid CORS origin {origin:?}"))
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -198,19 +217,6 @@ const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 pub fn harden(router: Router, cfg: &HttpConfig) -> Router {
     router
         // Innermost: closest to the handler.
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::X_FRAME_OPTIONS,
-            HeaderValue::from_static("DENY"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
-        ))
-        .layer(cors(cfg))
         .layer(RequestBodyLimitLayer::new(cfg.body_limit))
         .layer(DefaultBodyLimit::max(cfg.body_limit))
         .layer(CompressionLayer::new().gzip(true).br(true))
@@ -222,6 +228,21 @@ pub fn harden(router: Router, cfg: &HttpConfig) -> Router {
         // this gives their 408 and 413 the same JSON envelope as every other error.
         .layer(middleware::map_response(json_for_bare_errors))
         .layer(CatchPanicLayer::custom(panic_response))
+        // CORS and security headers sit outside the layers that make errors, so
+        // 408, 413 and 500 carry them too and a browser can read the JSON.
+        .layer(cors(cfg))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
                 let request_id = req
@@ -229,11 +250,12 @@ pub fn harden(router: Router, cfg: &HttpConfig) -> Router {
                     .get(&REQUEST_ID)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("-");
+                // Path only: a query string can hold tokens or personal data.
                 tracing::info_span!(
                     "request",
                     %request_id,
                     method = %req.method(),
-                    uri = %req.uri(),
+                    path = %req.uri().path(),
                 )
             }),
         )
@@ -248,9 +270,9 @@ pub fn harden(router: Router, cfg: &HttpConfig) -> Router {
 </Step>
 <Step title="helper যোগ করুন">
 
-`cors` allowlist বানায়। `panic_response` panic log করে এবং তার কিছুই পাঠায় না। `json_for_bare_errors` একটি ছোট response mapper: timeout layer খালি body দিয়ে `408` দেয় আর limit layer plain text দিয়ে `413` দেয়, তাই JSON নয় এমন যেকোনো `408` বা `413` envelope-এ বদলে দেওয়া হয়। হাইলাইট করা লাইনগুলো ক্লায়েন্টের কাছ থেকে, বা অন্য origin-এর কাছ থেকে, তথ্য দূরে রাখে।
+`cors` allowlist বানায়। `panic_response` panic log করে এবং তার কিছুই পাঠায় না। `json_for_bare_errors` একটি ছোট response mapper: timeout layer খালি body দিয়ে `408` দেয় আর limit layer plain text দিয়ে `413` দেয়, তাই JSON নয় এমন যেকোনো `408` বা `413` envelope-এ বদলে দেওয়া হয়। হাইলাইট করা লাইনগুলো ক্লায়েন্টের কাছ থেকে, বা অন্য origin-এর কাছ থেকে, তথ্য দূরে রাখে। mapper মূল response-এর status ও সব header (যেমন request id) রেখে দেয়, শুধু body বদলায়, আর body-র type আগে থেকেই `application/json` বা `application/problem+json`-এর মতো কোনো `+json` type হলে তা ছোঁয় না।
 
-```rust title="src/lib.rs" {3,11,22-23}
+```rust title="src/lib.rs" {3,11,22-23,37-46}
 fn cors(cfg: &HttpConfig) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(cfg.cors_origins.clone()))
@@ -280,16 +302,23 @@ async fn json_for_bare_errors(res: Response) -> Response {
     let is_json = res
         .headers()
         .get(header::CONTENT_TYPE)
-        .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
-    match res.status() {
-        StatusCode::PAYLOAD_TOO_LARGE if !is_json => AppError::PayloadTooLarge.into_response(),
-        StatusCode::REQUEST_TIMEOUT if !is_json => (
-            StatusCode::REQUEST_TIMEOUT,
-            Json(json!({ "error": "request timed out" })),
-        )
-            .into_response(),
-        _ => res,
-    }
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json") || v.contains("+json"));
+    let body = match res.status() {
+        StatusCode::PAYLOAD_TOO_LARGE if !is_json => json!({ "error": "payload too large" }),
+        StatusCode::REQUEST_TIMEOUT if !is_json => json!({ "error": "request timed out" }),
+        _ => return res,
+    };
+    // Keep the status and every header (such as x-request-id); replace only the body.
+    let (mut parts, _) = res.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::CONTENT_ENCODING);
+    let mut res = Response::from_parts(parts, Json(body).into_response().into_body());
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    res
 }
 ```
 
@@ -342,16 +371,16 @@ JWT_SECRET=dev-secret CORS_ORIGINS=https://app.example.com REQUEST_TIMEOUT_SECS=
 request
   1  SetRequestId           adds x-request-id unless the request already has one
   2  PropagateRequestId     copies x-request-id onto the response, whatever produced it
-  3  Trace                  opens a span carrying request_id, method and uri
-  4  CatchPanic             turns a panic from anything below it into a JSON 500
-  5  json_for_bare_errors   rewrites a bare 408 or 413 into the JSON envelope
-  6  Timeout                answers 408 if the layers below take longer than the limit
-  7  Compression            gzip or Brotli on the way out
-  8  RequestBodyLimit       answers 413 for a body over the limit
-  9  Cors                   answers preflights, adds Access-Control-* headers
- 10  Security headers       x-content-type-options, x-frame-options, referrer-policy
+  3  Trace                  opens a span carrying request_id, method and path
+  4  Security headers       x-content-type-options, x-frame-options, referrer-policy
+  5  Cors                   answers preflights, adds Access-Control-* headers
+  6  CatchPanic             turns a panic from anything below it into a JSON 500
+  7  json_for_bare_errors   rewrites a bare 408 or 413 into the JSON envelope
+  8  Timeout                answers 408 if the layers below take longer than the limit
+  9  Compression            gzip or Brotli on the way out
+ 10  RequestBodyLimit       answers 413 for a body over the limit
   |
-handler   (DefaultBodyLimit is not a wrapper: Json and Bytes read it here)
+handler   (DefaultBodyLimit only sets a request extension; Json and Bytes read it here)
   |
 response goes back up through 10, 9, 8 ... 1
 ```
@@ -359,15 +388,15 @@ response goes back up through 10, 9, 8 ... 1
 এই ক্রম থেকে যা পাওয়া যায়:
 
 - **id সবচেয়ে বাইরে** (1 ও 2), তাই 3-এর span সেটি পড়তে পারে, এবং ভেতরের layer-এর বানানো `408`, `413` ও `500` সহ প্রতিটি response-এও header থাকে।
+- **security ও CORS header এর পরেই** (4 ও 5), error বানায় এমন প্রতিটি layer-এর বাইরে। `408`, panic-এর `500` এবং `Content-Length` যাচাই থেকে আসা `413` সবই এদের নিচে তৈরি হয়, তাই অন্য response-এর মতো এগুলোও `access-control-allow-origin` ও `nosniff` পায়, এবং তালিকাভুক্ত origin-এর ব্রাউজার পাতা দুর্বোধ্য CORS ব্যর্থতার বদলে JSON পড়তে পারে। একটি টেস্ট তিনটিই যাচাই করে।
 - **`Trace` আছে `CatchPanic`-এর বাইরে।** panic-টি তার নিচেই response-এ বদলে যায়, তাই `Trace` একটি `500` log করে, উধাও হয়ে যাওয়া request নয়।
 - **`json_for_bare_errors` আছে `Timeout` ও `RequestBodyLimit`-এর বাইরে**, কারণ তাদের বানানো খালি `408` ও `413` সে কেবল সেখান থেকেই দেখতে পায়।
 - **`Timeout` তার নিচের সবকিছু মুড়ে রাখে**, তাই ধীর handler ও ধীর layer একইভাবে কেটে দেওয়া হয়।
-- **`Cors` ও security header সবচেয়ে ভেতরে।** এর ফল নির্দিষ্ট: যে response এদের বাইরের কোনো layer বানায়, সে এদের header পায় না। এর মধ্যে পড়ে `408`, panic-এর `500`, এবং layer 8-এর `Content-Length` যাচাই থেকে আসা `413`। অন্য origin-এর পাতা এর কোনোটি ঘটালে ব্রাউজারের নিজস্ব network error দেখে, JSON পড়তে পারে না। আপনার ব্রাউজার ক্লায়েন্টের এই error পড়া দরকার হলে `.layer(cors(cfg))` সরান, যাতে সেটি `CatchPanicLayer`-এর পরে (অর্থাৎ বাইরে) যোগ হয়। body পড়ার সময় ওঠা `413` (`Content-Length` ছাড়া) ঘটে handler-এর ভেতরে, `Cors`-এর নিচে, এবং header পায়।
-- **preflight কখনো header layer-এ পৌঁছায় না।** `Cors` নিজেই `OPTIONS`-এর উত্তর দেয়, তাই security header শুধু আসল response-এ যোগ হয়।
+- **preflight-ও security header পায়।** `Cors` handler না ডেকে নিজেই `OPTIONS`-এর উত্তর দেয়, আর header layer তার বাইরে, তাই preflight response-এও সেগুলো থাকে।
 
-**দুটি body limit, কারণ তারা আলাদা জিনিস আটকায়।** `DefaultBodyLimit::max` ঠিক করে axum-এর buffering extractor-গুলো (`Bytes`, `String`, `Json`, `Form`) কত বড় body নেবে; axum-এর নিজের default 2 MiB, তাই এই কল দিয়ে সেটি বদলান। যে handler নিজেই `Body` stream করে তার ওপর এর কোনো প্রভাব নেই। `RequestBodyLimitLayer` প্রতিটি handler-কে ঢাকে: `Content-Length` limit-এর চেয়ে বেশি হলে সঙ্গে সঙ্গে `413` দেয়, নইলে পড়ার সময় byte গুনে limit পেরোলেই পড়া ব্যর্থ করে। ক্লায়েন্ট `Content-Length` নিয়ে মিথ্যা বলতে বা বাদ দিতে পারে, তাই দ্বিতীয় যাচাইটি আছে। কোনোটিই না থাকলে একটি request process-কে যেকোনো পরিমাণ memory buffer করাতে পারে।
+**দুটি body limit, কারণ তারা আলাদা জিনিস আটকায়।** `DefaultBodyLimit::max` ঠিক করে axum-এর buffering extractor-গুলো (`Bytes`, `String`, `Json`, `Form`) কত বড় body নেবে; axum-এর নিজের default 2 MiB, তাই এই কল দিয়ে সেটি বদলান। যে handler নিজেই `Body` stream করে তার ওপর এর কোনো প্রভাব নেই। `RequestBodyLimitLayer` প্রতিটি handler-কে ঢাকে: `Content-Length` limit-এর চেয়ে বেশি হলে সঙ্গে সঙ্গে (layer 10) `413` দেয়, নইলে পড়ার সময় byte গুনে limit পেরোলেই পড়া ব্যর্থ করে। ক্লায়েন্ট `Content-Length` নিয়ে মিথ্যা বলতে বা বাদ দিতে পারে, তাই দ্বিতীয় যাচাইটি আছে। কোনোটিই না থাকলে একটি request process-কে যেকোনো পরিমাণ memory buffer করাতে পারে।
 
-**timeout ক্লায়েন্টকে মুক্তি দেয়, কাজকে অবশ্যম্ভাবীভাবে নয়।** সময় শেষ হলে `TimeoutLayer` handler-এর future drop করে, আর future থামে তার পরের `.await`-এ। যে কোড await করছে না, আপনার `tokio::spawn` করা task, এবং Postgres-এ ইতিমধ্যে পাঠানো SQL statement চলতেই থাকতে পারে। layer শুধু response তৈরি হওয়া পর্যন্ত সময় বাঁধে, পরে stream হয়ে বেরোনো body-কে নয় (সেজন্য tower-http-এ `ResponseBodyTimeoutLayer` আছে)। আপনার সামনে যা আছে তার timeout-এর নিচে limit রাখুন: Nginx 60 সেকেন্ড অপেক্ষা করলে ও আপনি 10 সেকেন্ড করলে ক্লায়েন্ট proxy-র `504`-এর বদলে আপনার JSON `408` পায়।
+**timeout ক্লায়েন্টকে মুক্তি দেয়, কিন্তু কাজ থামবে তা নিশ্চিত নয়।** সময় শেষ হলে `TimeoutLayer` handler-এর future drop করে, আর future থামে তার পরের `.await`-এ। যে কোড await করছে না, আপনার `tokio::spawn` করা task, এবং Postgres-এ ইতিমধ্যে পাঠানো SQL statement চলতেই থাকতে পারে। layer শুধু response তৈরি হওয়া পর্যন্ত সময় বাঁধে, পরে stream হয়ে বেরোনো body-কে নয় (সেজন্য tower-http-এ `ResponseBodyTimeoutLayer` আছে)। আপনার সামনে যা আছে তার timeout-এর নিচে limit রাখুন: Nginx 60 সেকেন্ড অপেক্ষা করলে ও আপনি 10 সেকেন্ড করলে ক্লায়েন্ট proxy-র `504`-এর বদলে আপনার JSON `408` পায়। এই রেসিপি `408` ব্যবহার করে, কিন্তু কিছু HTTP ক্লায়েন্ট `408` পেলে নিজে থেকে আবার চেষ্টা করে; তা আপনার API-র জন্য ভুল হলে `503` বা `504` বিকল্প, আর `TimeoutLayer::with_status_code` যেকোনো status নেয়।
 
 **panic লিক করবে না, আবার চুপও থাকবে না।** `CatchPanicLayer` handler-এর panic ধরে, `tracing::error!` দিয়ে log করে, আর একটি নির্দিষ্ট body পাঠায়। panic message-এ ফাইলের path, কোনো মান বা query থাকতে পারে, তাই তার কিছুই ক্লায়েন্টের কাছে যায় না। সেটি আপনার লগে ঠিকই থাকে, span-এর request id সহ। দুটি সীমা: binary `panic = "abort"` দিয়ে build হলে এটি কিছুই ধরতে পারে না, আর Rust-এর default panic hook এখনো message stderr-এ ছাপে, যেখানে operator সেটি আশা করেন।
 
@@ -378,19 +407,19 @@ response goes back up through 10, 9, 8 ... 1
 - এই রেসিপি সুনির্দিষ্ট origin তালিকাভুক্ত করে। origin মানে scheme, host ও port: `https://app.example.com` মেলে না `http://app.example.com` বা `https://app.example.com:8443`-এর সঙ্গে, আর wildcard subdomain নেই। তালিকার origin নিজের মান পায় `Access-Control-Allow-Origin`-এ (সঙ্গে `Vary: origin`); তালিকার বাইরের origin কোনো `Access-Control-Allow-Origin` header পায় না, তাই ব্রাউজার পড়া আটকে দেয়। `GET`-এর মতো সাধারণ cross-origin request সার্ভার তবুও চালায়; allowlist নিয়ন্ত্রণ করে পাতা কী দেখতে পাবে। preflight-এর উত্তরে method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) ও request header (`authorization`, `content-type`) তালিকাভুক্ত থাকে, এবং তা এক ঘণ্টা cache হতে পারে।
 - cookie ব্যবহার করলে এই layer-এ `.allow_credentials(true)` যোগ করুন। এটি গ্রহণযোগ্য কারণ origin-গুলো সুনির্দিষ্ট তালিকা; তালিকাই এটিকে নিরাপদ করে, তাই তালিকার বদলে কখনো mirror করা origin বসাবেন না।
 
-**request id লগে রাখুন।** layer 3-এর span বহন করে `request_id`, `method` ও `uri`, এবং request চলার সময় আপনার handler বা কোনো library-তে log হওয়া প্রতিটি event এর ভেতরে রেকর্ড হয়। `LOG_FORMAT=json` দিলে id এমন একটি field, যার ওপর filter করা যায়। উপরের `/boom` request-এর আসল log লাইন:
+**request id লগে রাখুন।** layer 3-এর span বহন করে `request_id`, `method` ও `path`, এবং request চলার সময় আপনার handler বা কোনো library-তে log হওয়া প্রতিটি event এর ভেতরে রেকর্ড হয়। `LOG_FORMAT=json` দিলে id এমন একটি field, যার ওপর filter করা যায়। span শুধু path রেকর্ড করে, query string কখনো নয়, কারণ তাতে token বা ব্যক্তিগত তথ্য থাকতে পারে। `/boom`-এ একটি request-এর আসল log লাইন:
 
 ```json
-{"timestamp":"2026-12-08T14:33:29.306287Z","level":"ERROR","fields":{"message":"handler panicked","panic":"kaboom: secret detail"},"target":"recipe_http_hardening","span":{"method":"GET","request_id":"d1dcf099-823c-4c45-b6ca-51d0b12a6d9d","uri":"/boom","name":"request"}}
+{"timestamp":"2026-12-08T14:42:42.966262Z","level":"ERROR","fields":{"message":"handler panicked","panic":"kaboom: secret detail"},"target":"recipe_http_hardening","span":{"method":"GET","path":"/boom","request_id":"0b27454a-126c-4bfc-ab00-6b48b8386aa9","name":"request"}}
 ```
 
 ক্লায়েন্ট একই id পেয়েছে `x-request-id` response header-এ, ফলে "ফেইল করেছে" একটি সার্চে পরিণত হয়। অন্য service-এ কল করার সময়ও id পাঠান, যাতে তাদের লগ জোড়া লাগে। header-টি বিশ্বাসযোগ্য নয়: `SetRequestId` ক্লায়েন্টের পাঠানো id রেখে দেয় (এতে gateway-র id বয়ে যেতে পারে, এবং টেস্টে `abc` পাঠানো হয়), তাই ক্লায়েন্ট যেকোনো মান বেছে নিতে পারে। এটি লগ খোঁজার জন্য ব্যবহার করুন, key, secret বা কোনো কিছুর প্রমাণ হিসেবে কখনো নয়।
 
-**Security header।** `x-content-type-options: nosniff` ব্রাউজারকে type আন্দাজ করে response-কে script হিসেবে চালানো থেকে আটকায়। `x-frame-options: DENY` অন্য সাইটকে পাতা frame-এ embed করতে দেয় না। `referrer-policy: no-referrer` URL-কে referrer হিসেবে পাঠানো বন্ধ করে। `if_not_present`-এর মানে handler নিজের মান বসালে layer তা মুছে দেয় না। JSON API-র এর বেশি তেমন লাগে না। `Strict-Transport-Security` বসানো উচিত যেখানে TLS শেষ হয় (সাধারণত proxy), আর HTML পরিবেশন করা পাতার দরকার `Content-Security-Policy`।
+**Security header।** `x-content-type-options: nosniff` ব্রাউজারকে type আন্দাজ করে response-কে script হিসেবে চালানো থেকে আটকায়। `x-frame-options: DENY` অন্য সাইটকে পাতা frame-এ embed করতে দেয় না। `referrer-policy: no-referrer` URL-কে referrer হিসেবে পাঠানো বন্ধ করে। `if_not_present`-এর মানে handler নিজের মান বসালে layer তা মুছে দেয় না। layer-টি error বানানো layer-গুলোর বাইরে থাকায় `408`, `413` ও `500` response-এও একই header থাকে। JSON API-র এর বেশি তেমন লাগে না। `Strict-Transport-Security` বসানো উচিত যেখানে TLS শেষ হয় (সাধারণত proxy), আর HTML পরিবেশন করা পাতার দরকার `Content-Security-Policy`।
 
 ## টেস্ট করুন \{#test-it}
 
-প্রতিটি টেস্ট router বানায় 100 ms timeout ও 1 KiB body limit দিয়ে, ফলে কিছুই বেশিক্ষণ অপেক্ষা করে না এবং বড় body-ও ছোট। প্রতিটি টেস্ট নিজস্ব Postgres ডেটাবেস পায়, তাই টেস্টগুলো সমান্তরালে চলে। 413 টেস্ট body দুবার পাঠায়: একবার `Content-Length` ছাড়া, যেখানে পড়ার সময় limit ধরা পড়ে, আরেকবার সঠিক `Content-Length` সহ, যেখানে layer কিছু পড়ার আগেই উত্তর দেয় এবং response mapper-কে তার plain text JSON-এ বদলাতে হয়।
+প্রতিটি টেস্ট router বানায় 100 ms timeout ও 1 KiB body limit দিয়ে, ফলে কিছুই বেশিক্ষণ অপেক্ষা করে না এবং বড় body-ও ছোট। প্রতিটি টেস্ট নিজস্ব Postgres ডেটাবেস পায়, তাই টেস্টগুলো সমান্তরালে চলে। একটি টেস্ট যাচাই করে যে তালিকাভুক্ত origin থেকে আসা `413` (`Content-Length` সহ), `408` ও `500` সবই `access-control-allow-origin` ও `nosniff` পায়। 413 টেস্ট body দুবার পাঠায়: একবার `Content-Length` ছাড়া, যেখানে পড়ার সময় limit ধরা পড়ে, আরেকবার সঠিক `Content-Length` সহ, যেখানে layer কিছু পড়ার আগেই উত্তর দেয় এবং response mapper-কে তার plain text JSON-এ বদলাতে হয়।
 
 ```rust title="tests/http_hardening.rs"
 use std::{io::Read, time::Duration};
@@ -591,6 +620,78 @@ async fn security_headers_present() {
     assert_eq!(header_str(&res, "referrer-policy"), Some("no-referrer"));
     db.teardown().await;
 }
+
+#[tokio::test]
+async fn error_responses_carry_cors_and_security_headers() {
+    let (app, db) = app().await;
+    let big = json!({ "text": "x".repeat(2048) }).to_string();
+    let with_origin = |mut req: Request<Body>| {
+        req.headers_mut()
+            .insert(header::ORIGIN, ORIGIN.parse().unwrap());
+        req
+    };
+
+    let cases = [
+        (
+            413,
+            with_origin(post_echo(
+                big.clone(),
+                &[("content-length", big.len().to_string())],
+            )),
+        ),
+        (408, with_origin(get("/slow"))),
+        (500, with_origin(get("/boom"))),
+    ];
+    for (status, req) in cases {
+        let res = send(&app, req).await;
+        assert_eq!(res.status, status);
+        assert_eq!(
+            header_str(&res, "access-control-allow-origin"),
+            Some(ORIGIN),
+            "{status} lacks ACAO"
+        );
+        assert_eq!(
+            header_str(&res, "x-content-type-options"),
+            Some("nosniff"),
+            "{status} lacks nosniff"
+        );
+        assert!(res.headers.get("x-request-id").is_some());
+    }
+    db.teardown().await;
+}
+```
+
+config parse করার সাধারণ unit test একই ফাইলে আছে, ডেটাবেস লাগে না:
+
+```rust title="src/lib.rs"
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins_must_be_exact() {
+        let ok = parse_origins("https://a.example, http://localhost:5173").unwrap();
+        assert_eq!(ok.len(), 2);
+        for bad in [
+            "*",
+            "https://a.example,*",
+            "https://a.example/",
+            "a.example",
+            "https://a.example/x",
+        ] {
+            assert!(parse_origins(bad).is_err(), "{bad} should be rejected");
+        }
+        let msg = parse_origins("*").unwrap_err().to_string();
+        assert!(msg.contains("`*` is not allowed"), "{msg}");
+    }
+
+    #[test]
+    fn timeout_must_be_a_positive_number() {
+        assert_eq!(parse_timeout("5").unwrap(), Duration::from_secs(5));
+        assert!(parse_timeout("0").is_err());
+        assert!(parse_timeout("abc").is_err());
+    }
+}
 ```
 
 service চালু করে টেস্ট চালান। এখানে শুধু Postgres লাগে।
@@ -605,8 +706,8 @@ cargo test -p recipe-http-hardening --all-features
 
 ## Production নোট \{#production-notes}
 
-- প্রতিটি পরিবেশে `CORS_ORIGINS` স্পষ্টভাবে সেট করুন। খালি তালিকা নিরাপদ, কারণ সে কোনো origin-কে অনুমতি দেয় না, আর ব্রাউজারের প্রথম ব্যর্থ কলই বলে দেয় কী বাদ পড়েছে।
-- `REQUEST_TIMEOUT_SECS` আপনার proxy-র timeout-এর নিচে রাখুন, আর body limit রাখুন সবচেয়ে বড় বৈধ request-এর মাপে, "যথেষ্ট বড়" ধরে নয়। বেশি দরকার এমন আপলোড endpoint-কে বড় limit সহ আলাদা router দেওয়া যায়।
+- প্রতিটি পরিবেশে `CORS_ORIGINS` স্পষ্টভাবে, সুনির্দিষ্ট origin হিসেবে সেট করুন (`https://app.example.com`, কোনো path নয়, `*` নয়); অন্য কিছু দিলে startup ব্যর্থ হয়। খালি তালিকা নিরাপদ, কারণ সে কোনো origin-কে অনুমতি দেয় না, আর ব্রাউজারের প্রথম ব্যর্থ কলই বলে দেয় কী বাদ পড়েছে।
+- `REQUEST_TIMEOUT_SECS` আপনার proxy-র timeout-এর নিচে রাখুন, আর body limit রাখুন সবচেয়ে বড় বৈধ request-এর মাপে, "যথেষ্ট বড়" ধরে নয়। ভেতরের router বাইরের limit বাড়াতে পারে না, কারণ বাইরের layer request আগে দেখে; তাই বেশি দরকার এমন আপলোড endpoint নেস্ট না করে নিজস্ব hardened router পায়: `harden(api, &cfg).merge(harden(uploads, &upload_cfg))`।
 - compress করুন একটি জায়গায়। Nginx বা CDN আগেই compress করলে `CompressionLayer` বাদ দিন; response-এ ইতিমধ্যে `content-encoding` থাকলে layer সেটি ছুঁয়ে দেখে না, তবে tune করার দুটি জায়গা থাকা একটি বেশি।
 - প্রতিটি error-এ request id log করুন এবং আপনার support template-এ সেটি রাখুন।
 
