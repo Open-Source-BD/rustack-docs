@@ -4,7 +4,7 @@ use std::{
 };
 
 use axum::{Router, body::Body, http::Request};
-use recipe_health_shutdown::{Health, demo_router, serve};
+use recipe_health_shutdown::{Health, ShutdownTimings, demo_router, serve};
 use recipes_core::testing::{TestDb, send};
 use sea_orm::Database;
 use serde_json::json;
@@ -25,7 +25,7 @@ async fn setup() -> (TestDb, Health, Router) {
 async fn start(
     app: Router,
     health: Health,
-    drain: Duration,
+    timings: ShutdownTimings,
 ) -> (String, oneshot::Sender<()>, JoinHandle<anyhow::Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -37,7 +37,7 @@ async fn start(
         async move {
             rx.await.ok();
         },
-        drain,
+        timings,
     ));
     (base, tx, server)
 }
@@ -90,14 +90,30 @@ async fn ready_is_503_when_db_gone() {
     assert_eq!(live.status, 200);
 }
 
+fn timings(grace_ms: u64, drain_ms: u64) -> ShutdownTimings {
+    ShutdownTimings {
+        readiness_grace: Duration::from_millis(grace_ms),
+        drain_timeout: Duration::from_millis(drain_ms),
+    }
+}
+
+/// A client that opens a new connection for every request.
+fn fresh_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn in_flight_request_finishes_on_shutdown() {
     let (db, health, app) = setup().await;
-    let (base, shutdown, server) = start(app, health, Duration::from_secs(5)).await;
+    let (base, shutdown, server) = start(app, health, timings(0, 5_000)).await;
+    let client = fresh_client();
 
-    let url = format!("{base}/slow?ms=300");
-    let request = tokio::spawn(async move { reqwest::get(url).await.unwrap() });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let url = format!("{base}/slow?ms=1000");
+    let request = tokio::spawn(async move { client.get(url).send().await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(200)).await;
     shutdown.send(()).unwrap();
 
     let res = request.await.unwrap();
@@ -113,61 +129,66 @@ async fn in_flight_request_finishes_on_shutdown() {
 #[tokio::test]
 async fn ready_reports_draining() {
     let (db, health, app) = setup().await;
-    let (base, shutdown, server) = start(app.clone(), health.clone(), Duration::from_secs(5)).await;
+    let (base, shutdown, server) = start(app, health.clone(), timings(1_000, 5_000)).await;
+    let (slow_client, ready, live, work, late) = (
+        fresh_client(),
+        fresh_client(),
+        fresh_client(),
+        fresh_client(),
+        fresh_client(),
+    );
     assert!(!health.draining.load(Ordering::Acquire));
 
-    let url = format!("{base}/slow?ms=400");
-    let request = tokio::spawn(async move { reqwest::get(url).await.unwrap() });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    shutdown.send(()).unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // The slow request is still running: this is the middle of the drain.
-    assert!(!request.is_finished());
-    assert!(health.draining.load(Ordering::Acquire));
-    let res = send(&app, get("/health/ready")).await;
-    assert_eq!(res.status, 503);
-    assert_eq!(
-        res.json,
-        json!({ "status": "unavailable", "checks": { "database": "draining" } })
-    );
-    // Liveness stays 200 while draining: the process is healthy, just leaving.
-    assert_eq!(send(&app, get("/health/live")).await.status, 200);
-
-    assert_eq!(request.await.unwrap().status(), 200);
-    server.await.unwrap().unwrap();
-    db.teardown().await;
-}
-
-#[tokio::test]
-async fn new_connections_are_refused_after_shutdown_starts() {
-    let (db, health, app) = setup().await;
-    let (base, shutdown, server) = start(app, health, Duration::from_secs(5)).await;
-    let url = format!("{base}/slow?ms=400");
-    let request = tokio::spawn(async move { reqwest::get(url).await.unwrap() });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let url = format!("{base}/slow?ms=2000");
+    let slow = tokio::spawn(async move { slow_client.get(url).send().await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(200)).await;
     shutdown.send(()).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let late = reqwest::Client::new()
+    // Inside the grace window: new connections still work, readiness already says draining.
+    let res = ready
+        .get(format!("{base}/health/ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({ "status": "unavailable", "checks": { "database": "draining" } })
+    );
+    let res = live
         .get(format!("{base}/health/live"))
         .send()
-        .await;
-    assert!(late.is_err(), "the listener no longer accepts connections");
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let res = work.get(format!("{base}/slow?ms=10")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
 
-    assert_eq!(request.await.unwrap().status(), 200);
+    // After the grace the listener is closed, while the slow request is still running.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(!slow.is_finished());
+    let refused = late.get(format!("{base}/health/live")).send().await;
+    assert!(
+        refused.is_err(),
+        "the listener no longer accepts connections"
+    );
+
+    assert_eq!(slow.await.unwrap().status(), 200);
     server.await.unwrap().unwrap();
     db.teardown().await;
 }
 
 #[tokio::test]
-async fn serve_gives_up_after_the_drain_timeout() {
+async fn serve_returns_after_the_drain_timeout() {
     let (db, health, app) = setup().await;
-    let (base, shutdown, server) = start(app, health, Duration::from_millis(100)).await;
+    let (base, shutdown, server) = start(app, health, timings(0, 100)).await;
+    let client = fresh_client();
 
     let url = format!("{base}/slow?ms=3000");
-    let request = tokio::spawn(async move { reqwest::get(url).await });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let request = tokio::spawn(async move { client.get(url).send().await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let started = Instant::now();
     shutdown.send(()).unwrap();
 
@@ -179,7 +200,7 @@ async fn serve_gives_up_after_the_drain_timeout() {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(
         !request.is_finished(),
-        "the request was abandoned, not answered"
+        "serve returned before the request completed"
     );
     request.abort();
     db.teardown().await;

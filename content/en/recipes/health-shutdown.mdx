@@ -37,7 +37,7 @@ When Postgres is unreachable (or does not answer within 2 seconds), readiness tu
 503  {"checks":{"database":"down"},"status":"unavailable"}
 ```
 
-When the process is told to stop, `serve` sets a `draining` flag, stops accepting connections and waits for running requests, up to a drain timeout you choose. From that moment readiness answers `503` with `"database":"draining"`.
+When the process is told to stop, `serve` sets a `draining` flag, keeps the listener open for a short readiness grace, stops accepting connections and waits for running requests, up to a drain timeout you choose. From that moment readiness answers `503` with `"database":"draining"`.
 
 ## Add the crates \{#add-the-crates}
 
@@ -198,28 +198,43 @@ pub async fn shutdown_signal() {
 </Step>
 <Step title="Serve, then drain">
 
-`serve` wraps `axum::serve(..).with_graceful_shutdown(..)`. The future you pass to `with_graceful_shutdown` is where the order is decided: first your `shutdown` future resolves, then the `draining` flag is set, and only then does that future finish, which is what makes Axum stop accepting connections. The highlighted lines are the hardening: the flag, and the `select!` that gives up when the drain timeout has passed. Without the second part, one request that never finishes keeps the process alive until the platform kills it.
+`serve` wraps `axum::serve(..).with_graceful_shutdown(..)` and takes a `ShutdownTimings` with two durations. The future you pass to `with_graceful_shutdown` is where the order is decided: your `shutdown` future resolves, the `draining` flag is set, the future sleeps for `readiness_grace` (the listener is still open and accepting), and only when it finishes does Axum stop accepting connections. The highlighted lines are the hardening: the flag and the grace sleep, and the `select!` that stops waiting once `drain_timeout` has passed, counted from the end of the grace. Without the second part, one request that never finishes keeps the process alive until the platform kills it.
 
-```rust title="src/lib.rs" {17-20,24-35}
+```rust title="src/lib.rs" {31-35,39-50}
+/// How long `serve` waits at each stage of a shutdown.
+#[derive(Clone, Copy, Debug)]
+pub struct ShutdownTimings {
+    /// After `draining` is set, keep accepting connections this long, so probes and load
+    /// balancers see readiness fail while the listener is still open. Use zero if a
+    /// `preStop` sleep already covers it.
+    pub readiness_grace: Duration,
+    /// After the grace, how long in-flight requests get to finish.
+    pub drain_timeout: Duration,
+}
+
 /// Serve `app` until `shutdown` resolves, then drain.
 ///
-/// In order: `shutdown` resolves, `health.draining` is set (so readiness answers 503
-/// `draining`), the listener stops accepting connections, and in-flight requests get up
-/// to `drain_timeout` to finish. If they do not, `serve` returns `Ok` anyway and the
-/// remaining requests are abandoned: they are cut off when the process exits.
+/// In order: `shutdown` resolves; `health.draining` is set (readiness answers 503
+/// `draining`); `readiness_grace` passes with the listener still open; the listener
+/// stops accepting connections; in-flight requests get up to `drain_timeout` to finish.
+/// If they do not, `serve` returns `Ok` anyway. It does not cancel them: axum runs each
+/// connection in its own task, so those handlers keep running (and may still answer)
+/// until the Tokio runtime shuts down, normally when `main` returns.
 pub async fn serve(
     listener: TcpListener,
     app: Router,
     health: Health,
     shutdown: impl Future<Output = ()> + Send + 'static,
-    drain_timeout: Duration,
+    timings: ShutdownTimings,
 ) -> anyhow::Result<()> {
     let (draining_tx, draining_rx) = oneshot::channel::<()>();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         shutdown.await;
-        // Flag first: by the time the listener closes, readiness already says "draining".
+        // Flag first, then wait: readiness says "draining" while the listener is still open.
         health.draining.store(true, Ordering::Release);
-        tracing::info!("shutdown requested: draining");
+        tracing::info!(grace = ?timings.readiness_grace, "shutdown requested: draining");
+        tokio::time::sleep(timings.readiness_grace).await;
+        // Returning from this future is what makes axum stop accepting connections.
         draining_tx.send(()).ok();
     });
     let server = std::pin::pin!(server.into_future());
@@ -228,12 +243,12 @@ pub async fn serve(
         result = server => result?,
         () = async {
             if draining_rx.await.is_ok() {
-                tokio::time::sleep(drain_timeout).await;
+                tokio::time::sleep(timings.drain_timeout).await;
             } else {
                 std::future::pending::<()>().await;
             }
         } => {
-            tracing::warn!(?drain_timeout, "drain timeout reached: abandoning in-flight requests");
+            tracing::warn!(drain_timeout = ?timings.drain_timeout, "drain timeout reached: not waiting for in-flight requests any longer");
         }
     }
     Ok(())
@@ -243,7 +258,7 @@ pub async fn serve(
 </Step>
 <Step title="Add the demo route and run it">
 
-`/slow?ms=300` is the request that is still running when shutdown starts. `demo_router` adds it next to the health routes; in a real service you call `routes(health)` and merge it into your own router. The example binary wires the pieces: tracing, the database, one `Health` shared by the router and by `serve`, and `shutdown_signal()` as the shutdown future. It uses a 20 second drain timeout.
+`/slow?ms=300` is the request that is still running when shutdown starts. `demo_router` adds it next to the health routes; in a real service you call `routes(health)` and merge it into your own router. The example binary wires the pieces: tracing, the database, one `Health` shared by the router and by `serve`, and `shutdown_signal()` as the shutdown future. It uses a 5 second readiness grace and a 20 second drain timeout.
 
 ```rust title="src/lib.rs"
 #[cfg(feature = "demo")]
@@ -280,7 +295,7 @@ pub fn demo_router(health: Health) -> Router {
 //! `cargo run -p recipe-health-shutdown --example serve --features demo`
 use std::time::Duration;
 
-use recipe_health_shutdown::{Health, demo_router, serve, shutdown_signal};
+use recipe_health_shutdown::{Health, ShutdownTimings, demo_router, serve, shutdown_signal};
 use recipes_core::{Config, init_tracing};
 use sea_orm::Database;
 
@@ -293,14 +308,11 @@ async fn main() -> anyhow::Result<()> {
     let app = demo_router(health.clone());
     let listener = tokio::net::TcpListener::bind(&config.app_addr).await?;
     tracing::info!(addr = %config.app_addr, "listening");
-    serve(
-        listener,
-        app,
-        health,
-        shutdown_signal(),
-        Duration::from_secs(20),
-    )
-    .await
+    let timings = ShutdownTimings {
+        readiness_grace: Duration::from_secs(5),
+        drain_timeout: Duration::from_secs(20),
+    };
+    serve(listener, app, health, shutdown_signal(), timings).await
 }
 ```
 
@@ -336,6 +348,7 @@ livenessProbe:
 readinessProbe:
   httpGet: { path: /health/ready, port: 3000 }
   periodSeconds: 5
+  timeoutSeconds: 3
   failureThreshold: 2
 terminationGracePeriodSeconds: 30
 ```
@@ -348,22 +361,24 @@ terminationGracePeriodSeconds: 30
 
 **What happens when Kubernetes stops a pod.** In order: the pod is marked Terminating; it is removed from the Service endpoints (this and the next steps start at the same time, and the endpoint change takes a moment to reach every proxy and load balancer); a `preStop` hook, if you have one, runs; then the container's main process gets `SIGTERM`; then Kubernetes waits until `terminationGracePeriodSeconds` (30 seconds by default, counted from the start of the termination, so the `preStop` time counts too) and sends `SIGKILL`, which cannot be caught. Everything your process needs to do on shutdown must fit before that deadline.
 
-**The drain timeout must be shorter than the grace period.** `serve` waits for in-flight requests for at most `drain_timeout`. If that is longer than the time left in `terminationGracePeriodSeconds`, the platform kills the process in the middle of the drain and the requests you were waiting for fail anyway, with no log line from you. Leave room for the `preStop` time and for what runs after `serve` returns (closing the database pool, flushing logs). With the default 30 second grace period, 20 seconds (as in the example) leaves a 10 second margin. The same rule applies to systemd (`TimeoutStopSec`) and `docker stop` (10 seconds by default, `--time` changes it), as in [Deployment](/docs/production/deployment). Choose the drain timeout above your slowest legitimate request, and above the request timeout from [HTTP Hardening](/docs/recipes/http-hardening) if you use it.
+**The shutdown timings must fit inside the grace period.** `serve` spends `readiness_grace`, then waits for in-flight requests for at most `drain_timeout`. The rule is: `preStop` + `readiness_grace` + `drain_timeout` + cleanup must be less than `terminationGracePeriodSeconds`. With the default 30 seconds and the example's values, 5 + 20 < 30 leaves 5 seconds for closing the database pool and flushing logs (the example has no `preStop`; if you add one, shorten the other numbers). If the total is longer, the platform kills the process in the middle of the drain and the requests you were waiting for fail anyway, with no log line from you. The same rule applies to systemd (`TimeoutStopSec`) and `docker stop` (10 seconds by default, `--time` changes it), as in [Deployment](/docs/production/deployment). Choose the drain timeout above your slowest legitimate request, and above the request timeout from [HTTP Hardening](/docs/recipes/http-hardening) if you use it.
 
-**The exact order inside `serve`.** (1) The `shutdown` future resolves. (2) `draining` is set to `true`; from now on `/health/ready` answers `503` with `"database":"draining"`. (3) The listener stops accepting connections; connections with no request running are closed, and a connection with a request in flight is closed once that request is done. (4) `serve` waits for those requests. (5) If they all finish, `serve` returns `Ok(())`. If `drain_timeout` passes first, `serve` logs a warning and returns `Ok(())` anyway, and the requests still running are abandoned: `serve` does not wait for them or answer them. They are cut off when the process exits, which in the example is right after `serve` returns, because `main` ends and the Tokio runtime shuts down. The timer for `drain_timeout` starts at step 2.
+**The exact order inside `serve`.** (1) The `shutdown` future resolves. (2) `draining` is set to `true`; from now on `/health/ready` answers `503` with `"database":"draining"`. (3) For `readiness_grace` the listener stays open: new connections are accepted and served, and `/health/live` and your normal routes still answer. (4) The listener stops accepting connections; connections with no request running are closed, and a connection with a request in flight is closed once that request is done. (5) `serve` waits for those requests, for at most `drain_timeout`, counted from step 4. (6) If they all finish, `serve` returns `Ok(())`. If the timeout passes first, `serve` logs a warning and returns `Ok(())` anyway. It does not cancel the requests still running: axum runs each connection in its own task, and dropping the `serve` future does not stop those tasks. Their handlers keep running, and may still answer, until the Tokio runtime shuts down, which normally happens when `main` returns. Anything you do after `serve` returns (closing the database pool, for one) runs alongside them, so those handlers can see a closed pool.
 
-**Be honest about what `draining` can do.** Steps 2 and 3 happen back to back, in the same task, so there is almost no time in which the listener is still open and readiness already says `503`. What the flag guarantees is the order, not a long gap, and it is useful to code in the same process that reads it (the readiness handler, or a handler of yours that wants to refuse new work while draining). Over the network, once the listener is closed a new connection is refused, and a refused connection also fails a readiness probe, so the load balancer stops sending traffic either way. The test `new_connections_are_refused_after_shutdown_starts` checks that. What actually keeps requests from landing on a pod that is leaving is the platform side. For Kubernetes, the common fix for the endpoint-propagation delay is a `preStop` sleep of a few seconds, which keeps the process running (and still serving) while proxies learn that the pod is going away:
+**Why there is a readiness grace.** Marking readiness as failed does not stop traffic at once. A kubelet probes every `periodSeconds` and needs `failureThreshold` failures, and a load balancer has its own interval and threshold. The endpoint change also takes a moment to reach every proxy. During that time requests still arrive, and if the listener were already closed they would get connection errors. `readiness_grace` keeps the listener open and serving while the flag is up, so the probes see `503` and the proxies move away. Set it to the time your platform needs to notice, a few seconds. If a `preStop` sleep already gives you that delay (the next paragraph), set `readiness_grace` to zero instead of waiting twice. With `readiness_grace: 0` the flag is set and the listener closes straight away, and over the network a refused connection is the only signal. The test `ready_reports_draining` shows the grace working over real TCP: about 100 ms after the trigger, `/health/ready` is `503` with `draining`, while `/health/live` and a normal request on new connections still return `200`; after the grace, new connections are refused while a slow request is still finishing.
+
+A `preStop` hook is the platform's own way to get the same delay, and works for any binary. The `exec` form needs a `sleep` executable in the image, which a distroless or `scratch` image does not have; from Kubernetes 1.30 the built-in `sleep` action needs no executable:
 
 ```yaml title="deployment.yaml"
 lifecycle:
   preStop:
-    exec:
-      command: ["sleep", "5"]
+    sleep:
+      seconds: 5
 ```
 
-Count those 5 seconds inside the grace period when you choose the drain timeout.
+Count `preStop` seconds inside the grace period too.
 
-**Make sure SIGTERM reaches your process.** In a Dockerfile, `CMD ["./server"]` (exec form) makes your binary PID 1 and it receives `SIGTERM`. `CMD ./server` (shell form) starts a shell as PID 1, which does not forward the signal, so the process is killed with `SIGKILL` after the grace period and the drain never runs.
+**Make sure SIGTERM reaches your process.** In a Dockerfile, `CMD ["./server"]` (exec form) makes your binary PID 1 and it receives `SIGTERM`. `CMD ./server` (shell form) starts a shell as PID 1, which may not forward the signal; exec form avoids the question. If the signal does not arrive, the process is killed with `SIGKILL` after the grace period and the drain never runs.
 
 **Keep the probes private and boring.** The responses say `up`, `down` or `draining` and nothing else: no error text, no hostnames, no versions. They need no authentication, because the kubelet and load balancers cannot log in, so do not route `/health/*` through a public ingress if you can avoid it, and do not put the checks behind your auth middleware.
 
@@ -371,10 +386,9 @@ Count those 5 seconds inside the grace period when you choose the drain timeout.
 
 Each test gets its own Postgres database from `TestDb`, so they run in parallel. The two probe tests call the router directly. `ready_is_503_when_db_gone` opens a separate connection, drops the database with `FORCE` (which terminates that connection) and expects a `503` within 3 seconds, with liveness still `200`. The shutdown tests bind a real listener on `127.0.0.1:0`, call it with `reqwest`, and trigger the shutdown with a `oneshot` channel:
 
-- `in_flight_request_finishes_on_shutdown`: a 300 ms `/slow` request, shutdown after 50 ms; the client still gets `200` and `serve` returns `Ok`.
-- `ready_reports_draining`: while a slow request is still running, readiness is `503` with `draining`, and liveness stays `200`. It calls the router in-process, as the "be honest" paragraph above explains.
-- `new_connections_are_refused_after_shutdown_starts`: a new connection during the drain fails.
-- `serve_gives_up_after_the_drain_timeout`: with a 100 ms drain timeout and a 3 second request, `serve` returns `Ok` well before the request could finish, and the request has not been answered.
+- `in_flight_request_finishes_on_shutdown`: a 1 second `/slow` request, shutdown after 200 ms; the client still gets `200` and `serve` returns `Ok`.
+- `ready_reports_draining`: with a 1 second readiness grace, about 100 ms after the trigger a new connection to `/health/ready` gets `503` with `draining`, while `/health/live` and a normal `/slow` request on new connections still get `200`. After the grace, new connections are refused while a slow request is still running, and that request still ends with `200`.
+- `serve_returns_after_the_drain_timeout`: with a 100 ms drain timeout and a 3 second request, `serve` returns `Ok` well before the request could finish; the request had not completed when `serve` returned.
 
 ```rust title="tests/health_shutdown.rs"
 use std::{
@@ -383,7 +397,7 @@ use std::{
 };
 
 use axum::{Router, body::Body, http::Request};
-use recipe_health_shutdown::{Health, demo_router, serve};
+use recipe_health_shutdown::{Health, ShutdownTimings, demo_router, serve};
 use recipes_core::testing::{TestDb, send};
 use sea_orm::Database;
 use serde_json::json;
@@ -404,7 +418,7 @@ async fn setup() -> (TestDb, Health, Router) {
 async fn start(
     app: Router,
     health: Health,
-    drain: Duration,
+    timings: ShutdownTimings,
 ) -> (String, oneshot::Sender<()>, JoinHandle<anyhow::Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -416,7 +430,7 @@ async fn start(
         async move {
             rx.await.ok();
         },
-        drain,
+        timings,
     ));
     (base, tx, server)
 }
@@ -469,14 +483,30 @@ async fn ready_is_503_when_db_gone() {
     assert_eq!(live.status, 200);
 }
 
+fn timings(grace_ms: u64, drain_ms: u64) -> ShutdownTimings {
+    ShutdownTimings {
+        readiness_grace: Duration::from_millis(grace_ms),
+        drain_timeout: Duration::from_millis(drain_ms),
+    }
+}
+
+/// A client that opens a new connection for every request.
+fn fresh_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn in_flight_request_finishes_on_shutdown() {
     let (db, health, app) = setup().await;
-    let (base, shutdown, server) = start(app, health, Duration::from_secs(5)).await;
+    let (base, shutdown, server) = start(app, health, timings(0, 5_000)).await;
+    let client = fresh_client();
 
-    let url = format!("{base}/slow?ms=300");
-    let request = tokio::spawn(async move { reqwest::get(url).await.unwrap() });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let url = format!("{base}/slow?ms=1000");
+    let request = tokio::spawn(async move { client.get(url).send().await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(200)).await;
     shutdown.send(()).unwrap();
 
     let res = request.await.unwrap();
@@ -492,61 +522,66 @@ async fn in_flight_request_finishes_on_shutdown() {
 #[tokio::test]
 async fn ready_reports_draining() {
     let (db, health, app) = setup().await;
-    let (base, shutdown, server) = start(app.clone(), health.clone(), Duration::from_secs(5)).await;
+    let (base, shutdown, server) = start(app, health.clone(), timings(1_000, 5_000)).await;
+    let (slow_client, ready, live, work, late) = (
+        fresh_client(),
+        fresh_client(),
+        fresh_client(),
+        fresh_client(),
+        fresh_client(),
+    );
     assert!(!health.draining.load(Ordering::Acquire));
 
-    let url = format!("{base}/slow?ms=400");
-    let request = tokio::spawn(async move { reqwest::get(url).await.unwrap() });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    shutdown.send(()).unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // The slow request is still running: this is the middle of the drain.
-    assert!(!request.is_finished());
-    assert!(health.draining.load(Ordering::Acquire));
-    let res = send(&app, get("/health/ready")).await;
-    assert_eq!(res.status, 503);
-    assert_eq!(
-        res.json,
-        json!({ "status": "unavailable", "checks": { "database": "draining" } })
-    );
-    // Liveness stays 200 while draining: the process is healthy, just leaving.
-    assert_eq!(send(&app, get("/health/live")).await.status, 200);
-
-    assert_eq!(request.await.unwrap().status(), 200);
-    server.await.unwrap().unwrap();
-    db.teardown().await;
-}
-
-#[tokio::test]
-async fn new_connections_are_refused_after_shutdown_starts() {
-    let (db, health, app) = setup().await;
-    let (base, shutdown, server) = start(app, health, Duration::from_secs(5)).await;
-    let url = format!("{base}/slow?ms=400");
-    let request = tokio::spawn(async move { reqwest::get(url).await.unwrap() });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let url = format!("{base}/slow?ms=2000");
+    let slow = tokio::spawn(async move { slow_client.get(url).send().await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(200)).await;
     shutdown.send(()).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let late = reqwest::Client::new()
+    // Inside the grace window: new connections still work, readiness already says draining.
+    let res = ready
+        .get(format!("{base}/health/ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({ "status": "unavailable", "checks": { "database": "draining" } })
+    );
+    let res = live
         .get(format!("{base}/health/live"))
         .send()
-        .await;
-    assert!(late.is_err(), "the listener no longer accepts connections");
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let res = work.get(format!("{base}/slow?ms=10")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
 
-    assert_eq!(request.await.unwrap().status(), 200);
+    // After the grace the listener is closed, while the slow request is still running.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(!slow.is_finished());
+    let refused = late.get(format!("{base}/health/live")).send().await;
+    assert!(
+        refused.is_err(),
+        "the listener no longer accepts connections"
+    );
+
+    assert_eq!(slow.await.unwrap().status(), 200);
     server.await.unwrap().unwrap();
     db.teardown().await;
 }
 
 #[tokio::test]
-async fn serve_gives_up_after_the_drain_timeout() {
+async fn serve_returns_after_the_drain_timeout() {
     let (db, health, app) = setup().await;
-    let (base, shutdown, server) = start(app, health, Duration::from_millis(100)).await;
+    let (base, shutdown, server) = start(app, health, timings(0, 100)).await;
+    let client = fresh_client();
 
     let url = format!("{base}/slow?ms=3000");
-    let request = tokio::spawn(async move { reqwest::get(url).await });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let request = tokio::spawn(async move { client.get(url).send().await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let started = Instant::now();
     shutdown.send(()).unwrap();
 
@@ -558,7 +593,7 @@ async fn serve_gives_up_after_the_drain_timeout() {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(
         !request.is_finished(),
-        "the request was abandoned, not answered"
+        "serve returned before the request completed"
     );
     request.abort();
     db.teardown().await;
@@ -578,7 +613,7 @@ cargo test -p recipe-health-shutdown --all-features
 ## Production notes \{#production-notes}
 
 - Point `livenessProbe` at `/health/live` and `readinessProbe` at `/health/ready`. Do not use one endpoint for both.
-- Keep `drain_timeout` plus any `preStop` sleep below `terminationGracePeriodSeconds` (or `TimeoutStopSec`, or the `docker stop` time).
+- Keep `preStop` + `readiness_grace` + `drain_timeout` + cleanup below `terminationGracePeriodSeconds` (or `TimeoutStopSec`, or the `docker stop` time): 5 + 20 < 30 in the example. If a `preStop` sleep already covers the delay, set `readiness_grace` to zero.
 - Use the exec form of `CMD`/`ENTRYPOINT` so the binary is PID 1 and gets `SIGTERM`.
 - Log when shutdown starts and when the drain ends or times out; both are in this code, so a slow deploy leaves a trail.
 - After `serve` returns, close the database pool and flush any buffered work (a queue, a log exporter) before `main` ends.
@@ -589,7 +624,7 @@ When the database is unreachable, a liveness probe that pings it makes the platf
 </Callout>
 
 <Callout type="note" title="Long-lived connections need their own plan">
-`serve` waits for requests to finish. A WebSocket or a server-sent events stream is one request that may never finish, so it will always use up the whole drain timeout. Close those connections yourself when `draining` is set, or accept that they are cut off after the timeout.
+A server-sent events stream (or any streaming response) is one request that may never finish, so it holds the drain until `drain_timeout`. A WebSocket behaves differently: after the HTTP upgrade it runs in its own task, which graceful shutdown does not track, so it does not hold the drain and is dropped when the process exits. In both cases, watch `draining` (or a `CancellationToken`) and close those connections yourself, with a proper close message for WebSockets, instead of relying on the process exit.
 </Callout>
 
 ## Alternatives \{#alternatives}

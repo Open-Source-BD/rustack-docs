@@ -1,7 +1,7 @@
 //! `cargo run -p recipe-health-shutdown --example serve --features demo`
 use std::time::Duration;
 
-use recipe_health_shutdown::{Health, demo_router, serve, shutdown_signal};
+use recipe_health_shutdown::{Health, ShutdownTimings, demo_router, serve, shutdown_signal};
 use recipes_core::{Config, init_tracing};
 use sea_orm::Database;
 
@@ -14,12 +14,9 @@ async fn main() -> anyhow::Result<()> {
     let app = demo_router(health.clone());
     let listener = tokio::net::TcpListener::bind(&config.app_addr).await?;
     tracing::info!(addr = %config.app_addr, "listening");
-    serve(
-        listener,
-        app,
-        health,
-        shutdown_signal(),
-        Duration::from_secs(20),
-    )
-    .await
+    let timings = ShutdownTimings {
+        readiness_grace: Duration::from_secs(5),
+        drain_timeout: Duration::from_secs(20),
+    };
+    serve(listener, app, health, shutdown_signal(), timings).await
 }

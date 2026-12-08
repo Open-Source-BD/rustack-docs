@@ -108,25 +108,40 @@ pub async fn shutdown_signal() {
     }
 }
 
+/// How long `serve` waits at each stage of a shutdown.
+#[derive(Clone, Copy, Debug)]
+pub struct ShutdownTimings {
+    /// After `draining` is set, keep accepting connections this long, so probes and load
+    /// balancers see readiness fail while the listener is still open. Use zero if a
+    /// `preStop` sleep already covers it.
+    pub readiness_grace: Duration,
+    /// After the grace, how long in-flight requests get to finish.
+    pub drain_timeout: Duration,
+}
+
 /// Serve `app` until `shutdown` resolves, then drain.
 ///
-/// In order: `shutdown` resolves, `health.draining` is set (so readiness answers 503
-/// `draining`), the listener stops accepting connections, and in-flight requests get up
-/// to `drain_timeout` to finish. If they do not, `serve` returns `Ok` anyway and the
-/// remaining requests are abandoned: they are cut off when the process exits.
+/// In order: `shutdown` resolves; `health.draining` is set (readiness answers 503
+/// `draining`); `readiness_grace` passes with the listener still open; the listener
+/// stops accepting connections; in-flight requests get up to `drain_timeout` to finish.
+/// If they do not, `serve` returns `Ok` anyway. It does not cancel them: axum runs each
+/// connection in its own task, so those handlers keep running (and may still answer)
+/// until the Tokio runtime shuts down, normally when `main` returns.
 pub async fn serve(
     listener: TcpListener,
     app: Router,
     health: Health,
     shutdown: impl Future<Output = ()> + Send + 'static,
-    drain_timeout: Duration,
+    timings: ShutdownTimings,
 ) -> anyhow::Result<()> {
     let (draining_tx, draining_rx) = oneshot::channel::<()>();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         shutdown.await;
-        // Flag first: by the time the listener closes, readiness already says "draining".
+        // Flag first, then wait: readiness says "draining" while the listener is still open.
         health.draining.store(true, Ordering::Release);
-        tracing::info!("shutdown requested: draining");
+        tracing::info!(grace = ?timings.readiness_grace, "shutdown requested: draining");
+        tokio::time::sleep(timings.readiness_grace).await;
+        // Returning from this future is what makes axum stop accepting connections.
         draining_tx.send(()).ok();
     });
     let server = std::pin::pin!(server.into_future());
@@ -135,12 +150,12 @@ pub async fn serve(
         result = server => result?,
         () = async {
             if draining_rx.await.is_ok() {
-                tokio::time::sleep(drain_timeout).await;
+                tokio::time::sleep(timings.drain_timeout).await;
             } else {
                 std::future::pending::<()>().await;
             }
         } => {
-            tracing::warn!(?drain_timeout, "drain timeout reached: abandoning in-flight requests");
+            tracing::warn!(drain_timeout = ?timings.drain_timeout, "drain timeout reached: not waiting for in-flight requests any longer");
         }
     }
     Ok(())
