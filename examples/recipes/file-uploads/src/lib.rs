@@ -17,7 +17,7 @@ use axum::{
 use object_store::{ObjectStore, signer::Signer};
 use recipes_core::AppState;
 
-pub use names::{content_disposition, original_name};
+pub use names::{content_disposition, original_name, with_extension};
 pub use storage::{S3Config, Storage, StorageConfig, build_store, s3_store};
 
 #[derive(Clone)]

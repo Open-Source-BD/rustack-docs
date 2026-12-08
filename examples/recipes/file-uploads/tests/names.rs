@@ -1,4 +1,4 @@
-use recipe_file_uploads::{content_disposition, original_name};
+use recipe_file_uploads::{content_disposition, original_name, with_extension};
 
 #[test]
 fn original_name_keeps_only_the_last_path_segment() {
@@ -16,6 +16,24 @@ fn original_name_strips_control_characters_and_is_capped() {
     let name = original_name(&long);
     assert_eq!(name.chars().count(), 255);
     assert!(name.chars().all(|c| c == 'é'));
+}
+
+#[test]
+fn original_name_strips_invisible_formatting_characters() {
+    // U+202E (right-to-left override) would display this as "invexe.png".
+    assert_eq!(original_name("inv\u{202E}gnp.exe"), "invgnp.exe");
+    assert_eq!(original_name("a\u{200B}b\u{FEFF}.png"), "ab.png");
+}
+
+#[test]
+fn with_extension_uses_the_detected_type() {
+    assert_eq!(with_extension("x.html", "png"), "x.png");
+    assert_eq!(
+        with_extension("report.final.pdf", "pdf"),
+        "report.final.pdf"
+    );
+    assert_eq!(with_extension("noext", "png"), "noext.png");
+    assert_eq!(with_extension(".hidden", "png"), ".hidden.png");
 }
 
 #[test]

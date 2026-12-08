@@ -216,6 +216,8 @@ async fn pdf_is_accepted_and_typed_from_its_bytes() {
     assert_eq!(res.status, 201, "{:?}", res.json);
     // The name says text, the client said image/png; the bytes say PDF.
     assert_eq!(res.json["content_type"], "application/pdf");
+    // The stored name gets the detected type's extension too.
+    assert_eq!(res.json["original_name"], "notes.pdf");
     let row = upload::Entity::find()
         .one(&ctx.db.db)
         .await

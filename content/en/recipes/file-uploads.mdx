@@ -67,7 +67,7 @@ The code in these steps is the finished, tested crate. Highlighted lines are the
 <Steps>
 <Step title="Create the table">
 
-One row per stored file. `id` is a UUID that the server generates, and the storage key is built from it (`uploads/{id}.{ext}`), so a key in the bucket always leads back to its row. `key`, `content_type` and `size` are all decided by the server; `original_name` is the only value that comes from the client, and it is a label for display.
+One row per stored file. `id` is a UUID that the server generates, and the storage key is built from it (`uploads/{id}.{ext}`), so a key in the bucket always leads back to its row. `key`, `content_type` and `size` are all decided by the server; `original_name` is the only value that comes from the client, and it is a label for display. The migration has an explicit, dated name: `DeriveMigrationName` would name it after the file (`migration`), and two crates migrating one database would then have two different migrations with the same name. Each recipe creates its own tables; they are not shared between recipes.
 
 ```rust title="src/migration.rs"
 //! The `uploads` table: one row per stored object.
@@ -83,8 +83,13 @@ impl MigratorTrait for Migrator {
     }
 }
 
-#[derive(DeriveMigrationName)]
 struct CreateUploads;
+
+impl MigrationName for CreateUploads {
+    fn name(&self) -> &str {
+        "m20261207_000003_create_uploads"
+    }
+}
 
 #[async_trait::async_trait]
 impl MigrationTrait for CreateUploads {
@@ -144,6 +149,8 @@ impl ActiveModelBehavior for ActiveModel {}
 <Step title="Choose the storage">
 
 `StorageConfig::from_env` reads `STORAGE=local|s3` and what that storage needs: `LOCAL_STORAGE_DIR` for local, and `S3_BUCKET`, `S3_REGION`, an optional `S3_ENDPOINT` (for MinIO, SeaweedFS, R2 and other S3-compatible services) and the optional `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for S3. `from_lookup` does the work with a function in place of the environment, so the tests check it without touching process-wide variables.
+
+`AmazonS3Builder::from_env` also reads every other `AWS_*` variable (`AWS_ENDPOINT`, `AWS_SESSION_TOKEN`, `AWS_ALLOW_HTTP`, `AWS_SKIP_SIGNATURE`, …). The settings applied after it win, but anything they don't set comes from the environment, including from `.env`, which `Config::from_env` loads. Keep stray `AWS_*` variables out of the service's environment.
 
 `build_store` returns the store and, next to it, a `Signer` for presigned URLs when the backend has one. S3 does; a local directory does not. Keeping the two side by side means the handler never has to ask which backend it got. The highlighted lines are the hardening: the secret key never appears in a `Debug` print (logs), half a key pair is a startup error instead of a confusing `403` later, and plain HTTP is allowed only when the endpoint itself is `http://`.
 
@@ -276,7 +283,7 @@ pub fn s3_store(cfg: &S3Config) -> anyhow::Result<AmazonS3> {
 </Step>
 <Step title="Keep the client's file name as a label">
 
-The client's file name is stored for display and for the download's `Content-Disposition`, and nothing else. `original_name` keeps the last path segment (split on `/` and `\`, because some clients send a full Windows path), strips control characters and caps the length at 255 characters, so `../../etc/passwd.png` becomes `passwd.png`.
+The client's file name is stored for display and for the download's `Content-Disposition`, and nothing else. `original_name` keeps the last path segment (split on `/` and `\`, because some clients send a full Windows path), strips control characters and invisible formatting characters, and caps the length at 255 characters, so `../../etc/passwd.png` becomes `passwd.png`. The invisible ones are a display trick: a right-to-left override (U+202E) makes `inv\u{202E}gnp.exe` show as `invexe.png` in a file list. `with_extension` replaces the name's extension with the one of the detected type.
 
 `content_disposition` builds the download header. A name is user input placed inside a header, so it must not be able to end the quoted string (`"`), escape it (`\`) or end the header (CR, LF). `filename` is an ASCII fallback with every such character, and every non-ASCII character, replaced by `_`. `filename*` carries the real name percent-encoded as UTF-8 (RFC 6266 and RFC 5987), which modern browsers prefer.
 
@@ -287,13 +294,14 @@ use axum::http::HeaderValue;
 
 const MAX_NAME_CHARS: usize = 255;
 
-/// The name to store and show: the last path segment, without control characters,
-/// at most 255 characters. It is a label only; the storage key is a fresh UUID.
+/// The name to store and show: the last path segment, without control characters or
+/// invisible formatting characters, at most 255 characters. It is a label only; the
+/// storage key is a fresh UUID.
 pub fn original_name(raw: &str) -> String {
     let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
     let name: String = last
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !is_invisible(*c))
         .take(MAX_NAME_CHARS)
         .collect();
     let name = name.trim();
@@ -302,6 +310,29 @@ pub fn original_name(raw: &str) -> String {
     } else {
         name.to_string()
     }
+}
+
+/// Bidirectional overrides and zero-width characters: they change how a name is
+/// displayed, so `inv\u{202E}gnp.exe` would show as `invexe.png`.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// `name` with its extension replaced by `ext`, the one of the detected type. A name
+/// with no extension (or only a leading dot, such as `.hidden`) gets `.ext` appended.
+pub fn with_extension(name: &str, ext: &str) -> String {
+    let stem = match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => name,
+    };
+    format!("{stem}.{ext}")
 }
 
 /// `attachment; filename="..."; filename*=UTF-8''...` (RFC 6266).
@@ -378,7 +409,7 @@ use axum::{
 use object_store::{ObjectStore, signer::Signer};
 use recipes_core::AppState;
 
-pub use names::{content_disposition, original_name};
+pub use names::{content_disposition, original_name, with_extension};
 pub use storage::{S3Config, Storage, StorageConfig, build_store, s3_store};
 
 #[derive(Clone)]
@@ -417,16 +448,16 @@ pub fn router(state: UploadsState) -> Router {
 </Step>
 <Step title="Stream the upload to storage">
 
-`create_upload` takes the `Multipart` stream as a `Result`, so a request that is not `multipart/form-data` gets the JSON `400` instead of axum's plain-text rejection. It looks for the field named `file`; any field before it is skipped, which still reads it, so the body limit applies.
+`create_upload` takes the `Multipart` stream as a `Result`, so a request that is not `multipart/form-data` gets the JSON `400` instead of axum's plain-text rejection. It looks for the field named `file`; any field before it is skipped, which still reads it, so the body limit applies. Only the first `file` field is stored; the handler answers as soon as it is.
 
 `store_file` then does the work in this order:
 
 1. Read the first 512 bytes (or the whole file, if it is shorter) and check the type. Nothing has been stored yet, so a rejected file costs nothing to clean up.
-2. Make the key: `uploads/{uuid}.{ext}`, with the extension of the detected type.
+2. Make the key: `uploads/{uuid}.{ext}`, with the extension of the detected type, and give `original_name` that extension too.
 3. Start a multipart upload and stream the rest of the field into it, counting bytes. The chunk that would cross `max_bytes` is never written; the upload is aborted and the answer is `413`.
 4. Complete the upload, then insert the row. If the insert fails, delete the object.
 
-```rust title="src/handlers.rs" {57-64,104-106,108-110,123-126,133-139,154-163}
+```rust title="src/handlers.rs" {57-64,104-108,110-112,125-128,135-141,156-165}
 //! `POST /uploads`, `GET /uploads/{id}` and `GET /uploads/{id}/url`.
 
 use std::time::Duration;
@@ -453,7 +484,7 @@ use uuid::Uuid;
 
 use crate::{
     UploadsState,
-    names::{content_disposition, original_name},
+    names::{content_disposition, original_name, with_extension},
     sniff::{SNIFF_LEN, sniff},
     upload,
 };
@@ -533,6 +564,8 @@ async fn store_file(
     let kind = sniff(&head).ok_or_else(|| {
         AppError::UnsupportedMediaType("only PNG, JPEG, WebP and PDF files are accepted".into())
     })?;
+    // The name ends in the detected type's extension, so `x.html` is saved as `x.png`.
+    let original_name = with_extension(&original_name, kind.extension());
 
     // The key is ours: a fresh UUID plus the extension of the detected type.
     let id = Uuid::new_v4();
@@ -596,7 +629,7 @@ async fn store_file(
 </Step>
 <Step title="Abort an upload that does not finish">
 
-`src/handlers.rs` continues. `PendingUpload` wraps the `WriteMultipart` writer so an upload is either finished or aborted, never left open. `write` waits while two parts are already uploading, so the handler reads from the client only as fast as storage accepts. `abort` is called on the error paths above. `Drop` covers the case no `match` can see: when a client disconnects, axum drops the handler's future in the middle of an `.await`, and the drop starts the abort in the background.
+`src/handlers.rs` continues. `PendingUpload` wraps the `WriteMultipart` writer so an upload that does not reach `finish` is aborted rather than left open. `write` waits while two parts are already uploading, so the handler reads from the client only as fast as storage accepts. `abort` is called on the error paths above. `Drop` covers the case no `match` can see: when a client disconnects, axum drops the handler's future in the middle of an `.await`, and the drop starts the abort in the background.
 
 ```rust title="src/handlers.rs"
 /// A multipart upload that is aborted unless it finishes. Dropping it (an early
@@ -781,15 +814,15 @@ The code above is already the hardened version. You can skim this section on a f
 
 **Magic bytes, not the extension, not `Content-Type`.** The file name's extension and the part's `Content-Type` are both written by the client. A browser fills `Content-Type` in from the extension, and a script sends whatever it likes, so `setup.exe` renamed to `cat.png` arrives as `image/png` with a `.png` name. The first bytes are the file's format signature, which is what programs that open the file go by: those bytes are `MZ` for the executable, and `sniff` refuses it with `415`. The stored `content_type`, the key's extension and the `Content-Type` sent on download all come from that check. Know its limit: it proves only how the file *starts*. A file can begin with a valid PNG signature and carry other data after it, or be crafted to attack an image decoder. Re-encoding images and scanning for malware, below, close those gaps.
 
-**The server chooses the key; the client's name is a label.** The storage key is `uploads/{uuid}.{ext}`. Never build a key or a path from the client's file name: `../../etc/passwd.png` on a local disk is path traversal, two users who both upload `avatar.png` overwrite each other, and characters such as `#`, `?` or very long names break keys and URLs. A random UUID is unique, cannot be guessed from the name, and contains only safe characters. The name is kept, cleaned, in `original_name`, and only appears again inside `Content-Disposition`, encoded so it cannot inject header syntax.
+**The server chooses the key; the client's name is a label.** The storage key is `uploads/{uuid}.{ext}`. Never build a key or a path from the client's file name: `../../etc/passwd.png` on a local disk is path traversal, two users who both upload `avatar.png` overwrite each other, and characters such as `#`, `?` or very long names break keys and URLs. A random UUID is unique, cannot be guessed from the name, and contains only safe characters. The name is kept, cleaned, in `original_name`, and only appears again inside `Content-Disposition`, encoded so it cannot inject header syntax. The served name always ends in the detected type's extension, so a polyglot named `x.html` downloads as `x.png`.
 
 **Serve files so the browser does not run them.** `Content-Disposition: attachment` makes the browser download the file instead of displaying it in a page on your domain, where an HTML or SVG file could run script with your users' cookies (stored XSS). `X-Content-Type-Options: nosniff` stops the browser from guessing a different type from the content. The allowlist already keeps HTML and SVG out, and the headers are a second line for the day the allowlist grows.
 
 **Private buckets, short-lived presigned URLs.** The bucket is private: no object can be read without a signature, and the test checks that the presigned URL without its query string gets `403`. The app checks ownership, then signs a URL that works for 300 seconds. A presigned URL is a bearer token: anyone who has it can download the file until it expires, and it cannot be revoked before then (short of rotating the signing keys). So keep the expiry short, ask for a fresh URL each time instead of storing one, and keep URLs out of logs. Downloads then go straight from storage to the client, so large files do not pass through your app; the URL's signed `response-content-type` and `response-content-disposition` give them the same headers as `GET /uploads/{id}`.
 
-**Store the object first, then the row.** A row that points at a missing object is a broken download. So the row is inserted only after the object is complete, and if the insert fails the object is deleted (`failed_insert_deletes_the_object` renames the table to force that path). One gap remains: if the process dies between the upload and the insert, or the delete itself fails (it is logged as `orphaned object after a failed insert`), an object stays in the bucket with no row. No user can reach it, since every route starts from a row, but it costs storage. A periodic job that lists `uploads/` and deletes objects older than an hour with no matching row clears them.
+**Store the object first, then the row.** A row that points at a missing object is a broken download. So the row is inserted only after the object is complete, and if the insert fails the object is deleted (`failed_insert_deletes_the_object` renames the table to force that path). One gap remains: if the process dies or the client disconnects between the upload and the insert, or the delete itself fails (it is logged as `orphaned object after a failed insert`), an object stays in the bucket with no row. No user can reach it, since every route starts from a row, but it costs storage. A periodic job that lists `uploads/` and deletes objects older than an hour with no matching row clears them.
 
-**Abort what does not finish, and back it up with a lifecycle rule.** Parts of an unfinished S3 multipart upload are invisible in listings but are stored and billed until the upload is aborted. The handler aborts on every error and `PendingUpload` aborts when a disconnecting client cancels the handler. A crash can still leave one open, so add a bucket lifecycle rule that aborts incomplete multipart uploads after a day (`AbortIncompleteMultipartUpload` on AWS S3; check your provider's equivalent).
+**Abort what does not finish, and back it up with a lifecycle rule.** Parts of an unfinished S3 multipart upload are invisible in listings but are stored and billed until the upload is aborted. The handler aborts on every error and `PendingUpload` aborts when a disconnecting client cancels the handler. A client that disconnects while `finish` is completing the upload is not covered (the writer already belongs to `finish`), and neither is a crash; the lifecycle rule covers both. Add a bucket lifecycle rule that aborts incomplete multipart uploads after a day (`AbortIncompleteMultipartUpload` on AWS S3; check your provider's equivalent).
 
 **Next steps: scan and re-encode.** A magic-byte check is the minimum. For files that other users will open, scan them for malware (for example ClamAV through `clamd`): store the upload as pending and only serve it once a background job has scanned it. For images, decode and re-encode them with the `image` crate: the result contains only pixels, which drops anything hidden after the signature and metadata such as GPS coordinates in EXIF. Cap the width and height before decoding, because a small file can claim enormous dimensions (a decompression bomb).
 
@@ -797,7 +830,7 @@ The code above is already the hardened version. You can skim this section on a f
 
 The tests run against the SeaweedFS service from `docker-compose.yml`. Each test gets its own Postgres database from `TestDb` and its own key prefix in the shared `recipes-test` bucket through `PrefixStore`, so they run in parallel and `list` sees only that test's objects. Two tests use local storage in a `TempDir`. Request bodies are sent in 64 KiB chunks without `Content-Length`, as a client streaming a file would send them, so only the server's byte count can stop an oversized one.
 
-`tests/file_uploads.rs` covers a PNG round trip on S3 and on local storage, a PDF named `.txt` typed from its bytes, `413` with nothing stored (both a file one byte over `max_bytes` and a body over the route limit), an upload of exactly `max_bytes`, a disguised executable, an empty file and unknown bytes refused with `415`, a path-traversal name that does not become the key, a `Content-Disposition` that cannot be injected, `404` for another user on both download routes with the same body as a missing id, `401` and `400`, the object deleted when the insert fails, and a presigned URL that downloads the same bytes with the signed headers (and `403` without the signature):
+`tests/file_uploads.rs` covers a PNG round trip on S3 and on local storage, a PDF named `.txt` typed from its bytes (and its name changed to `.pdf`), `413` with nothing stored (both a file one byte over `max_bytes` and a body over the route limit), an upload of exactly `max_bytes`, a disguised executable, an empty file and unknown bytes refused with `415`, a path-traversal name that does not become the key, a `Content-Disposition` that cannot be injected, `404` for another user on both download routes with the same body as a missing id, `401` and `400`, the object deleted when the insert fails, and a presigned URL that downloads the same bytes with the signed headers (and `403` without the signature):
 
 ```rust title="tests/file_uploads.rs"
 use std::{convert::Infallible, sync::Arc};
@@ -1018,6 +1051,8 @@ async fn pdf_is_accepted_and_typed_from_its_bytes() {
     assert_eq!(res.status, 201, "{:?}", res.json);
     // The name says text, the client said image/png; the bytes say PDF.
     assert_eq!(res.json["content_type"], "application/pdf");
+    // The stored name gets the detected type's extension too.
+    assert_eq!(res.json["original_name"], "notes.pdf");
     let row = upload::Entity::find()
         .one(&ctx.db.db)
         .await
@@ -1238,10 +1273,10 @@ async fn presigned_url_is_404_with_local_storage() {
 }
 ```
 
-`tests/names.rs` checks the name cleaning and the header encoding, and `tests/storage_config.rs` checks the configuration without touching environment variables:
+`tests/names.rs` checks the name cleaning (invisible characters included), the extension swap and the header encoding, and `tests/storage_config.rs` checks the configuration without touching environment variables:
 
 ```rust title="tests/names.rs"
-use recipe_file_uploads::{content_disposition, original_name};
+use recipe_file_uploads::{content_disposition, original_name, with_extension};
 
 #[test]
 fn original_name_keeps_only_the_last_path_segment() {
@@ -1259,6 +1294,24 @@ fn original_name_strips_control_characters_and_is_capped() {
     let name = original_name(&long);
     assert_eq!(name.chars().count(), 255);
     assert!(name.chars().all(|c| c == 'é'));
+}
+
+#[test]
+fn original_name_strips_invisible_formatting_characters() {
+    // U+202E (right-to-left override) would display this as "invexe.png".
+    assert_eq!(original_name("inv\u{202E}gnp.exe"), "invgnp.exe");
+    assert_eq!(original_name("a\u{200B}b\u{FEFF}.png"), "ab.png");
+}
+
+#[test]
+fn with_extension_uses_the_detected_type() {
+    assert_eq!(with_extension("x.html", "png"), "x.png");
+    assert_eq!(
+        with_extension("report.final.pdf", "pdf"),
+        "report.final.pdf"
+    );
+    assert_eq!(with_extension("noext", "png"), "noext.png");
+    assert_eq!(with_extension(".hidden", "png"), ".hidden.png");
 }
 
 #[test]

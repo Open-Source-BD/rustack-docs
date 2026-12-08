@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     UploadsState,
-    names::{content_disposition, original_name},
+    names::{content_disposition, original_name, with_extension},
     sniff::{SNIFF_LEN, sniff},
     upload,
 };
@@ -104,6 +104,8 @@ async fn store_file(
     let kind = sniff(&head).ok_or_else(|| {
         AppError::UnsupportedMediaType("only PNG, JPEG, WebP and PDF files are accepted".into())
     })?;
+    // The name ends in the detected type's extension, so `x.html` is saved as `x.png`.
+    let original_name = with_extension(&original_name, kind.extension());
 
     // The key is ours: a fresh UUID plus the extension of the detected type.
     let id = Uuid::new_v4();

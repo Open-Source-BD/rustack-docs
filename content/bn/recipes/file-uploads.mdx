@@ -67,7 +67,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 <Steps>
 <Step title="table তৈরি করুন">
 
-প্রতিটি store করা file-এর জন্য একটি row। `id` একটি UUID যা server তৈরি করে, আর এটিই file-এর storage key-র অংশ, ফলে bucket-এর যেকোনো key সবসময় তার row-তে ফিরিয়ে নেয়। `key`, `content_type` ও `size` সবই server ঠিক করে; `original_name` একমাত্র মান যা client থেকে আসে, আর এটি দেখানোর জন্য একটি label মাত্র।
+প্রতিটি store করা file-এর জন্য একটি row। `id` একটি UUID যা server তৈরি করে, আর এটিই file-এর storage key-র অংশ, ফলে bucket-এর যেকোনো key সবসময় তার row-তে ফিরিয়ে নেয়। `key`, `content_type` ও `size` সবই server ঠিক করে; `original_name` একমাত্র মান যা client থেকে আসে, আর এটি দেখানোর জন্য একটি label মাত্র। migration-এর একটি স্পষ্ট, তারিখসহ নাম আছে: `DeriveMigrationName` নাম দিত file-এর নামে (`migration`), আর একই database-এ migrate করা দুটি crate-এর তখন একই নামের দুটি আলাদা migration থাকত। প্রতিটি রেসিপি নিজের table বানায়; রেসিপিগুলোর মধ্যে table ভাগ করা হয় না।
 
 ```rust title="src/migration.rs"
 //! The `uploads` table: one row per stored object.
@@ -83,8 +83,13 @@ impl MigratorTrait for Migrator {
     }
 }
 
-#[derive(DeriveMigrationName)]
 struct CreateUploads;
+
+impl MigrationName for CreateUploads {
+    fn name(&self) -> &str {
+        "m20261207_000003_create_uploads"
+    }
+}
 
 #[async_trait::async_trait]
 impl MigrationTrait for CreateUploads {
@@ -144,6 +149,8 @@ impl ActiveModelBehavior for ActiveModel {}
 <Step title="storage বেছে নিন">
 
 `StorageConfig::from_env` পড়ে `STORAGE=local|s3` এবং সেই storage-এর যা লাগে: local-এর জন্য `LOCAL_STORAGE_DIR`, আর S3-এর জন্য `S3_BUCKET`, `S3_REGION`, ঐচ্ছিক `S3_ENDPOINT` (MinIO, SeaweedFS, R2 ও অন্য S3-compatible service-এর জন্য) এবং ঐচ্ছিক `AWS_ACCESS_KEY_ID` ও `AWS_SECRET_ACCESS_KEY`। আসল কাজ করে `from_lookup`, environment-এর বদলে একটি function নিয়ে, ফলে টেস্ট process-জুড়ে থাকা variable না ছুঁয়েই এটি যাচাই করে।
+
+`AmazonS3Builder::from_env` অন্য সব `AWS_*` variable-ও পড়ে (`AWS_ENDPOINT`, `AWS_SESSION_TOKEN`, `AWS_ALLOW_HTTP`, `AWS_SKIP_SIGNATURE`, …)। এর পরে বসানো setting-গুলোই জেতে, কিন্তু সেগুলো যা ঠিক করে না তা আসে environment থেকে, `.env` থেকেও, যা `Config::from_env` load করে। service-এর environment-এ বাড়তি `AWS_*` variable রাখবেন না।
 
 `build_store` store ফেরত দেয়, আর backend-এর থাকলে তার পাশে presigned URL-এর জন্য একটি `Signer`। S3-এর আছে; local directory-র নেই। দুটি পাশাপাশি রাখায় handler-কে কখনো জিজ্ঞেস করতে হয় না কোন backend পেয়েছে। highlight করা লাইনগুলো hardening: secret key কখনো `Debug` print-এ (log-এ) আসে না, key pair-এর অর্ধেক দিলে পরে বিভ্রান্তিকর `403`-এর বদলে startup-এই error হয়, আর plain HTTP তখনই চলে যখন endpoint নিজেই `http://`।
 
@@ -276,7 +283,7 @@ pub fn s3_store(cfg: &S3Config) -> anyhow::Result<AmazonS3> {
 </Step>
 <Step title="client-এর file name শুধু label হিসেবে রাখুন">
 
-client-এর file name store হয় দেখানোর জন্য এবং download-এর `Content-Disposition`-এর জন্য, আর কিছুর জন্য নয়। `original_name` রাখে path-এর শেষ অংশটুকু (`/` ও `\` দুটোতেই ভাগ করে, কারণ কিছু client পুরো Windows path পাঠায়), control character বাদ দেয় এবং দৈর্ঘ্য 255 character-এ সীমিত করে, ফলে `../../etc/passwd.png` হয়ে যায় `passwd.png`।
+client-এর file name store হয় দেখানোর জন্য এবং download-এর `Content-Disposition`-এর জন্য, আর কিছুর জন্য নয়। `original_name` রাখে path-এর শেষ অংশটুকু (`/` ও `\` দুটোতেই ভাগ করে, কারণ কিছু client পুরো Windows path পাঠায়), control character ও অদৃশ্য formatting character বাদ দেয় এবং দৈর্ঘ্য 255 character-এ সীমিত করে, ফলে `../../etc/passwd.png` হয়ে যায় `passwd.png`। অদৃশ্য character-গুলো দেখানোর একটি কৌশল: right-to-left override (U+202E) থাকলে `inv\u{202E}gnp.exe` file তালিকায় দেখায় `invexe.png`। `with_extension` নামের extension বদলে শনাক্ত করা type-এর extension বসায়।
 
 `content_disposition` download-এর header বানায়। নামটি header-এর ভেতরে বসানো user input, তাই এটি যেন quoted string শেষ করতে (`"`), escape করতে (`\`) বা header শেষ করতে (CR, LF) না পারে। `filename` একটি ASCII fallback, যেখানে এমন প্রতিটি character এবং প্রতিটি non-ASCII character `_` দিয়ে বদলানো। `filename*` আসল নামটি UTF-8 হিসেবে percent-encode করে বহন করে (RFC 6266 ও RFC 5987), যা আধুনিক browser অগ্রাধিকার দেয়।
 
@@ -287,13 +294,14 @@ use axum::http::HeaderValue;
 
 const MAX_NAME_CHARS: usize = 255;
 
-/// The name to store and show: the last path segment, without control characters,
-/// at most 255 characters. It is a label only; the storage key is a fresh UUID.
+/// The name to store and show: the last path segment, without control characters or
+/// invisible formatting characters, at most 255 characters. It is a label only; the
+/// storage key is a fresh UUID.
 pub fn original_name(raw: &str) -> String {
     let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
     let name: String = last
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !is_invisible(*c))
         .take(MAX_NAME_CHARS)
         .collect();
     let name = name.trim();
@@ -302,6 +310,29 @@ pub fn original_name(raw: &str) -> String {
     } else {
         name.to_string()
     }
+}
+
+/// Bidirectional overrides and zero-width characters: they change how a name is
+/// displayed, so `inv\u{202E}gnp.exe` would show as `invexe.png`.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// `name` with its extension replaced by `ext`, the one of the detected type. A name
+/// with no extension (or only a leading dot, such as `.hidden`) gets `.ext` appended.
+pub fn with_extension(name: &str, ext: &str) -> String {
+    let stem = match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => name,
+    };
+    format!("{stem}.{ext}")
 }
 
 /// `attachment; filename="..."; filename*=UTF-8''...` (RFC 6266).
@@ -378,7 +409,7 @@ use axum::{
 use object_store::{ObjectStore, signer::Signer};
 use recipes_core::AppState;
 
-pub use names::{content_disposition, original_name};
+pub use names::{content_disposition, original_name, with_extension};
 pub use storage::{S3Config, Storage, StorageConfig, build_store, s3_store};
 
 #[derive(Clone)]
@@ -417,16 +448,16 @@ pub fn router(state: UploadsState) -> Router {
 </Step>
 <Step title="upload storage-এ stream করুন">
 
-`create_upload` `Multipart` stream-টি একটি `Result` হিসেবে নেয়, তাই `multipart/form-data` নয় এমন request axum-এর plain-text rejection-এর বদলে JSON `400` পায়। এটি `file` নামের field খোঁজে; তার আগের যেকোনো field বাদ দেওয়া হয়, যা তবুও সেটি পড়ে, তাই body limit প্রযোজ্য থাকে।
+`create_upload` `Multipart` stream-টি একটি `Result` হিসেবে নেয়, তাই `multipart/form-data` নয় এমন request axum-এর plain-text rejection-এর বদলে JSON `400` পায়। এটি `file` নামের field খোঁজে; তার আগের যেকোনো field বাদ দেওয়া হয়, যা তবুও সেটি পড়ে, তাই body limit প্রযোজ্য থাকে। শুধু প্রথম `file` field store হয়; সেটি store হলেই handler উত্তর দেয়।
 
 এরপর `store_file` এই ক্রমে কাজ করে:
 
 1. প্রথম 512 byte পড়ে (file ছোট হলে পুরো file) type যাচাই করে। তখনও কিছু store হয়নি, তাই প্রত্যাখ্যাত file পরিষ্কার করতে কোনো খরচ নেই।
-2. key বানায়: `uploads/{uuid}.{ext}`, শনাক্ত করা type-এর extension সহ।
+2. key বানায়: `uploads/{uuid}.{ext}`, শনাক্ত করা type-এর extension সহ, আর `original_name`-কেও সেই extension দেয়।
 3. একটি multipart upload শুরু করে এবং field-এর বাকিটা byte গুনতে গুনতে তাতে stream করে। যে chunk `max_bytes` পার করত সেটি কখনো লেখা হয় না; upload abort হয় এবং উত্তর `413`।
 4. upload সম্পূর্ণ করে, তারপর row insert করে। insert ব্যর্থ হলে object delete করে।
 
-```rust title="src/handlers.rs" {57-64,104-106,108-110,123-126,133-139,154-163}
+```rust title="src/handlers.rs" {57-64,104-108,110-112,125-128,135-141,156-165}
 //! `POST /uploads`, `GET /uploads/{id}` and `GET /uploads/{id}/url`.
 
 use std::time::Duration;
@@ -453,7 +484,7 @@ use uuid::Uuid;
 
 use crate::{
     UploadsState,
-    names::{content_disposition, original_name},
+    names::{content_disposition, original_name, with_extension},
     sniff::{SNIFF_LEN, sniff},
     upload,
 };
@@ -533,6 +564,8 @@ async fn store_file(
     let kind = sniff(&head).ok_or_else(|| {
         AppError::UnsupportedMediaType("only PNG, JPEG, WebP and PDF files are accepted".into())
     })?;
+    // The name ends in the detected type's extension, so `x.html` is saved as `x.png`.
+    let original_name = with_extension(&original_name, kind.extension());
 
     // The key is ours: a fresh UUID plus the extension of the detected type.
     let id = Uuid::new_v4();
@@ -596,7 +629,7 @@ async fn store_file(
 </Step>
 <Step title="শেষ না হওয়া upload abort করুন">
 
-`src/handlers.rs` চলতে থাকে। `PendingUpload` `WriteMultipart` writer-কে মুড়ে রাখে, ফলে একটি upload হয় শেষ হয়, নয়তো abort হয়, কখনো খোলা পড়ে থাকে না। দুটি part ইতিমধ্যে upload হতে থাকলে `write` অপেক্ষা করে, ফলে handler client থেকে ঠিক ততটা দ্রুত পড়ে যতটা দ্রুত storage নেয়। উপরের error path-গুলোতে `abort` ডাকা হয়। যে ক্ষেত্র কোনো `match` দেখতে পায় না তা সামলায় `Drop`: client সংযোগ বিচ্ছিন্ন করলে axum handler-এর future-টি কোনো `.await`-এর মাঝখানে drop করে দেয়, আর সেই drop background-এ abort শুরু করে।
+`src/handlers.rs` চলতে থাকে। `PendingUpload` `WriteMultipart` writer-কে মুড়ে রাখে, ফলে যে upload `finish` পর্যন্ত পৌঁছায় না তা খোলা পড়ে না থেকে abort হয়। দুটি part ইতিমধ্যে upload হতে থাকলে `write` অপেক্ষা করে, ফলে handler client থেকে ঠিক ততটা দ্রুত পড়ে যতটা দ্রুত storage নেয়। উপরের error path-গুলোতে `abort` ডাকা হয়। যে ক্ষেত্র কোনো `match` দেখতে পায় না তা সামলায় `Drop`: client সংযোগ বিচ্ছিন্ন করলে axum handler-এর future-টি কোনো `.await`-এর মাঝখানে drop করে দেয়, আর সেই drop background-এ abort শুরু করে।
 
 ```rust title="src/handlers.rs"
 /// A multipart upload that is aborted unless it finishes. Dropping it (an early
@@ -781,15 +814,15 @@ async fn main() -> anyhow::Result<()> {
 
 **magic byte, extension নয়, `Content-Type` নয়।** file name-এর extension ও part-এর `Content-Type` দুটোই client লেখে। browser extension দেখে `Content-Type` বসায়, আর একটি script যা খুশি পাঠায়, তাই `cat.png` নামে বদলানো `setup.exe` আসে `.png` নাম ও `image/png` নিয়ে। প্রথম byte-গুলো হলো file-এর format signature, যা দেখে file খোলার program চলে: executable-এর ক্ষেত্রে সেই byte হলো `MZ`, আর `sniff` তা `415` দিয়ে প্রত্যাখ্যান করে। store করা `content_type`, key-র extension এবং download-এ পাঠানো `Content-Type` সবই আসে এই যাচাই থেকে। এর সীমাটা জেনে রাখুন: এটি শুধু প্রমাণ করে file কীভাবে *শুরু* হয়। একটি file বৈধ PNG signature দিয়ে শুরু হয়ে পরে অন্য data বহন করতে পারে, বা image decoder-কে আক্রমণ করার জন্য বানানো হতে পারে। নিচের image re-encode ও malware scan সেই ফাঁকগুলো বন্ধ করে।
 
-**key বাছে server; client-এর নাম একটি label।** storage key হলো `uploads/{uuid}.{ext}`। client-এর file name থেকে কখনো key বা path বানাবেন না: local disk-এ `../../etc/passwd.png` হলো path traversal, দুজন user দুজনেই `avatar.png` upload করলে একে অন্যেরটা overwrite করে, আর `#`, `?`-এর মতো character বা খুব লম্বা নাম key ও URL ভেঙে দেয়। একটি random UUID অনন্য, নাম থেকে অনুমান করা যায় না, এবং এতে শুধু নিরাপদ character থাকে। নামটি পরিষ্কার করে `original_name`-এ রাখা হয়, আর তা আবার আসে শুধু `Content-Disposition`-এর ভেতরে, এমনভাবে encode করা যাতে header syntax inject করতে না পারে।
+**key বাছে server; client-এর নাম একটি label।** storage key হলো `uploads/{uuid}.{ext}`। client-এর file name থেকে কখনো key বা path বানাবেন না: local disk-এ `../../etc/passwd.png` হলো path traversal, দুজন user দুজনেই `avatar.png` upload করলে একে অন্যেরটা overwrite করে, আর `#`, `?`-এর মতো character বা খুব লম্বা নাম key ও URL ভেঙে দেয়। একটি random UUID অনন্য, নাম থেকে অনুমান করা যায় না, এবং এতে শুধু নিরাপদ character থাকে। নামটি পরিষ্কার করে `original_name`-এ রাখা হয়, আর তা আবার আসে শুধু `Content-Disposition`-এর ভেতরে, এমনভাবে encode করা যাতে header syntax inject করতে না পারে। দেখানো নাম সবসময় শনাক্ত করা type-এর extension-এ শেষ হয়, তাই `x.html` নামের একটি polyglot download হয় `x.png` হিসেবে।
 
 **এমনভাবে serve করুন যাতে browser file চালিয়ে না দেয়।** `Content-Disposition: attachment` browser-কে file-টি আপনার domain-এর একটি page-এ দেখানোর বদলে download করায়; সেখানে একটি HTML বা SVG file আপনার user-দের cookie নিয়ে script চালাতে পারত (stored XSS)। `X-Content-Type-Options: nosniff` browser-কে content দেখে অন্য type অনুমান করা থেকে বিরত রাখে। allowlist আগেই HTML ও SVG বাদ রাখে, আর এই header দ্বিতীয় প্রতিরক্ষা, যেদিন allowlist বড় হবে সেদিনের জন্য।
 
 **private bucket, স্বল্পমেয়াদি presigned URL।** bucket-টি private: signature ছাড়া কোনো object পড়া যায় না, আর টেস্ট যাচাই করে যে query string বাদ দেওয়া presigned URL `403` পায়। app ownership যাচাই করে, তারপর 300 সেকেন্ড কাজ করে এমন একটি URL sign করে। presigned URL একটি bearer token: মেয়াদ শেষ না হওয়া পর্যন্ত যার কাছে এটি আছে সে-ই file download করতে পারে, আর তার আগে এটি revoke করা যায় না (signing key বদলানো ছাড়া)। তাই মেয়াদ ছোট রাখুন, একটি URL জমিয়ে না রেখে প্রতিবার নতুন চান, আর URL log-এর বাইরে রাখুন। download তখন storage থেকে সরাসরি client-এ যায়, ফলে বড় file আপনার app দিয়ে যায় না; URL-এর signed `response-content-type` ও `response-content-disposition` সেগুলোকে `GET /uploads/{id}`-এর মতো একই header দেয়।
 
-**আগে object store করুন, তারপর row।** অনুপস্থিত object-কে নির্দেশ করা row মানে ভাঙা download। তাই row insert হয় শুধু object সম্পূর্ণ হওয়ার পরে, আর insert ব্যর্থ হলে object delete হয় (`failed_insert_deletes_the_object` সেই path জোর করে চালাতে table-এর নাম বদলে দেয়)। একটি ফাঁক থেকে যায়: upload ও insert-এর মাঝে process মারা গেলে, বা delete নিজেই ব্যর্থ হলে (তা log হয় `orphaned object after a failed insert` হিসেবে), row ছাড়া একটি object bucket-এ থেকে যায়। কোনো user সেখানে পৌঁছাতে পারে না, কারণ প্রতিটি route row থেকে শুরু হয়, কিন্তু storage-এর খরচ হয়। একটি নিয়মিত job যা `uploads/` list করে এবং এক ঘণ্টার বেশি পুরোনো, মিলে যাওয়া row নেই এমন object delete করে, সেগুলো পরিষ্কার করে।
+**আগে object store করুন, তারপর row।** অনুপস্থিত object-কে নির্দেশ করা row মানে ভাঙা download। তাই row insert হয় শুধু object সম্পূর্ণ হওয়ার পরে, আর insert ব্যর্থ হলে object delete হয় (`failed_insert_deletes_the_object` সেই path জোর করে চালাতে table-এর নাম বদলে দেয়)। একটি ফাঁক থেকে যায়: upload ও insert-এর মাঝে process মারা গেলে বা client সংযোগ বিচ্ছিন্ন করলে, বা delete নিজেই ব্যর্থ হলে (তা log হয় `orphaned object after a failed insert` হিসেবে), row ছাড়া একটি object bucket-এ থেকে যায়। কোনো user সেখানে পৌঁছাতে পারে না, কারণ প্রতিটি route row থেকে শুরু হয়, কিন্তু storage-এর খরচ হয়। একটি নিয়মিত job যা `uploads/` list করে এবং এক ঘণ্টার বেশি পুরোনো, মিলে যাওয়া row নেই এমন object delete করে, সেগুলো পরিষ্কার করে।
 
-**যা শেষ হয় না তা abort করুন, আর একটি lifecycle rule দিয়ে তা নিশ্চিত করুন।** অসম্পূর্ণ S3 multipart upload-এর part list-এ দেখা যায় না, কিন্তু upload abort না হওয়া পর্যন্ত store থাকে ও bill হয়। handler প্রতিটি error-এ abort করে, আর সংযোগ বিচ্ছিন্ন করা client handler cancel করলে `PendingUpload` abort করে। crash হলে তবুও একটি খোলা থেকে যেতে পারে, তাই bucket-এ এমন একটি lifecycle rule যোগ করুন যা একদিন পরে অসম্পূর্ণ multipart upload abort করে (AWS S3-এ `AbortIncompleteMultipartUpload`; আপনার provider-এর সমতুল্যটি দেখে নিন)।
+**যা শেষ হয় না তা abort করুন, আর একটি lifecycle rule দিয়ে তা নিশ্চিত করুন।** অসম্পূর্ণ S3 multipart upload-এর part list-এ দেখা যায় না, কিন্তু upload abort না হওয়া পর্যন্ত store থাকে ও bill হয়। handler প্রতিটি error-এ abort করে, আর সংযোগ বিচ্ছিন্ন করা client handler cancel করলে `PendingUpload` abort করে। `finish` upload সম্পূর্ণ করার সময় client সংযোগ বিচ্ছিন্ন করলে তা ঢাকা পড়ে না (writer তখন `finish`-এর হাতে), crash-ও না; lifecycle rule দুটোই ঢাকে। bucket-এ এমন একটি lifecycle rule যোগ করুন যা একদিন পরে অসম্পূর্ণ multipart upload abort করে (AWS S3-এ `AbortIncompleteMultipartUpload`; আপনার provider-এর সমতুল্যটি দেখে নিন)।
 
 **পরের ধাপ: scan ও re-encode।** magic-byte যাচাই ন্যূনতম। যে file অন্য user খুলবে, সেগুলো malware-এর জন্য scan করুন (যেমন `clamd`-এর মাধ্যমে ClamAV): upload-টি pending হিসেবে store করুন এবং background job scan করার পরেই কেবল serve করুন। image-এর ক্ষেত্রে `image` crate দিয়ে decode করে আবার encode করুন: ফলাফলে শুধু pixel থাকে, তাই signature-এর পরে লুকানো যেকোনো কিছু এবং EXIF-এর GPS coordinate-এর মতো metadata বাদ পড়ে। decode করার আগে width ও height সীমিত করুন, কারণ ছোট একটি file বিশাল আকার দাবি করতে পারে (decompression bomb)।
 
@@ -797,7 +830,7 @@ async fn main() -> anyhow::Result<()> {
 
 টেস্ট চলে `docker-compose.yml`-এর SeaweedFS service-এর বিরুদ্ধে। প্রতিটি টেস্ট `TestDb` থেকে নিজের Postgres database পায় এবং `PrefixStore`-এর মাধ্যমে শেয়ার্ড `recipes-test` bucket-এ নিজের key prefix পায়, তাই সেগুলো সমান্তরালে চলে এবং `list` শুধু সেই টেস্টের object দেখে। দুটি টেস্ট `TempDir`-এ local storage ব্যবহার করে। request body পাঠানো হয় 64 KiB-এর chunk-এ, `Content-Length` ছাড়া, যেমন file stream করা একটি client পাঠাত, তাই অতিরিক্ত বড় body শুধু server-এর নিজের byte গণনাই থামাতে পারে।
 
-`tests/file_uploads.rs`-এ আছে S3 ও local storage-এ PNG-এর round trip, byte দেখে type পাওয়া `.txt` নামের একটি PDF, কিছু store না করে `413` (`max_bytes`-এর চেয়ে এক byte বড় file এবং route limit-এর চেয়ে বড় body, দুটোই), ঠিক `max_bytes` আকারের upload, `415` দিয়ে প্রত্যাখ্যাত ছদ্মবেশী executable, খালি file ও অচেনা byte, key না হওয়া একটি path-traversal নাম, inject করা যায় না এমন `Content-Disposition`, অন্য user-এর জন্য দুটি download route-এই অস্তিত্বহীন id-র একই body সহ `404`, `401` ও `400`, insert ব্যর্থ হলে object delete হওয়া, এবং একটি presigned URL যা signed header সহ একই byte download করে (আর signature ছাড়া `403`):
+`tests/file_uploads.rs`-এ আছে S3 ও local storage-এ PNG-এর round trip, byte দেখে type পাওয়া `.txt` নামের একটি PDF (যার নাম `.pdf`-এ বদলে যায়), কিছু store না করে `413` (`max_bytes`-এর চেয়ে এক byte বড় file এবং route limit-এর চেয়ে বড় body, দুটোই), ঠিক `max_bytes` আকারের upload, `415` দিয়ে প্রত্যাখ্যাত ছদ্মবেশী executable, খালি file ও অচেনা byte, key না হওয়া একটি path-traversal নাম, inject করা যায় না এমন `Content-Disposition`, অন্য user-এর জন্য দুটি download route-এই অস্তিত্বহীন id-র একই body সহ `404`, `401` ও `400`, insert ব্যর্থ হলে object delete হওয়া, এবং একটি presigned URL যা signed header সহ একই byte download করে (আর signature ছাড়া `403`):
 
 ```rust title="tests/file_uploads.rs"
 use std::{convert::Infallible, sync::Arc};
@@ -1018,6 +1051,8 @@ async fn pdf_is_accepted_and_typed_from_its_bytes() {
     assert_eq!(res.status, 201, "{:?}", res.json);
     // The name says text, the client said image/png; the bytes say PDF.
     assert_eq!(res.json["content_type"], "application/pdf");
+    // The stored name gets the detected type's extension too.
+    assert_eq!(res.json["original_name"], "notes.pdf");
     let row = upload::Entity::find()
         .one(&ctx.db.db)
         .await
@@ -1238,10 +1273,10 @@ async fn presigned_url_is_404_with_local_storage() {
 }
 ```
 
-`tests/names.rs` নাম পরিষ্কার করা ও header encoding যাচাই করে, আর `tests/storage_config.rs` environment variable না ছুঁয়ে configuration যাচাই করে:
+`tests/names.rs` নাম পরিষ্কার করা (অদৃশ্য character সহ), extension বদলানো ও header encoding যাচাই করে, আর `tests/storage_config.rs` environment variable না ছুঁয়ে configuration যাচাই করে:
 
 ```rust title="tests/names.rs"
-use recipe_file_uploads::{content_disposition, original_name};
+use recipe_file_uploads::{content_disposition, original_name, with_extension};
 
 #[test]
 fn original_name_keeps_only_the_last_path_segment() {
@@ -1259,6 +1294,24 @@ fn original_name_strips_control_characters_and_is_capped() {
     let name = original_name(&long);
     assert_eq!(name.chars().count(), 255);
     assert!(name.chars().all(|c| c == 'é'));
+}
+
+#[test]
+fn original_name_strips_invisible_formatting_characters() {
+    // U+202E (right-to-left override) would display this as "invexe.png".
+    assert_eq!(original_name("inv\u{202E}gnp.exe"), "invgnp.exe");
+    assert_eq!(original_name("a\u{200B}b\u{FEFF}.png"), "ab.png");
+}
+
+#[test]
+fn with_extension_uses_the_detected_type() {
+    assert_eq!(with_extension("x.html", "png"), "x.png");
+    assert_eq!(
+        with_extension("report.final.pdf", "pdf"),
+        "report.final.pdf"
+    );
+    assert_eq!(with_extension("noext", "png"), "noext.png");
+    assert_eq!(with_extension(".hidden", "png"), ".hidden.png");
 }
 
 #[test]
