@@ -192,7 +192,7 @@ Rolling deploy চলাকালীন যে ভার্সন এখনও �
 ## Zero-downtime চেকলিস্ট
 
 - Load balancer যেটা চেক করে এমন `/health` endpoint, যাতে নতুন instance সুস্থ হলেই কেবল ট্রাফিক পায়।
-- `SIGTERM`-এ graceful shutdown (টিউটোরিয়ালের `main.rs`-এ আগেই আছে), যাতে চলমান request-গুলো শেষ হয়।
+- `SIGTERM`-এ graceful shutdown (টিউটোরিয়ালের `main.rs`-এ আগেই আছে), যাতে চলমান request-গুলো শেষ হয়। দুটোই বিস্তারিত আছে [হেলথ চেক ও শাটডাউন রেসিপি](/docs/recipes/health-shutdown)-তে।
 - `TimeoutStopSec` / `terminationGracePeriodSeconds` আপনার request timeout-এর চেয়ে বেশি।
 - Backward-compatible migration।
 

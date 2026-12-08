@@ -50,6 +50,7 @@ export const nav: NavSection[] = [
     id: "recipes",
     title: { en: "Recipes", bn: "রেসিপি" },
     items: [
+      { slug: "recipes", title: { en: "Overview", bn: "সংক্ষিপ্ত বিবরণ" }, level: "beginner" },
       { slug: "recipes/validation", title: { en: "Request Validation", bn: "রিকোয়েস্ট ভ্যালিডেশন" }, level: "beginner" },
       { slug: "recipes/pagination", title: { en: "Pagination & Filtering", bn: "পেজিনেশন ও ফিল্টারিং" }, level: "beginner" },
       { slug: "recipes/http-hardening", title: { en: "HTTP Hardening", bn: "HTTP হার্ডেনিং" }, level: "beginner" },
@@ -57,9 +58,9 @@ export const nav: NavSection[] = [
       { slug: "recipes/authorization", title: { en: "Authorization", bn: "অথরাইজেশন" }, level: "intermediate" },
       { slug: "recipes/file-uploads", title: { en: "File Uploads", bn: "ফাইল আপলোড" }, level: "intermediate" },
       { slug: "recipes/email", title: { en: "Sending Email", bn: "ইমেইল পাঠানো" }, level: "intermediate" },
-      { slug: "recipes/background-jobs", title: { en: "Background Jobs", bn: "ব্যাকগ্রাউন্ড জব" }, level: "advanced" },
       { slug: "recipes/scheduled-tasks", title: { en: "Scheduled Tasks", bn: "শিডিউলড টাস্ক" }, level: "intermediate" },
       { slug: "recipes/rate-limiting", title: { en: "Rate Limiting", bn: "রেট লিমিটিং" }, level: "intermediate" },
+      { slug: "recipes/background-jobs", title: { en: "Background Jobs", bn: "ব্যাকগ্রাউন্ড জব" }, level: "advanced" },
     ],
   },
   {
@@ -143,6 +144,11 @@ export const learningPaths: { level: Level; slugs: string[] }[] = [
       "rust/async-tokio",
       "tutorial/setup",
       "tutorial/crud",
+      "recipes",
+      "recipes/validation",
+      "recipes/pagination",
+      "recipes/http-hardening",
+      "recipes/health-shutdown",
     ],
   },
   {
@@ -155,6 +161,11 @@ export const learningPaths: { level: Level; slugs: string[] }[] = [
       "axum/error-handling",
       "sea-orm/relations",
       "postgres/schema-design",
+      "recipes/authorization",
+      "recipes/file-uploads",
+      "recipes/email",
+      "recipes/scheduled-tasks",
+      "recipes/rate-limiting",
     ],
   },
   {
@@ -166,6 +177,7 @@ export const learningPaths: { level: Level; slugs: string[] }[] = [
       "production/config-logging",
       "production/deployment",
       "production/security",
+      "recipes/background-jobs",
     ],
   },
 ];

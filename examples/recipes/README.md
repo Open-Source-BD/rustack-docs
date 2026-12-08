@@ -2,6 +2,21 @@
 
 Tested Rust examples for the Recipes section of the docs. Each recipe is a crate in this Cargo workspace. Axum 0.8, SeaORM 2, PostgreSQL 18.
 
+## Recipes
+
+| Crate | Recipe |
+| --- | --- |
+| `validation` | A `ValidatedJson` extractor that normalizes, validates and answers every failure with one JSON error envelope. |
+| `pagination` | Offset pages with a total, filter and sort allowlists, escaped search and keyset cursors. |
+| `http-hardening` | Request ids, tracing, timeouts, body limits, compression, CORS and security headers around any router. |
+| `health-shutdown` | Liveness and readiness endpoints and graceful shutdown on SIGTERM. |
+| `authorization` | Role-based access control with pure policy functions and a `CurrentUser` extractor. |
+| `file-uploads` | Streamed multipart uploads to S3 or disk, typed by magic bytes, served directly or by presigned URL. |
+| `email` | Multipart text and HTML email with lettre and minijinja, sent in the background. |
+| `scheduled-tasks` | A nightly job that runs once per tick across replicas, with catch-up after downtime. |
+| `rate-limiting` | Per-IP login limits and per-user API limits with `tower_governor`. |
+| `background-jobs` | Durable jobs on PostgreSQL with apalis: transactional enqueue, retries and crash recovery. |
+
 ## Run
 
 ```bash

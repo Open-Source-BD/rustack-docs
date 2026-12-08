@@ -283,7 +283,7 @@ curl -s -X POST localhost:3000/api/auth/register -H 'content-type: application/j
 ```
 
 <Callout type="tip" title="আরও এগোতে চাইলে">
-প্রোডাকশন সিস্টেমে প্রায়ই যোগ করা হয় refresh token সহ স্বল্পমেয়াদী access token, token revocation, `/login`-এ rate limiting, আর email verification। দেখুন [সিকিউরিটি চেকলিস্ট](/docs/production/security)।
+প্রোডাকশন সিস্টেমে প্রায়ই যোগ করা হয় refresh token সহ স্বল্পমেয়াদী access token, token revocation, `/login`-এ rate limiting, আর email verification। দেখুন [সিকিউরিটি চেকলিস্ট](/docs/production/security)। রোল আর রিসোর্স-ভিত্তিক অনুমতির জন্য দেখুন [অথরাইজেশন রেসিপি](/docs/recipes/authorization)।
 </Callout>
 
 এরপর: সব ঠিকমতো কাজ করছে কিনা স্বয়ংক্রিয় টেস্ট দিয়ে প্রমাণ করুন [চ্যাপ্টার ৪](/docs/tutorial/testing)-এ।

@@ -160,3 +160,5 @@ let app = Router::new().nest("/admin", admin);
 ## Rate limiting
 
 `/api/auth/login`-এর মতো সংবেদনশীল route-এ প্রতি-IP সীমা দিতে [`tower_governor`](https://crates.io/crates/tower_governor) ব্যবহার করুন। Reverse proxy-এর পেছনে থাকলে client IP `X-Forwarded-For` থেকে পড়তে কনফিগার করুন (এবং নিশ্চিত করুন শুধু আপনার proxy-ই সেই header সেট করতে পারে)।
+
+[রেট লিমিটিং রেসিপি](/docs/recipes/rate-limiting)-তে এটা শুরু থেকে শেষ পর্যন্ত বানানো হয়েছে: login সীমা, প্রতি-ব্যবহারকারী সীমা, আর `Retry-After` সহ `429`।

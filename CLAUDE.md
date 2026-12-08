@@ -33,6 +33,7 @@ Unit tests live in `tests/` (`node:test`); the `verify:*` scripts cover generato
 ```bash
 cd examples/blog-api && docker compose up -d && cargo test -- --test-threads=1 && cargo build --examples
 cd examples/snippets/axum && cargo build
+cd examples/recipes && docker compose up -d --wait && docker compose wait s3-init && cargo test --workspace --all-features --locked
 ```
 
 ## Architecture
@@ -51,6 +52,8 @@ UI strings go in `lib/i18n.ts`; site name/URLs/versions in `lib/site.ts`.
 **Schema designer** (`lib/schema-designer/` model/templates/generators, `components/schema-designer/`): React Flow + dagre ER editor generating PostgreSQL DDL, SeaORM migrations and entities.
 
 **Design system**: Expressive (Material 3). `components/expressive/*` and `lib/expressive/*` are vendored source from `npx @grenishrai/expressive add …`; use its tokens/utility classes (`text-title-large`, `bg-surface-container-low`, `rounded-shape-large`, …). Tailwind v4 runs through the `@tailwindcss/turbopack` loader configured in `next.config.ts`. Dark mode needs no JS: `scripts/build-scheme-css.mjs` copies the `.dark` block of `app/globals.css` into generated `app/scheme.css` (gitignored, do not edit) under `prefers-color-scheme` and `meta[name=color-scheme]` selectors. Change the palette with `npx @grenishrai/expressive theme --seed ...`, then rerun that script.
+
+**Recipes** (`examples/recipes`, `content/{en,bn}/recipes/*.mdx`): a Cargo workspace with a `core` crate (`AppState`, `AppError`, `AuthUser`) and one crate per recipe; needs Postgres, S3 and Mailpit from its `docker-compose.yml`. Recipe code blocks are whole files or complete verbatim slices of the crate. Every `recipes/<name>` slug in `lib/nav.ts` needs `examples/recipes/<name>/` plus both mdx files (`tests/recipes-nav.test.mts`); the `recipes` overview page has no crate.
 
 **Examples** (`examples/blog-api`, `examples/snippets/*`): Rust projects every docs code block is taken from; doc code should keep compiling there.
 

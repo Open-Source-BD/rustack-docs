@@ -192,7 +192,7 @@ Make migrations **backward compatible** with the version that's still running du
 ## Zero-downtime checklist
 
 - `/health` endpoint checked by the load balancer, so new instances get traffic only once healthy.
-- Graceful shutdown on `SIGTERM` (already in the tutorial's `main.rs`), so in-flight requests finish.
+- Graceful shutdown on `SIGTERM` (already in the tutorial's `main.rs`), so in-flight requests finish. The [Health Checks & Shutdown recipe](/docs/recipes/health-shutdown) covers both.
 - `TimeoutStopSec` / `terminationGracePeriodSeconds` longer than your request timeout.
 - Backward-compatible migrations.
 

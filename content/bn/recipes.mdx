@@ -1,0 +1,48 @@
+---
+title: রেসিপি
+description: Axum 0.8, SeaORM 2 ও PostgreSQL-এ ব্যাকএন্ডের সাধারণ কাজের পরীক্ষিত, কপি-করার-মতো সমাধান, যেমন ভ্যালিডেশন, পেজিনেশন, অথরাইজেশন, ফাইল আপলোড, ইমেইল ও ব্যাকগ্রাউন্ড জব।
+level: beginner
+---
+
+রেসিপি মানে প্রায় প্রতিটি বাস্তব API-তে যে কাজ আসে তার একটি করে সমাধান: input যাচাই, তালিকা পেজ করা, কে কী করতে পারবে ঠিক করা, আপলোড নেওয়া, ইমেইল পাঠানো। প্রতিটি পেজে থাকে সমস্যা, তৈরি ফলাফল, ধাপে ধাপে কোড, কীভাবে টেস্ট করবেন, আর প্রোডাকশনে দেওয়ার আগে কী বদলাতে হবে।
+
+প্রতিটি কোড ব্লক এমন একটি Rust crate থেকে নেওয়া, যা compile হয় আর যার টেস্ট পাস করে, তাই নিজের প্রজেক্টে নির্ভয়ে কপি করতে পারবেন।
+
+## সব রেসিপি যা ধরে নেয় \{#assumptions}
+
+রেসিপিগুলো এই সাইটের বাকি অংশের মতোই তিনটি জিনিসের ওপর দাঁড়িয়ে। টিউটোরিয়াল শেষ করে থাকলে এগুলো আপনার আগেই আছে।
+
+- **`AppState`**: ডাটাবেস pool আর কনফিগ, যা প্রতিটি handler পায়। দেখুন [শেয়ার্ড স্টেট](/docs/axum/state)।
+- **`AppError`**: একটিমাত্র error type, যা ব্যর্থতাকে JSON response-এ বদলায়। দেখুন [এরর হ্যান্ডলিং](/docs/axum/error-handling)।
+- **`AuthUser`**: যে extractor JWT থেকে সাইন-ইন করা ইউজারকে পড়ে। দেখুন [অথেনটিকেশন](/docs/tutorial/auth)।
+
+প্রতিটি রেসিপির শুরুতেই লেখা থাকে ঠিক কী কী লাগবে, তাই যেকোনোটি আলাদাভাবেও পড়তে পারেন।
+
+## বিগিনার \{#beginner}
+
+<Cards>
+  <LinkCard href="/docs/recipes/validation" title="রিকোয়েস্ট ভ্যালিডেশন">ValidatedJson extractor, যা input পরিষ্কার করে ও যাচাই করে এবং প্রতিটি ব্যর্থতার উত্তর দেয় একই JSON error আকারে।</LinkCard>
+  <LinkCard href="/docs/recipes/pagination" title="পেজিনেশন, ফিল্টারিং ও সর্টিং">মোট সংখ্যাসহ offset পেজ, allowlist করা filter ও sort, escape করা সার্চ, আর ফিডের জন্য keyset cursor।</LinkCard>
+  <LinkCard href="/docs/recipes/http-hardening" title="HTTP হার্ডেনিং">একটিমাত্র function, যা যেকোনো router-এ request id, timeout, body limit, compression, CORS ও security header যোগ করে।</LinkCard>
+  <LinkCard href="/docs/recipes/health-shutdown" title="হেলথ চেক ও গ্রেসফুল শাটডাউন">Liveness ও readiness endpoint, আর SIGTERM-এ চলমান request শেষ করে বন্ধ হওয়া সার্ভার।</LinkCard>
+</Cards>
+
+## ইন্টারমিডিয়েট \{#intermediate}
+
+<Cards>
+  <LinkCard href="/docs/recipes/authorization" title="অথরাইজেশন ও রোল">খাঁটি policy function দিয়ে রোল-ভিত্তিক অ্যাক্সেস: যা দেখার অধিকার নেই তাতে 404, যা করার অধিকার নেই তাতে 403।</LinkCard>
+  <LinkCard href="/docs/recipes/file-uploads" title="ফাইল আপলোড">আকার-সীমার মধ্যে S3 বা ডিস্কে stream করা multipart আপলোড, magic byte দিয়ে ধরন চেনা, সরাসরি বা presigned URL-এ পরিবেশন।</LinkCard>
+  <LinkCard href="/docs/recipes/email" title="ইমেইল পাঠানো">lettre ও minijinja দিয়ে ওয়েলকাম ইমেইল, escape করা ও timeout-নিরাপদ, ব্যাকগ্রাউন্ডে পাঠানো।</LinkCard>
+  <LinkCard href="/docs/recipes/scheduled-tasks" title="শিডিউলড টাস্ক">প্রতি রাতের কাজ, যা সব replica scheduler চালালেও প্রতি tick-এ একবারই চলে এবং ডাউনটাইমের পর ছুটে যাওয়া tick ধরে নেয়।</LinkCard>
+  <LinkCard href="/docs/recipes/rate-limiting" title="রেট লিমিটিং">tower_governor দিয়ে প্রতি-IP login সীমা ও প্রতি-ইউজার API সীমা, আর Retry-After সহ 429।</LinkCard>
+</Cards>
+
+## অ্যাডভান্সড \{#advanced}
+
+<Cards>
+  <LinkCard href="/docs/recipes/background-jobs" title="ব্যাকগ্রাউন্ড জব">apalis দিয়ে PostgreSQL-ভিত্তিক টেকসই জব: একই transaction-এ enqueue, timeout, retry ও crash recovery সহ।</LinkCard>
+</Cards>
+
+## আরও রেসিপি আসছে \{#planned}
+
+পরের বিষয়গুলো হলো caching, OpenAPI ও Swagger UI, ইমেইল যাচাই ও পাসওয়ার্ড রিসেট, সোশ্যাল লগইন, soft delete, WebSocket ও server-sent events, webhook, idempotency key, full-text search, domain event, multi-tenancy, audit log ও outbox pattern। লেখা হলে এখানে যোগ হবে।

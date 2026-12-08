@@ -160,3 +160,5 @@ The tutorial uses an extractor for auth because handlers need `auth.id`.
 ## Rate limiting
 
 Use [`tower_governor`](https://crates.io/crates/tower_governor) for per-IP limits on sensitive routes like `/api/auth/login`. Behind a reverse proxy, configure it to read the client IP from `X-Forwarded-For` (and make sure only your proxy can set that header).
+
+The [Rate Limiting recipe](/docs/recipes/rate-limiting) builds this end to end, with a login limit, a per-user limit and a `429` that carries `Retry-After`.

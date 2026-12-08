@@ -1,0 +1,48 @@
+---
+title: Recipes
+description: Tested, copy-ready solutions for common backend jobs in Axum 0.8, SeaORM 2 and PostgreSQL, such as validation, pagination, authorization, file uploads, email and background jobs.
+level: beginner
+---
+
+A recipe solves one job you will meet in almost every real API: validating input, paginating a list, limiting who can do what, accepting an upload, sending an email. Each page shows the problem, the finished result, the code step by step, how to test it, and what to change before you ship it.
+
+Every code block comes from a Rust crate that compiles and passes its tests, so you can copy it into your own project.
+
+## What every recipe assumes \{#assumptions}
+
+The recipes build on the same three pieces as the rest of this site. If you have followed the tutorial, you already have them.
+
+- **`AppState`**: the shared database pool and config that every handler receives. See [Shared State](/docs/axum/state).
+- **`AppError`**: one error type that turns failures into JSON responses. See [Error Handling](/docs/axum/error-handling).
+- **`AuthUser`**: the extractor that reads the signed-in user from a JWT. See [Authentication](/docs/tutorial/auth).
+
+Each recipe lists exactly what it needs at the top, so you can also read one on its own.
+
+## Beginner \{#beginner}
+
+<Cards>
+  <LinkCard href="/docs/recipes/validation" title="Request Validation">A ValidatedJson extractor that cleans and checks input and answers every failure with one JSON error shape.</LinkCard>
+  <LinkCard href="/docs/recipes/pagination" title="Pagination, Filtering and Sorting">Offset pages with a total, an allowlisted filter and sort, escaped search, and keyset cursors for feeds.</LinkCard>
+  <LinkCard href="/docs/recipes/http-hardening" title="HTTP Hardening">One function that adds request ids, timeouts, body limits, compression, CORS and security headers to any router.</LinkCard>
+  <LinkCard href="/docs/recipes/health-shutdown" title="Health Checks & Graceful Shutdown">Liveness and readiness endpoints, and a server that drains in-flight requests on SIGTERM.</LinkCard>
+</Cards>
+
+## Intermediate \{#intermediate}
+
+<Cards>
+  <LinkCard href="/docs/recipes/authorization" title="Authorization & Roles">Role-based access with pure policy functions, 404 for what the caller cannot see and 403 for what they cannot do.</LinkCard>
+  <LinkCard href="/docs/recipes/file-uploads" title="File Uploads">Streamed multipart uploads to S3 or disk under a size limit, typed by magic bytes, served directly or by presigned URL.</LinkCard>
+  <LinkCard href="/docs/recipes/email" title="Sending Email">A welcome email with lettre and minijinja, escaped and timeout-safe, sent in the background.</LinkCard>
+  <LinkCard href="/docs/recipes/scheduled-tasks" title="Scheduled Tasks">A nightly job that runs once per tick even when every replica runs the scheduler, and catches up after downtime.</LinkCard>
+  <LinkCard href="/docs/recipes/rate-limiting" title="Rate Limiting">Per-IP login limits and per-user API limits with tower_governor, and a 429 with Retry-After.</LinkCard>
+</Cards>
+
+## Advanced \{#advanced}
+
+<Cards>
+  <LinkCard href="/docs/recipes/background-jobs" title="Background Jobs">Durable jobs on PostgreSQL with apalis: enqueued in the same transaction, with timeouts, retries and crash recovery.</LinkCard>
+</Cards>
+
+## More recipes are planned \{#planned}
+
+These are the next topics: caching, OpenAPI and Swagger UI, email verification and password reset, social login, soft deletes, WebSockets and server-sent events, webhooks, idempotency keys, full-text search, domain events, multi-tenancy, audit logs and the outbox pattern. They will appear here as they are written.
