@@ -60,7 +60,7 @@ base64 = "0.22"
 async-trait = "0.1"
 ```
 
-`AppState`, `AppError` and the `AppQuery` extractor come from the shared `recipes-core` crate in `examples/recipes/core`. `AppQuery` wraps `axum::extract::Query` so that a query string that cannot be parsed becomes an `AppError` (a `400` in the JSON envelope) instead of axum's plain-text reply. It is short enough to copy; [Request Validation](/docs/recipes/validation) walks through it:
+`AppState`, `AppError` and the `AppQuery` extractor come from the shared `recipes-core` crate in `examples/recipes/core`. `AppQuery` wraps `axum::extract::Query` so that a query string that cannot be parsed becomes an `AppError` (a `400` in the JSON envelope) instead of axum's plain-text reply. The file also holds `AppJson` and `AppPath`, and it is short enough to copy; [Request Validation](/docs/recipes/validation) walks through it:
 
 ```rust title="core/src/extract.rs"
 //! Extractors whose rejections are `AppError`, so bad input always gets the JSON envelope.
@@ -88,6 +88,11 @@ impl<T: Serialize> IntoResponse for AppJson<T> {
 #[derive(FromRequestParts)]
 #[from_request(via(axum::extract::Query), rejection(AppError))]
 pub struct AppQuery<T>(pub T);
+
+/// Like `axum::extract::Path`, but rejections become `AppError`.
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Path), rejection(AppError))]
+pub struct AppPath<T>(pub T);
 ```
 
 ## Steps \{#steps}

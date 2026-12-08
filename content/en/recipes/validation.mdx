@@ -51,7 +51,7 @@ validator = { version = "0.21", features = ["derive"] }
 regex = "1"
 ```
 
-`AppError` and the `AppJson`/`AppQuery` extractors come from the shared `recipes-core` crate in `examples/recipes/core`. `AppError` is the kind of error type described in [Error Handling](/docs/axum/error-handling): an enum that implements `IntoResponse` and renders the JSON envelope. `AppJson` and `AppQuery` are the extractors you build the rest on, and they are short enough to copy:
+`AppError` and the `AppJson`/`AppQuery`/`AppPath` extractors come from the shared `recipes-core` crate in `examples/recipes/core`. `AppError` is the kind of error type described in [Error Handling](/docs/axum/error-handling): an enum that implements `IntoResponse` and renders the JSON envelope. `AppJson`, `AppQuery` and `AppPath` are the extractors you build the rest on, and they are short enough to copy:
 
 ```rust title="core/src/extract.rs"
 //! Extractors whose rejections are `AppError`, so bad input always gets the JSON envelope.
@@ -79,9 +79,14 @@ impl<T: Serialize> IntoResponse for AppJson<T> {
 #[derive(FromRequestParts)]
 #[from_request(via(axum::extract::Query), rejection(AppError))]
 pub struct AppQuery<T>(pub T);
+
+/// Like `axum::extract::Path`, but rejections become `AppError`.
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Path), rejection(AppError))]
+pub struct AppPath<T>(pub T);
 ```
 
-They wrap `axum::Json` and `axum::extract::Query`, but any rejection is converted into `AppError` instead of axum's plain-text reply. The `FromRequest` derive is why axum needs its `macros` feature above.
+They wrap `axum::Json`, `axum::extract::Query` and `axum::extract::Path`, but any rejection is converted into `AppError` instead of axum's plain-text reply. The `FromRequest` derive is why axum needs its `macros` feature above.
 
 ## Steps \{#steps}
 

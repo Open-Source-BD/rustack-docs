@@ -378,7 +378,7 @@ async fn visible_post(
 </Step>
 <Step title="handler ও router লিখুন">
 
-path-এর id-তে core-এর `AppPath` ব্যবহার হয়, যা `AppJson` ও `AppQuery`-এর `Path`-সংস্করণ: সংখ্যা নয় এমন id (`/posts/abc`, বা `i32`-এ ধরে না এমন সংখ্যা) axum-এর plain-text rejection-এর বদলে JSON `400` envelope পায়।
+path-এর id-তে core-এর `AppPath` ব্যবহার হয় (`core/src/extract.rs`-এর একটি অংশ; পুরোটা [রিকোয়েস্ট ভ্যালিডেশন](/docs/recipes/validation)-এ আছে), যা `AppJson` ও `AppQuery`-এর `Path`-সংস্করণ: সংখ্যা নয় এমন id (`/posts/abc`, বা `i32`-এ ধরে না এমন সংখ্যা) axum-এর plain-text rejection-এর বদলে JSON `400` envelope পায়।
 
 ```rust title="core/src/extract.rs"
 /// Like `axum::extract::Path`, but rejections become `AppError`.
@@ -455,6 +455,11 @@ pub fn router(state: AuthorizationState) -> Router {
     Router::new()
         .route(
             "/posts/{id}",
+            get(get_post).patch(update_post).delete(delete_post),
+        )
+        .route("/admin/users", get(list_users))
+        .with_state(state)
+}
 ```
 
 `router(AuthorizationState { app })` দিয়ে router বানিয়ে আপনার application-এ merge করুন, অথবা `.nest(...)` ব্যবহার করুন। serve করার আগে `Migrator::up` চালান।

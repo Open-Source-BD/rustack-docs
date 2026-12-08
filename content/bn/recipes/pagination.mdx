@@ -60,7 +60,7 @@ base64 = "0.22"
 async-trait = "0.1"
 ```
 
-`AppState`, `AppError` ও `AppQuery` extractor আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে। `AppQuery` হলো `axum::extract::Query`-র একটি wrapper, যাতে parse করা যায় না এমন query string axum-এর plain-text উত্তরের বদলে `AppError` (JSON envelope-এ `400`) হয়ে ফেরত আসে। এটি এত ছোট যে কপি করা যায়; [রিকোয়েস্ট ভ্যালিডেশন](/docs/recipes/validation)-এ এটি ধাপে ধাপে ব্যাখ্যা করা আছে:
+`AppState`, `AppError` ও `AppQuery` extractor আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে। `AppQuery` হলো `axum::extract::Query`-র একটি wrapper, যাতে parse করা যায় না এমন query string axum-এর plain-text উত্তরের বদলে `AppError` (JSON envelope-এ `400`) হয়ে ফেরত আসে। ফাইলটিতে `AppJson` ও `AppPath`-ও আছে, এবং এটি এত ছোট যে কপি করা যায়; [রিকোয়েস্ট ভ্যালিডেশন](/docs/recipes/validation)-এ এটি ধাপে ধাপে ব্যাখ্যা করা আছে:
 
 ```rust title="core/src/extract.rs"
 //! Extractors whose rejections are `AppError`, so bad input always gets the JSON envelope.
@@ -88,6 +88,11 @@ impl<T: Serialize> IntoResponse for AppJson<T> {
 #[derive(FromRequestParts)]
 #[from_request(via(axum::extract::Query), rejection(AppError))]
 pub struct AppQuery<T>(pub T);
+
+/// Like `axum::extract::Path`, but rejections become `AppError`.
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Path), rejection(AppError))]
+pub struct AppPath<T>(pub T);
 ```
 
 ## ধাপগুলো \{#steps}

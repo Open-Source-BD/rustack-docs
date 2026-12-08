@@ -51,7 +51,7 @@ validator = { version = "0.21", features = ["derive"] }
 regex = "1"
 ```
 
-`AppError` এবং `AppJson`/`AppQuery` extractor আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে। `AppError` হলো [এরর হ্যান্ডলিং](/docs/axum/error-handling)-এ বর্ণিত ধরনের error type: একটি enum, যা `IntoResponse` implement করে এবং JSON envelope রেন্ডার করে। `AppJson` ও `AppQuery` হলো সেই extractor, যার ওপর বাকিটা দাঁড়িয়ে আছে; এগুলো এত ছোট যে সরাসরি কপি করা যায়:
+`AppError` এবং `AppJson`/`AppQuery`/`AppPath` extractor আসে `examples/recipes/core`-এর শেয়ার্ড `recipes-core` crate থেকে। `AppError` হলো [এরর হ্যান্ডলিং](/docs/axum/error-handling)-এ বর্ণিত ধরনের error type: একটি enum, যা `IntoResponse` implement করে এবং JSON envelope রেন্ডার করে। `AppJson`, `AppQuery` ও `AppPath` হলো সেই extractor, যার ওপর বাকিটা দাঁড়িয়ে আছে; এগুলো এত ছোট যে সরাসরি কপি করা যায়:
 
 ```rust title="core/src/extract.rs"
 //! Extractors whose rejections are `AppError`, so bad input always gets the JSON envelope.
@@ -79,9 +79,14 @@ impl<T: Serialize> IntoResponse for AppJson<T> {
 #[derive(FromRequestParts)]
 #[from_request(via(axum::extract::Query), rejection(AppError))]
 pub struct AppQuery<T>(pub T);
+
+/// Like `axum::extract::Path`, but rejections become `AppError`.
+#[derive(FromRequestParts)]
+#[from_request(via(axum::extract::Path), rejection(AppError))]
+pub struct AppPath<T>(pub T);
 ```
 
-এগুলো `axum::Json` ও `axum::extract::Query`-কে মুড়ে রাখে, কিন্তু কোনো rejection হলে axum-এর সাধারণ টেক্সট উত্তরের বদলে সেটাকে `AppError`-এ রূপান্তর করে। `FromRequest` derive-এর কারণেই উপরে axum-এর `macros` feature লাগে।
+এগুলো `axum::Json`, `axum::extract::Query` ও `axum::extract::Path`-কে মুড়ে রাখে, কিন্তু কোনো rejection হলে axum-এর সাধারণ টেক্সট উত্তরের বদলে সেটাকে `AppError`-এ রূপান্তর করে। `FromRequest` derive-এর কারণেই উপরে axum-এর `macros` feature লাগে।
 
 ## ধাপগুলো \{#steps}
 
