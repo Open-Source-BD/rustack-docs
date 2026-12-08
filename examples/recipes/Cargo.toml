@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "validation", "pagination", "http-hardening"]
+members = ["core", "validation", "pagination", "http-hardening", "health-shutdown"]
 
 [workspace.package]
 edition = "2024"

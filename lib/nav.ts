@@ -53,6 +53,7 @@ export const nav: NavSection[] = [
       { slug: "recipes/validation", title: { en: "Request Validation", bn: "রিকোয়েস্ট ভ্যালিডেশন" }, level: "beginner" },
       { slug: "recipes/pagination", title: { en: "Pagination & Filtering", bn: "পেজিনেশন ও ফিল্টারিং" }, level: "beginner" },
       { slug: "recipes/http-hardening", title: { en: "HTTP Hardening", bn: "HTTP হার্ডেনিং" }, level: "beginner" },
+      { slug: "recipes/health-shutdown", title: { en: "Health Checks & Shutdown", bn: "হেলথ চেক ও শাটডাউন" }, level: "beginner" },
     ],
   },
   {
